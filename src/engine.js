@@ -1,0 +1,1074 @@
+// @ts-check
+// The sync core (design file 8). No SDK, no fetch: it talks only to the two
+// ports below and reads the clock only through an injected `now`.
+
+/**
+ * @typedef {{ title: string, done: boolean, due: string | null, start: string | null,
+ *   labels: string[], description: string, parent: number | null }} Task
+ *   `parent` is the parent's Vikunja ID. The store leaves it null; the engine fills it.
+ * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
+ * @typedef {{ v: number, vikunjaId: number, base: Task }} Meta
+ * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
+ *   meta: Meta | null, reserved: ReservedKind[], initTag: number | null }} LocalTask
+ * @typedef {{ id: number, projectId: number, updated: string, task: Task,
+ *   markerGuid: string | null, reserved: ReservedKind[] }} RemoteTask
+ * @typedef {{ local: Task, remote: Task }} Expect
+ * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
+ *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask> }} Cache
+ *   `knownRecords` (guid to record GUID) is an addition to the design's Cache: a tombstone
+ *   of a deleted Thymer line needs the record the line lived in.
+ * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing", status?: number,
+ *   message: string }} RemoteError
+ * @typedef {{ class: "store", op: string, message: string }} StoreError
+ * @typedef {{ op: "create" | "update" | "park" | "unpark" | "delete" | "link" | "restore" | "resolve",
+ *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
+ *   expect?: Expect }} PlannedWrite
+ * @typedef {{ id: string, collectionGuid: string, projectId: number, deleteMode: "flag" | "delete",
+ *   prefer: "none" | "thymer" | "vikunja", active: boolean }} Pair
+ * @typedef {{ baseUrl: string, intervalMinutes: number, fullMinutes: number, pairs: Pair[] }} Config
+ * @typedef {{ instance: string, until: number }} Lease
+ * @typedef {{ guid: string, vikunjaId: number, field: keyof Task, local: any, remote: any }} ConflictEntry
+ * @typedef {{ guid: string, vikunjaId: number, side: "thymer" | "vikunja", recordGuid: string | null,
+ *   at: number, reason: "deleted" | "duplicate" | "delete-mode", survivor: Task, base: Task | null,
+ *   mode: "flag" | "delete" }} TombstoneEntry
+ * @typedef {"conflict" | "history" | "tombstone"} LogKind
+ * @typedef {{ id: string, entry: any, picked: "local" | "remote" | "both" | boolean | null }} LogRow
+ * @typedef {{ target: string[], conflicts: string[], tombstones: string[] }} Roles
+ *   Record GUIDs that claim each role, lowest first.
+ *
+ * @typedef {{
+ *   list(pair: Pair): Promise<LocalTask[]>,
+ *   locate(pair: Pair, guid: string): Promise<"in-scope" | "elsewhere" | "gone">,
+ *   create(pair: Pair, task: Task, meta: Meta, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
+ *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid?: string | null): Promise<"done" | "stale">,
+ *   setMeta(guid: string, meta: Meta | null): Promise<void>,
+ *   park(guid: string, kind: ReservedKind | null): Promise<void>,
+ *   remove(guid: string): Promise<void>,
+ *   lease(pair: Pair): Promise<Lease | null>,
+ *   setLease(pair: Pair, lease: Lease | null): Promise<void>,
+ *   log(pair: Pair, kind: LogKind, entry: ConflictEntry | TombstoneEntry): Promise<string>,
+ *   readLog(pair: Pair, kind: LogKind): Promise<LogRow[]>,
+ *   dropLog(pair: Pair, kind: LogKind, id: string): Promise<void>,
+ *   roles(pair: Pair): Promise<Roles>,
+ *   ensureRecords(pair: Pair, opts?: { createTarget?: string }): Promise<Roles>,
+ * }} TaskStore
+ *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
+ *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer
+ *   data, and the engine must see them to halt on a missing target or report two claims.
+ *   `setMeta` also removes any `#vs-init-` tag.
+ *
+ * @typedef {{
+ *   check(): Promise<{ result: "ok" | RemoteError["class"] | "insecure", version?: string, warning?: string, origin: string, fix?: string }>,
+ *   list(projectId: number, opts?: { since?: string }): Promise<{ tasks: RemoteTask[], maxUpdated: string | null, onePage: boolean, needsFull: boolean }>,
+ *   get(id: number): Promise<RemoteTask>,
+ *   locate(projectId: number, id: number): Promise<"in-scope" | "elsewhere" | "gone">,
+ *   create(projectId: number, task: Task, markerGuid: string | null): Promise<number>,
+ *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null): Promise<"done" | "stale">,
+ *   park(id: number, kind: ReservedKind | null): Promise<void>,
+ *   remove(id: number): Promise<void>,
+ * }} TaskRemote
+ *
+ * @typedef {{ store: TaskStore, remote: TaskRemote, cache: Cache, instance: string,
+ *   now: () => number, config: Config, authBaseUrl: string,
+ *   sleep?: (ms: number) => Promise<void> }} Deps
+ *   `sleep` is optional (default: a timer); it is the lease confirmation wait.
+ * @typedef {{ mode: "dry" | "apply", kind: "full" | "incremental", allowInitialMatch: boolean,
+ *   confirmBreaker: boolean, confirmedPlan?: PlannedWrite[] }} Opts
+ * @typedef {{ created: number, updated: number, linked: number, adopted: number, parked: number,
+ *   deleted: number, restored: number, repaired: number, conflicts: number, skipped: number,
+ *   stale: number }} Counts
+ * @typedef {{ kind: Opts["kind"], mode: Opts["mode"], durationMs: number, counts: Counts,
+ *   plan?: PlannedWrite[], breaker?: PlannedWrite[], conflicts: ConflictEntry[],
+ *   errors: (RemoteError | StoreError)[],
+ *   halted?: "config" | "lease" | "breaker" | "error" | "inactive" | "target-missing" | "plan-changed",
+ *   reason?: string, watermark?: string }} Report
+ *   `reason` (a short text for a `config` halt) is an addition.
+ * @typedef {{ linkedPairs: number, localCount: number, remoteCount: number, doubleClaims: string[],
+ *   unlinked: string[], parked: { local: number, remote: number }, roleConflicts: string[] }} AuditReport
+ */
+
+export const BREAKER = (/** @type {number} */ links) => Math.max(3, Math.ceil(0.1 * links));
+export const TOMBSTONE_KEEP = 500;
+export const HISTORY_KEEP = 500;
+export const LEASE_MS = 120_000;
+export const LEASE_RENEW_MS = 60_000;
+export const LEASE_CONFIRM_MS = 2_000;
+export const LEASE_FUTURE_CAP_MS = 240_000;
+export const TIMEOUT_MS = 20_000;
+export const RETRY_MAX_MS = [1_000, 4_000, 16_000];
+export const RETRY_AFTER_CAP_MS = 60_000;
+export const META_VERSION = 1;
+export const TESTED_VERSION = "v2.8.0";
+
+const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
+
+/** @param {unknown} a @param {unknown} b */
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** @param {object} o */
+const has = (o) => Object.keys(o).length > 0;
+/** @param {any} o @param {string} k @param {unknown} v */
+const put = (o, k, v) => {
+  o[k] = v;
+};
+/** @param {unknown} e @returns {e is RemoteError | StoreError} */
+const isTyped = (e) => typeof e === "object" && e !== null && typeof (/** @type {any} */ (e).class) === "string";
+/** @param {number} ms */
+const timer = (ms) => new Promise((r) => setTimeout(r, ms));
+/** @param {Task} t */
+const keyOf = (t) => JSON.stringify([t.title, t.due]);
+/** @template K, V @param {V[]} xs @param {(x: V) => K} f */
+function groupBy(xs, f) {
+  /** @type {Map<K, V[]>} */
+  const m = new Map();
+  for (const x of xs) {
+    const k = f(x);
+    const a = m.get(k);
+    if (a) a.push(x);
+    else m.set(k, [x]);
+  }
+  return m;
+}
+
+/** Code point order, as the design's normal form asks. @param {string} a @param {string} b */
+function cmpCodePoint(a, b) {
+  const x = Array.from(a, (c) => c.codePointAt(0) ?? 0);
+  const y = Array.from(b, (c) => c.codePointAt(0) ?? 0);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return /** @type {number} */ (x[i]) - /** @type {number} */ (y[i]);
+  return x.length - y.length;
+}
+
+/** @param {unknown} d @returns {string | null} */
+function normDate(d) {
+  if (d === null || d === undefined || d === "") return null;
+  const s = String(d).trim();
+  if (/^\d{4}-\d\d-\d\d$/.test(s)) return s;
+  if (s.startsWith("0001-01-01")) return null;
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/**
+ * The normal form both adapters use: every comparison runs on it.
+ * @param {Partial<Task> & Record<string, any>} raw
+ * @returns {Task}
+ */
+export function normalize(raw) {
+  return {
+    title: String(raw.title ?? "").replace(/\s+/g, " ").trim(),
+    done: Boolean(raw.done),
+    due: normDate(raw.due),
+    start: normDate(raw.start),
+    labels: [...new Set((raw.labels ?? []).map((/** @type {unknown} */ s) => String(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
+    description: String(raw.description ?? "").replace(/\r\n?/g, "\n").trim(),
+    parent: raw.parent ?? null,
+  };
+}
+
+export function newCache() {
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map() });
+}
+
+const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0 });
+
+/** @param {string} host */
+const isLoopback = (host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]";
+/** @param {unknown} n @param {number} lo @param {number} hi */
+const inRange = (n, lo, hi) => typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi;
+
+/** Validation before any request. @param {Pair} pair @param {Deps} deps @returns {string | null} */
+function validate(pair, deps) {
+  const c = deps.config;
+  if (!inRange(c.intervalMinutes, 1, 60)) return "intervalMinutes out of range";
+  if (!inRange(c.fullMinutes, 15, 1440)) return "fullMinutes out of range";
+  if (!c.pairs.includes(pair)) return "pair is not in the configuration";
+  const cols = new Set();
+  const projects = new Set();
+  const ids = new Set();
+  for (const p of c.pairs) {
+    if (typeof p.collectionGuid !== "string" || !p.collectionGuid) return "collectionGuid missing";
+    if (!inRange(p.projectId, 1, Number.MAX_SAFE_INTEGER)) return "projectId out of range";
+    if (!["flag", "delete"].includes(p.deleteMode)) return "deleteMode invalid";
+    if (!["none", "thymer", "vikunja"].includes(p.prefer)) return "prefer invalid";
+    if (cols.has(p.collectionGuid) || projects.has(p.projectId) || ids.has(p.id)) return "repeated pair, collection or project";
+    cols.add(p.collectionGuid);
+    projects.add(p.projectId);
+    ids.add(p.id);
+  }
+  if (c.baseUrl !== deps.authBaseUrl) return "server address differs from the one the token is bound to";
+  let u;
+  try {
+    u = new URL(c.baseUrl);
+  } catch {
+    return "server address is not a URL";
+  }
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback(u.hostname))) return "server address must be https, or http to loopback";
+  return null;
+}
+
+/**
+ * Nodes that sit on a parent cycle.
+ * @template K
+ * @param {Map<K, K | null>} parentOf
+ */
+function cycles(parentOf) {
+  /** @type {Set<K>} */ const bad = new Set();
+  /** @type {Set<K>} */ const done = new Set();
+  for (const start of parentOf.keys()) {
+    /** @type {K[]} */ const path = [];
+    /** @type {Map<K, number>} */ const idx = new Map();
+    /** @type {K | null | undefined} */ let n = start;
+    while (n !== null && n !== undefined && !done.has(n) && parentOf.has(n)) {
+      const at = idx.get(n);
+      if (at !== undefined) {
+        for (const x of path.slice(at)) bad.add(x);
+        break;
+      }
+      idx.set(n, path.length);
+      path.push(n);
+      n = parentOf.get(n);
+    }
+    for (const x of path) done.add(x);
+  }
+  return bad;
+}
+
+/**
+ * Field by field merge of one linked pair against its base.
+ * @param {Task} Lv @param {Task} Rv @param {Task | null} B
+ */
+function mergeFields(Lv, Rv, B) {
+  /** @type {Partial<Task>} */ const toLocal = {};
+  /** @type {Partial<Task>} */ const toRemote = {};
+  /** @type {Partial<Task>} */ const nb = {};
+  /** @type {Array<keyof Task>} */ const conflicts = [];
+  for (const f of FIELDS) {
+    const lv = Lv[f];
+    const rv = Rv[f];
+    if (same(lv, rv)) put(nb, f, lv);
+    else if (B && same(lv, B[f])) {
+      put(toLocal, f, rv);
+      put(nb, f, rv);
+    } else if (B && same(rv, B[f])) {
+      put(toRemote, f, lv);
+      put(nb, f, lv);
+    } else {
+      conflicts.push(f);
+      // no value is a base for a waiting conflict: neither side may read as "unchanged"
+      put(nb, f, B ? B[f] : undefined);
+    }
+  }
+  return { toLocal, toRemote, nb: /** @type {Task} */ (nb), conflicts };
+}
+
+/**
+ * @typedef {{ l: LocalTask, r: RemoteTask, base: Task | null, needMarker: boolean,
+ *   mode: "linked" | "adopt-local" | "adopt-remote" | "match", assumed?: boolean,
+ *   unparkL?: boolean, unparkR?: boolean }} PairItem
+ * @typedef {{ pairs: PairItem[], newLocal: Array<{ l: LocalTask, copy: boolean }>, newRemote: RemoteTask[],
+ *   lostRemote: Array<{ l: LocalTask, kind: "gone" | "moved" }>,
+ *   lostLocal: Array<{ r: RemoteTask, guid: string, kind: "gone" | "moved" }>,
+ *   dupRemote: Array<{ winner: RemoteTask, loser: RemoteTask, guid: string }>, dupLocal: LocalTask[],
+ *   skipped: number, doubleClaims: string[], liveL: LocalTask[], liveR: RemoteTask[],
+ *   parkedL: LocalTask[], parkedR: RemoteTask[], goneKnown: string[],
+ *   localByGuid: Map<string, LocalTask>, remoteById: Map<number, RemoteTask> }} Join
+ * @typedef {{ stage: number, writes: PlannedWrite[], run: () => Promise<void> }} Step
+ */
+
+/**
+ * Task states, in the order of the design: parked, double claim, linked, adopt-local,
+ * adopt-remote, moved, deleted, new.
+ * @param {Pair} pair @param {Deps} deps @param {"full" | "incremental"} kind
+ * @param {LocalTask[]} local @param {RemoteTask[]} remoteTasks @param {boolean} isComplete
+ * @param {Set<string>} [openGuids] lines with an open conflict: their base is not what Vikunja holds
+ * @returns {Promise<Join>}
+ */
+async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = new Set()) {
+  const { store, remote, cache } = deps;
+  const localByGuid = new Map(local.map((l) => [l.guid, l]));
+  const remoteById = new Map(remoteTasks.map((r) => [r.id, r]));
+  const parkedL = local.filter((l) => l.reserved.length);
+  const liveL = local.filter((l) => !l.reserved.length);
+  const parkedR = remoteTasks.filter((r) => r.reserved.length);
+  const liveR = remoteTasks.filter((r) => !r.reserved.length);
+  /** @type {Join} */
+  const j = {
+    pairs: [], newLocal: [], newRemote: [], lostRemote: [], lostLocal: [], dupRemote: [], dupLocal: [],
+    skipped: 0, doubleClaims: [], liveL, liveR, parkedL, parkedR, goneKnown: [], localByGuid, remoteById,
+  };
+  const handledL = new Set();
+  const handledR = new Set();
+
+  // Several Vikunja tasks name one line: the lowest ID keeps the link (full runs repair).
+  const byMarker = groupBy(liveR.filter((r) => r.markerGuid), (r) => /** @type {string} */ (r.markerGuid));
+  /** @type {Map<number, number>} */ const redirect = new Map();
+  for (const [guid, rs] of [...byMarker]) {
+    if (rs.length < 2) continue;
+    j.doubleClaims.push(guid);
+    if (kind !== "full") {
+      for (const r of rs) handledR.add(r.id);
+      handledL.add(guid);
+      j.skipped++;
+      continue;
+    }
+    rs.sort((a, b) => a.id - b.id);
+    const [winner, ...losers] = /** @type {[RemoteTask, ...RemoteTask[]]} */ (rs);
+    for (const loser of losers) {
+      j.dupRemote.push({ winner, loser, guid });
+      handledR.add(loser.id);
+      redirect.set(loser.id, winner.id);
+    }
+    byMarker.set(guid, [winner]);
+  }
+
+  /** @param {LocalTask} l */
+  const vidOf = (l) => {
+    const v = l.meta?.vikunjaId ?? l.initTag;
+    return v === null || v === undefined ? null : (redirect.get(v) ?? v);
+  };
+
+  // Several Thymer lines name one Vikunja task: the line the marker names keeps the link.
+  const claims = groupBy(liveL.filter((l) => vidOf(l) !== null), (l) => /** @type {number} */ (vidOf(l)));
+  /** @type {Map<string, "copy" | "dup">} */ const loser = new Map();
+  for (const [vid, ls] of claims) {
+    if (ls.length < 2) continue;
+    j.doubleClaims.push(`v:${vid}`);
+    if (kind !== "full") {
+      for (const l of ls) handledL.add(l.guid);
+      handledR.add(vid);
+      j.skipped++;
+      continue;
+    }
+    ls.sort((a, b) => (a.guid < b.guid ? -1 : 1));
+    const m = remoteById.get(vid)?.markerGuid ?? null;
+    const owner = m ? localByGuid.get(m) : undefined;
+    if (owner && ls.includes(owner)) {
+      for (const l of ls) if (l !== owner) loser.set(l.guid, "copy");
+    } else if (owner && !owner.reserved.length && vidOf(owner) === null) {
+      for (const l of ls) loser.set(l.guid, "copy"); // the owner adopts by marker
+    } else {
+      for (const l of ls.slice(1)) loser.set(l.guid, "dup"); // the marker names none: the lowest GUID keeps it
+    }
+  }
+
+  /** @param {number} vid @returns {Promise<{ r: RemoteTask } | { lost: "gone" | "moved" }>} */
+  async function resolve(vid) {
+    if (isComplete) {
+      const loc = await remote.locate(pair.projectId, vid);
+      if (loc !== "in-scope") return { lost: loc === "gone" ? "gone" : "moved" };
+      return { r: await remote.get(vid) };
+    }
+    try {
+      const r = await remote.get(vid);
+      return r.projectId === pair.projectId ? { r } : { lost: "moved" };
+    } catch (e) {
+      if (isTyped(e) && e.class === "missing") return { lost: "gone" };
+      throw e;
+    }
+  }
+
+  for (const l of liveL) {
+    if (handledL.has(l.guid)) continue;
+    handledL.add(l.guid);
+    const lk = loser.get(l.guid);
+    if (lk === "copy") {
+      j.newLocal.push({ l, copy: true });
+      continue;
+    }
+    if (lk === "dup") {
+      j.dupLocal.push(l);
+      continue;
+    }
+    const vid = vidOf(l);
+    if (vid === null) {
+      const rs = byMarker.get(l.guid);
+      if (rs && rs.length === 1 && !handledR.has(/** @type {RemoteTask} */ (rs[0]).id)) {
+        const r = /** @type {RemoteTask} */ (rs[0]);
+        handledR.add(r.id);
+        j.pairs.push({ l, r, base: null, needMarker: false, mode: "adopt-local" });
+      } else if (rs) j.skipped++;
+      else j.newLocal.push({ l, copy: false });
+      continue;
+    }
+    let r = remoteById.get(vid);
+    let assumed = false;
+    if (!r) {
+      if (!isComplete && l.meta && !openGuids.has(l.guid)) {
+        // not listed since the watermark: unchanged since the last sync
+        r = { id: vid, projectId: pair.projectId, updated: "", task: l.meta.base, markerGuid: l.guid, reserved: [] };
+        assumed = true;
+      } else {
+        const res = await resolve(vid);
+        if ("lost" in res) {
+          j.lostRemote.push({ l, kind: res.lost });
+          continue;
+        }
+        r = res.r;
+      }
+    }
+    if (r.reserved.length) {
+      handledR.add(r.id);
+      j.skipped++;
+      continue;
+    }
+    const base = l.meta?.base ?? (l.initTag !== null ? { ...r.task, description: "" } : null);
+    if (r.markerGuid === l.guid) {
+      handledR.add(r.id);
+      j.pairs.push({ l, r, base, needMarker: false, mode: "linked", assumed });
+    } else if (r.markerGuid === null) {
+      handledR.add(r.id);
+      j.pairs.push({ l, r, base, needMarker: true, mode: "adopt-remote", assumed });
+    } else {
+      const other = localByGuid.get(r.markerGuid);
+      if (other && !other.reserved.length) j.newLocal.push({ l, copy: true }); // a copied line
+      else if (other) j.skipped++;
+      else {
+        handledR.add(r.id);
+        j.pairs.push({ l, r, base, needMarker: true, mode: "adopt-remote", assumed }); // the marker names a line that is gone
+      }
+    }
+  }
+
+  /** @type {RemoteTask[]} */ const orphans = [];
+  for (const r of liveR) {
+    if (handledR.has(r.id)) continue;
+    if (r.markerGuid === null) {
+      j.newRemote.push(r);
+      continue;
+    }
+    if (!localByGuid.has(r.markerGuid)) orphans.push(r);
+    else j.skipped++;
+  }
+  if (!isComplete) {
+    for (const [guid, vid] of cache.knownLinks) {
+      if (localByGuid.has(guid) || remoteById.has(vid) || orphans.some((o) => o.id === vid)) continue;
+      let r;
+      try {
+        r = await remote.get(vid);
+      } catch (e) {
+        if (isTyped(e) && e.class === "missing") {
+          j.goneKnown.push(guid);
+          continue;
+        }
+        throw e;
+      }
+      if (r.projectId === pair.projectId && r.markerGuid === guid && !r.reserved.length) orphans.push(r);
+    }
+  }
+  for (const r of orphans) {
+    const guid = /** @type {string} */ (r.markerGuid);
+    const loc = await store.locate(pair, guid);
+    j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
+  }
+  return j;
+}
+
+/** @param {Pair} pair @param {Deps} deps @returns {Promise<AuditReport>} */
+export async function audit(pair, deps) {
+  const { store, remote } = deps;
+  const local = await store.list(pair);
+  const listing = await remote.list(pair.projectId, {});
+  const j = await join(pair, deps, "full", local, listing.tasks, true);
+  const roles = await store.roles(pair);
+  const linked = j.pairs.filter((p) => p.mode === "linked");
+  const okL = new Set(linked.map((p) => p.l.guid));
+  const okR = new Set(linked.map((p) => p.r.id));
+  return {
+    linkedPairs: linked.length,
+    localCount: j.liveL.length,
+    remoteCount: j.liveR.length,
+    doubleClaims: j.doubleClaims,
+    unlinked: [...j.liveL.filter((l) => !okL.has(l.guid)).map((l) => l.guid), ...j.liveR.filter((r) => !okR.has(r.id)).map((r) => `v:${r.id}`)],
+    parked: { local: j.parkedL.length, remote: j.parkedR.length },
+    roleConflicts: [...roles.target.slice(1), ...roles.conflicts.slice(1), ...roles.tombstones.slice(1)],
+  };
+}
+
+/**
+ * Sync one pair: list, join, merge, plan, gate, execute, report.
+ * @param {Pair} pair @param {Deps} deps @param {Opts} opts
+ * @returns {Promise<Report>}
+ */
+export async function sync(pair, deps, opts) {
+  const t0 = deps.now();
+  /** @type {Report} */
+  const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [] };
+  try {
+    await run(pair, deps, opts, rep);
+  } catch (e) {
+    if (!isTyped(e)) throw e;
+    rep.errors.push(e);
+    rep.halted = "error";
+    delete rep.watermark;
+  }
+  rep.durationMs = deps.now() - t0;
+  return rep;
+}
+
+/** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
+async function run(pair, deps, opts, rep) {
+  const { store, remote, cache } = deps;
+  const counts = rep.counts;
+  const bad = validate(pair, deps);
+  if (bad) {
+    rep.halted = "config";
+    rep.reason = bad;
+    return;
+  }
+  if (!pair.active && !opts.allowInitialMatch) {
+    rep.halted = "inactive";
+    return;
+  }
+  const roles = await store.roles(pair);
+  if (!roles.target.length) {
+    rep.halted = "target-missing";
+    return;
+  }
+  if (opts.mode === "apply" && (!roles.conflicts.length || !roles.tombstones.length)) await store.ensureRecords(pair);
+
+  // 1. List both sides. A failed read ends the run: no decision rests on partial data.
+  const local = await store.list(pair);
+  if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
+    rep.halted = "config";
+    rep.reason = "meta version is newer than this plugin";
+    return;
+  }
+  const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
+  let isComplete = since === null;
+  let listing = await remote.list(pair.projectId, since === null ? {} : { since });
+  if (!isComplete && listing.needsFull) {
+    listing = await remote.list(pair.projectId, {});
+    isComplete = true;
+  }
+  const remoteTasks = [...new Map(listing.tasks.map((r) => [r.id, r])).values()];
+
+  // 2. Join.
+  const tombRows = await store.readLog(pair, "tombstone");
+  const conflictRows = await store.readLog(pair, "conflict");
+  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)));
+  counts.skipped += j.skipped;
+  const { localByGuid, remoteById } = j;
+  /** a task left for the next run must be listed again: the watermark stays */
+  let retry = false;
+
+  // Parked-unmatched tasks that an un-parked task may link to.
+  const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
+  for (const r of j.parkedR) parkedRemote.set(r.id, r);
+  if (isComplete) for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
+  const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
+  const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched")), (l) => keyOf(l.task));
+  /** @type {Array<{ l: LocalTask, kind: ReservedKind }>} */ const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
+  /** @type {Array<{ r: RemoteTask, kind: ReservedKind }>} */ const parkRemote = [];
+
+  let newLocal = j.newLocal;
+  let newRemote = j.newRemote;
+  const takenL = new Set();
+  const takenR = new Set();
+  for (const [k, xs] of groupBy(newLocal, (x) => keyOf(x.l.task))) {
+    const tagged = tagR.get(k);
+    if (xs.length === 1 && tagged?.length === 1) {
+      const [x, r] = [/** @type {{ l: LocalTask, copy: boolean }} */ (xs[0]), /** @type {RemoteTask} */ (tagged[0])];
+      j.pairs.push({ l: x.l, r, base: null, needMarker: true, mode: "match", unparkR: true });
+      takenL.add(x.l.guid);
+      takenR.add(r.id);
+    }
+  }
+  for (const [k, rs] of groupBy(newRemote, (r) => keyOf(r.task))) {
+    const tagged = tagL.get(k);
+    if (rs.length === 1 && tagged?.length === 1) {
+      const [r, l] = [/** @type {RemoteTask} */ (rs[0]), /** @type {LocalTask} */ (tagged[0])];
+      j.pairs.push({ l, r, base: null, needMarker: true, mode: "match", unparkL: true });
+      takenL.add(l.guid);
+      takenR.add(r.id);
+    }
+  }
+  newLocal = newLocal.filter((x) => !takenL.has(x.l.guid));
+  newRemote = newRemote.filter((r) => !takenR.has(r.id));
+  if (opts.allowInitialMatch) {
+    // A new pair links tasks with the same title and due date once; an ambiguous match is parked.
+    const nl = groupBy(newLocal, (x) => keyOf(x.l.task));
+    const nr = groupBy(newRemote, (r) => keyOf(r.task));
+    const drop = new Set();
+    for (const [k, a] of nl) {
+      const b = nr.get(k);
+      if (!b) continue;
+      if (a.length === 1 && b.length === 1) {
+        j.pairs.push({ l: /** @type {{ l: LocalTask }} */ (a[0]).l, r: /** @type {RemoteTask} */ (b[0]), base: null, needMarker: true, mode: "match" });
+      } else {
+        for (const x of a) parkLocal.push({ l: x.l, kind: "unmatched" });
+        for (const r of b) parkRemote.push({ r, kind: "unmatched" });
+      }
+      for (const x of a) drop.add(x.l.guid);
+      for (const r of b) drop.add(r.id);
+    }
+    newLocal = newLocal.filter((x) => !drop.has(x.l.guid));
+    newRemote = newRemote.filter((r) => !drop.has(r.id));
+  }
+  for (const d of j.dupRemote) if (!sameTask(d.winner.task, d.loser.task)) parkRemote.push({ r: d.loser, kind: "duplicate" });
+
+  // Parent chains: a cycle is rejected and reported.
+  const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
+  const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
+  for (const g of badL) rep.errors.push({ class: "store", op: "cycle", message: `parent cycle at line ${g}` });
+  for (const id of badR) rep.errors.push({ class: "store", op: "cycle", message: `parent cycle at task ${id}` });
+  /** @param {LocalTask} l */
+  const lpar = (l) => (badL.has(l.guid) ? null : l.parentGuid);
+  /** @param {RemoteTask} r */
+  const rpar = (r) => (badR.has(r.id) ? null : r.task.parent);
+
+  /** @type {Map<string, number>} */ const guidToId = new Map();
+  /** @type {Map<number, string>} */ const idToGuid = new Map();
+  for (const p of j.pairs) {
+    guidToId.set(p.l.guid, p.r.id);
+    idToGuid.set(p.r.id, p.l.guid);
+  }
+  const newRemoteIds = new Set(newRemote.map((r) => r.id));
+  const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
+
+  /** @type {Step[]} */ const steps = [];
+  /** @type {ConflictEntry[]} */ const open = [];
+  const rowsByGuid = groupBy(conflictRows, (row) => /** @type {string} */ (row.entry.guid));
+
+  /** @param {Task} survivor @param {Task | null} base @param {string} guid @param {number} vid @param {TombstoneEntry["side"]} side @param {string | null} recordGuid @param {TombstoneEntry["reason"]} reason @returns {TombstoneEntry} */
+  const tomb = (survivor, base, guid, vid, side, recordGuid, reason) => ({ guid, vikunjaId: vid, side, recordGuid, at: deps.now(), reason, survivor, base, mode: pair.deleteMode });
+
+  // 3. Merge each linked pair against its base.
+  for (const p of j.pairs) {
+    const { l, r } = p;
+    const lpg = lpar(l);
+    const lp = lpg === null ? null : guidToId.get(lpg); // undefined: the parent line is not linked yet
+    const rp0 = rpar(r);
+    const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
+    const Rv = { ...r.task, parent: rp };
+    const Lv = { ...l.task, parent: lp === undefined ? rp : lp };
+    const m = mergeFields(Lv, Rv, p.base);
+    const { toLocal, toRemote, nb } = m;
+    /** @type {ConflictEntry[]} */ const history = [];
+    /** @type {ConflictEntry[]} */ const fresh = [];
+    /** @type {typeof conflictRows} */ const drop = [];
+    const rows = new Map((rowsByGuid.get(l.guid) ?? []).map((row) => [row.entry.field, row]));
+    for (const [f, row] of rows) if (!m.conflicts.includes(f)) drop.push(row);
+    for (const f of m.conflicts) {
+      const entry = /** @type {ConflictEntry} */ ({ guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f] });
+      const row = rows.get(f);
+      if (pair.prefer !== "none") {
+        const winner = pair.prefer === "thymer" ? Lv[f] : Rv[f];
+        put(pair.prefer === "thymer" ? toRemote : toLocal, f, winner);
+        put(nb, f, winner);
+        history.push(entry);
+        if (row) drop.push(row);
+      } else if (row && same(row.entry.local, entry.local) && same(row.entry.remote, entry.remote)) {
+        if (row.picked === "local" || row.picked === "remote") {
+          const winner = row.picked === "local" ? Lv[f] : Rv[f];
+          put(row.picked === "local" ? toRemote : toLocal, f, winner);
+          put(nb, f, winner);
+          drop.push(row);
+        } else open.push(entry); // waiting: both values are in the log already
+      } else {
+        if (row) drop.push(row); // a side changed since it was logged: rewrite and clear the tick
+        fresh.push(entry);
+        open.push(entry);
+      }
+    }
+    const toLocalParent = "parent" in toLocal;
+    const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
+    const writes = /** @type {PlannedWrite[]} */ ([]);
+    const expect = { local: l.task, remote: r.task };
+    if (has(toRemote)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote, expect });
+    if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect });
+    if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid });
+    for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}` });
+    for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id });
+    if (!writes.length) continue;
+    steps.push({
+      stage: 50,
+      writes,
+      async run() {
+        for (const e of history) await store.log(pair, "history", e);
+        if (has(toRemote) || p.needMarker) {
+          let res;
+          try {
+            res = await remote.update(r.id, toRemote, r.task, p.needMarker ? l.guid : undefined);
+          } catch (e) {
+            if (isTyped(e) && e.class === "missing") {
+              counts.skipped++; // gone during the update: the next run's join and breaker handle it
+              retry = true;
+              return;
+            }
+            throw e;
+          }
+          if (res === "stale") {
+            counts.stale++;
+            retry = true;
+            return;
+          }
+          if (has(toRemote)) counts.updated++;
+        }
+        if (has(toLocal)) {
+          const parentArg = toLocalParent ? (toLocal.parent == null ? null : (idToGuid.get(toLocal.parent) ?? null)) : undefined;
+          const res = await store.update(l.guid, toLocal, l.task, parentArg);
+          if (res === "stale") {
+            counts.stale++;
+            retry = true;
+            return;
+          }
+          counts.updated++;
+        }
+        if (p.unparkL) await store.park(l.guid, null);
+        if (p.unparkR) await remote.park(r.id, null);
+        if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
+        if (p.mode === "match") counts.linked++;
+        else if (p.mode !== "linked") counts.adopted++;
+        for (const row of drop) await store.dropLog(pair, "conflict", row.id);
+        for (const e of fresh) await store.log(pair, "conflict", e);
+      },
+    });
+  }
+  counts.conflicts = open.length;
+  rep.conflicts = open;
+
+  // New tasks: creates, parents first.
+  /** @type {Map<string, number>} */ const depthL = new Map();
+  /** @param {string} guid @param {number} guard @returns {number} */
+  const dl = (guid, guard = 0) => {
+    const memo = depthL.get(guid);
+    if (memo !== undefined) return memo;
+    const l = localByGuid.get(guid);
+    const pg = l ? lpar(l) : null;
+    const d = pg && newLocalGuids.has(pg) && guard < 1000 ? 1 + dl(pg, guard + 1) : 0;
+    depthL.set(guid, d);
+    return d;
+  };
+  for (const { l, copy } of newLocal) {
+    steps.push({
+      stage: 10 + dl(l.guid),
+      writes: [{ op: "create", side: "vikunja", ref: l.guid }],
+      async run() {
+        const pg = lpar(l);
+        const t = { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) };
+        const id = await remote.create(pair.projectId, t, l.guid);
+        guidToId.set(l.guid, id);
+        idToGuid.set(id, l.guid);
+        await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: id, base: t });
+        counts.created++;
+        if (copy) counts.repaired++;
+      },
+    });
+  }
+  /** @type {Map<number, number>} */ const depthR = new Map();
+  /** @param {number} id @param {number} guard @returns {number} */
+  const dr = (id, guard = 0) => {
+    const memo = depthR.get(id);
+    if (memo !== undefined) return memo;
+    const r = remoteById.get(id);
+    const pp = r ? rpar(r) : null;
+    const d = pp !== null && newRemoteIds.has(pp) && guard < 1000 ? 1 + dr(pp, guard + 1) : 0;
+    depthR.set(id, d);
+    return d;
+  };
+  for (const r of newRemote) {
+    steps.push({
+      stage: 10 + dr(r.id),
+      writes: [{ op: "create", side: "thymer", ref: r.id }],
+      async run() {
+        const pp = rpar(r);
+        const pg = pp === null ? null : (idToGuid.get(pp) ?? null);
+        const t = { ...r.task, parent: pg === null ? null : pp };
+        const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: r.id, base: { ...t, description: "" } }, pg, null);
+        idToGuid.set(r.id, guid);
+        guidToId.set(guid, r.id);
+        const res = await remote.update(r.id, {}, r.task, guid);
+        if (res === "stale") {
+          counts.stale++; // the line has its meta: the next run adopts it
+          return;
+        }
+        await store.setMeta(guid, { v: META_VERSION, vikunjaId: r.id, base: t });
+        counts.created++;
+      },
+    });
+  }
+
+  // Restores: ticked tombstones, parents first.
+  const ticked = tombRows.filter((row) => row.picked === true);
+  const tickedByVid = new Map(ticked.map((row) => [/** @type {TombstoneEntry} */ (row.entry).vikunjaId, row]));
+  /** @param {typeof tombRows[number]} row @param {number} guard @returns {number} */
+  const dt = (row, guard = 0) => {
+    const par = /** @type {TombstoneEntry} */ (row.entry).survivor.parent;
+    const up = par === null ? undefined : tickedByVid.get(par);
+    return up && up !== row && guard < 1000 ? 1 + dt(up, guard + 1) : 0;
+  };
+  for (const row of ticked) {
+    const e = /** @type {TombstoneEntry} */ (row.entry);
+    const sv = e.survivor;
+    /** @param {Task} t @returns {{ pg: string | null, t: Task }} */
+    const nest = (t) => {
+      const pg = t.parent === null ? null : (idToGuid.get(t.parent) ?? null);
+      return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
+    };
+    /** @type {() => Promise<void>} */ let body;
+    let side = /** @type {"thymer" | "vikunja"} */ ("thymer");
+    let op = /** @type {PlannedWrite["op"]} */ ("restore");
+    if (e.side === "thymer") {
+      let cur = remoteById.get(e.vikunjaId) ?? null;
+      if (!cur) {
+        try {
+          cur = await remote.get(e.vikunjaId);
+        } catch (err) {
+          if (!(isTyped(err) && err.class === "missing")) throw err;
+        }
+      }
+      if (cur && cur.markerGuid !== null) {
+        op = "resolve";
+        body = async () => {}; // the survivor gained a new link: only mark the tombstone resolved
+      } else if (cur) {
+        const c = cur;
+        body = async () => {
+          const { pg, t } = nest(c.task);
+          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: c.id, base: { ...t, description: "" } }, pg, e.recordGuid);
+          idToGuid.set(c.id, guid);
+          guidToId.set(guid, c.id);
+          if (c.reserved.length) await remote.park(c.id, null);
+          const res = await remote.update(c.id, {}, c.task, guid);
+          if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: c.id, base: t });
+          else counts.stale++;
+          counts.restored++;
+        };
+      } else {
+        body = async () => {
+          const { pg, t } = nest(sv);
+          const id = await remote.create(pair.projectId, t, null);
+          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
+          idToGuid.set(id, guid);
+          guidToId.set(guid, id);
+          const res = await remote.update(id, {}, t, guid);
+          if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+          else counts.stale++;
+          counts.restored++;
+        };
+      }
+    } else {
+      side = "vikunja";
+      const l = localByGuid.get(e.guid);
+      if (l && (l.meta || l.initTag !== null)) {
+        op = "resolve";
+        body = async () => {};
+      } else if (l) {
+        body = async () => {
+          const pg = lpar(l);
+          const t = { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) };
+          const id = await remote.create(pair.projectId, t, l.guid);
+          guidToId.set(l.guid, id);
+          idToGuid.set(id, l.guid);
+          await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: id, base: t });
+          if (l.reserved.length) await store.park(l.guid, null);
+          counts.restored++;
+        };
+      } else {
+        side = "thymer";
+        body = async () => {
+          const { pg, t } = nest(sv);
+          const id = await remote.create(pair.projectId, t, null);
+          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
+          idToGuid.set(id, guid);
+          guidToId.set(guid, id);
+          const res = await remote.update(id, {}, t, guid);
+          if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+          else counts.stale++;
+          counts.restored++;
+        };
+      }
+    }
+    steps.push({
+      stage: op === "resolve" ? 80 : 30 + dt(row),
+      writes: [{ op, side, ref: e.guid }],
+      async run() {
+        await body();
+        await store.dropLog(pair, "tombstone", row.id);
+      },
+    });
+  }
+
+  // Deletions, parks and moves; every removal writes its tombstone first.
+  for (const { l, kind } of j.lostRemote) {
+    const t = tomb({ ...l.task }, l.meta?.base ?? null, l.guid, l.meta?.vikunjaId ?? l.initTag ?? 0, "vikunja", l.recordGuid, pair.deleteMode === "delete" ? "delete-mode" : "deleted");
+    const del = kind === "gone" && pair.deleteMode === "delete";
+    steps.push({
+      stage: 70,
+      writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid }],
+      async run() {
+        if (kind === "moved") {
+          await store.park(l.guid, "moved");
+          counts.parked++;
+          return;
+        }
+        await store.log(pair, "tombstone", { ...t, at: deps.now() });
+        if (del) {
+          await store.remove(l.guid);
+          counts.deleted++;
+        } else {
+          await store.park(l.guid, "deleted");
+          counts.parked++;
+        }
+      },
+    });
+  }
+  for (const { r, guid, kind } of j.lostLocal) {
+    const del = kind === "gone" && pair.deleteMode === "delete";
+    steps.push({
+      stage: 70,
+      writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id }],
+      async run() {
+        if (kind === "moved") {
+          await remote.park(r.id, "moved");
+          counts.parked++;
+          return;
+        }
+        await store.log(pair, "tombstone", tomb(r.task, null, guid, r.id, "thymer", cache.knownRecords.get(guid) ?? null, pair.deleteMode === "delete" ? "delete-mode" : "deleted"));
+        if (del) {
+          await remote.remove(r.id);
+          counts.deleted++;
+        } else {
+          await remote.park(r.id, "deleted");
+          counts.parked++;
+        }
+      },
+    });
+  }
+  for (const d of j.dupRemote) {
+    if (!sameTask(d.winner.task, d.loser.task)) continue;
+    const line = localByGuid.get(d.guid);
+    steps.push({
+      stage: 70,
+      writes: [{ op: "delete", side: "vikunja", ref: d.loser.id }],
+      async run() {
+        await store.log(pair, "tombstone", tomb(d.winner.task, line?.meta?.base ?? null, d.guid, d.loser.id, "vikunja", line?.recordGuid ?? null, "duplicate"));
+        await remote.remove(d.loser.id);
+        counts.deleted++;
+        counts.repaired++;
+      },
+    });
+  }
+  for (const { l, kind } of parkLocal) {
+    steps.push({
+      stage: 70,
+      writes: [{ op: "park", side: "thymer", ref: l.guid }],
+      async run() {
+        await store.park(l.guid, kind);
+        counts.parked++;
+        if (kind === "duplicate") counts.repaired++;
+      },
+    });
+  }
+  for (const { r, kind } of parkRemote) {
+    steps.push({
+      stage: 70,
+      writes: [{ op: "park", side: "vikunja", ref: r.id }],
+      async run() {
+        await remote.park(r.id, kind);
+        counts.parked++;
+        if (kind === "duplicate") counts.repaired++;
+      },
+    });
+  }
+
+  steps.sort((a, b) => a.stage - b.stage);
+  const plan = steps.flatMap((s) => s.writes);
+
+  // 4. Plan. A dry run, a confirmed first plan and the breaker all work on it here.
+  const links = Math.max(j.pairs.length + j.lostRemote.length + j.lostLocal.length, cache.knownLinks.size);
+  const risky = plan.filter((w) => w.op === "park" || w.op === "delete");
+  const tripped = risky.length > BREAKER(links);
+  if (tripped) rep.breaker = risky;
+  if (opts.mode === "dry") {
+    rep.plan = plan;
+    return;
+  }
+  if (opts.confirmedPlan && !same(opts.confirmedPlan, plan)) {
+    rep.halted = "plan-changed";
+    rep.plan = plan;
+    return;
+  }
+  rep.plan = plan;
+  const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
+
+  // 5. Gate: no writes ends here; the breaker comes before the lease.
+  if (plan.length && tripped && !authorized) {
+    rep.halted = "breaker";
+    return;
+  }
+  /** @type {number} */ let lastRenew = 0;
+  let held = false;
+  const sleep = deps.sleep ?? timer;
+  try {
+    if (plan.length) {
+      const now = deps.now();
+      const cur = await store.lease(pair);
+      if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) {
+        rep.halted = "lease";
+        return;
+      }
+      await store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
+      held = true;
+      await sleep(LEASE_CONFIRM_MS);
+      if ((await store.lease(pair))?.instance !== deps.instance) {
+        rep.halted = "lease";
+        return;
+      }
+      lastRenew = deps.now();
+    }
+    // 6. Execute: creates, updates, deletions and parks; the lease is renewed in the loop.
+    for (const s of steps) {
+      if (deps.now() - lastRenew >= LEASE_RENEW_MS) {
+        if ((await store.lease(pair))?.instance !== deps.instance) {
+          held = false; // another instance owns it: leave it alone
+          rep.halted = "lease";
+          return;
+        }
+        await store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
+        lastRenew = deps.now();
+      }
+      await s.run();
+    }
+    // End of a full run: trim the logs, oldest first.
+    if (opts.kind === "full") {
+      const tombs = await store.readLog(pair, "tombstone");
+      if (tombs.length > TOMBSTONE_KEEP) {
+        const byAge = tombs.map((row, i) => ({ row, i })).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
+        for (const { row } of byAge.slice(0, tombs.length - TOMBSTONE_KEEP)) await store.dropLog(pair, "tombstone", row.id);
+      }
+      const hist = await store.readLog(pair, "history");
+      for (const row of hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP))) await store.dropLog(pair, "history", row.id);
+    }
+  } finally {
+    if (held) {
+      try {
+        if ((await store.lease(pair))?.instance === deps.instance) await store.setLease(pair, null);
+      } catch {
+        // the original outcome matters more than the release
+      }
+    }
+  }
+
+  // 7. Report. The cache and the watermark move only after a run without errors.
+  if (rep.errors.length) return;
+  for (const l of local) {
+    const id = guidToId.get(l.guid);
+    if (id === undefined) cache.knownLinks.delete(l.guid);
+    else {
+      cache.knownLinks.set(l.guid, id);
+      cache.knownRecords.set(l.guid, l.recordGuid);
+    }
+  }
+  for (const [g, id] of guidToId) cache.knownLinks.set(g, id);
+  for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
+  if (isComplete) cache.onePage = listing.onePage;
+  cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
+  if (listing.maxUpdated !== null && !retry) {
+    cache.watermark = listing.maxUpdated;
+    rep.watermark = listing.maxUpdated;
+  }
+}
+
+/** @param {Task} a @param {Task} b */
+function sameTask(a, b) {
+  return FIELDS.every((f) => same(a[f], b[f]));
+}

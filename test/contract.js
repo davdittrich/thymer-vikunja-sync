@@ -1,0 +1,178 @@
+// @ts-check
+// Shared port contract cases (design file 24). Each function registers
+// node:test cases against one implementation of a port: the fakes here, the
+// adapters in files 9 and 10 later. Results are async, rejections are typed,
+// and "stale" is a value, never a rejection.
+
+// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
+import { describe, it } from "node:test";
+// @ts-ignore same reason
+import assert from "node:assert/strict";
+
+/**
+ * @typedef {import("../src/engine.js").Task} Task
+ * @typedef {import("../src/engine.js").Pair} Pair
+ * @typedef {import("../src/engine.js").TaskStore} TaskStore
+ * @typedef {import("../src/engine.js").TaskRemote} TaskRemote
+ */
+
+/** @param {Partial<Task>} [over] @returns {Task} */
+const task = (over = {}) => ({ title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over });
+
+/** @param {unknown} e */
+const isTyped = (e) => typeof e === "object" && e !== null && "class" in e;
+
+/**
+ * @param {string} label
+ * @param {() => Promise<{ store: TaskStore, pair: Pair }>} make  a fresh store whose pair has all three records
+ */
+export function storeContract(label, make) {
+  describe(`Contract TaskStore: ${label}`, () => {
+    it("every method returns a promise", async () => {
+      const { store, pair } = await make();
+      for (const p of [store.list(pair), store.locate(pair, "x"), store.lease(pair), store.roles(pair), store.readLog(pair, "conflict")]) {
+        assert.ok(p instanceof Promise);
+        await p;
+      }
+    });
+
+    it("create sets the meta in the call; list reads it back", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A", labels: ["x"], description: "d" });
+      const guid = await store.create(pair, t, { v: 1, vikunjaId: 7, base: t }, null);
+      const [l] = (await store.list(pair)).filter((x) => x.guid === guid);
+      assert.ok(l);
+      assert.equal(l.meta?.vikunjaId, 7);
+      assert.equal(l.task.title, "A");
+      assert.deepEqual(l.task.labels, ["x"]);
+      assert.equal(await store.locate(pair, guid), "in-scope");
+    });
+
+    it("update returns done, and stale as a value for a wrong expectation or a missing line", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A" });
+      const guid = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+      assert.equal(await store.update(guid, { title: "B" }, t), "done");
+      assert.equal(await store.update(guid, { title: "C" }, t), "stale");
+      assert.equal(await store.update("missing", { title: "C" }, t), "stale");
+      const l = (await store.list(pair)).find((x) => x.guid === guid);
+      assert.equal(l?.task.title, "B");
+    });
+
+    it("park removes the link, null un-parks, setMeta writes and clears", async () => {
+      const { store, pair } = await make();
+      const t = task();
+      const guid = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+      await store.park(guid, "deleted");
+      let l = (await store.list(pair)).find((x) => x.guid === guid);
+      assert.deepEqual(l?.reserved, ["deleted"]);
+      assert.equal(l?.meta, null);
+      await store.park(guid, null);
+      await store.setMeta(guid, { v: 1, vikunjaId: 2, base: t });
+      l = (await store.list(pair)).find((x) => x.guid === guid);
+      assert.deepEqual(l?.reserved, []);
+      assert.equal(l?.meta?.vikunjaId, 2);
+      await store.setMeta(guid, null);
+      l = (await store.list(pair)).find((x) => x.guid === guid);
+      assert.equal(l?.meta, null);
+    });
+
+    it("remove moves child lines up and deletes the line", async () => {
+      const { store, pair } = await make();
+      const t = task();
+      const parent = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+      const child = await store.create(pair, t, { v: 1, vikunjaId: 2, base: t }, parent);
+      assert.equal((await store.list(pair)).find((x) => x.guid === child)?.parentGuid, parent);
+      await store.remove(parent);
+      const rest = await store.list(pair);
+      assert.equal(rest.find((x) => x.guid === parent), undefined);
+      assert.equal(rest.find((x) => x.guid === child)?.parentGuid, null);
+      assert.equal(await store.locate(pair, parent), "gone");
+    });
+
+    it("lease and log round trips", async () => {
+      const { store, pair } = await make();
+      assert.equal(await store.lease(pair), null);
+      await store.setLease(pair, { instance: "A", until: 5 });
+      assert.deepEqual(await store.lease(pair), { instance: "A", until: 5 });
+      await store.setLease(pair, null);
+      assert.equal(await store.lease(pair), null);
+      const entry = { guid: "g", vikunjaId: 1, field: /** @type {const} */ ("title"), local: "a", remote: "b" };
+      const id = await store.log(pair, "conflict", entry);
+      const rows = await store.readLog(pair, "conflict");
+      assert.deepEqual(rows.map((r) => r.id), [id]);
+      assert.deepEqual(rows[0]?.entry, entry);
+      await store.dropLog(pair, "conflict", id);
+      assert.deepEqual(await store.readLog(pair, "conflict"), []);
+    });
+
+    it("rejects only with a typed StoreError", async () => {
+      const { store } = await make();
+      await assert.rejects(store.setMeta("missing", null), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store");
+    });
+  });
+}
+
+/**
+ * @param {string} label
+ * @param {() => Promise<{ remote: TaskRemote, projectId: number }>} make
+ */
+export function remoteContract(label, make) {
+  describe(`Contract TaskRemote: ${label}`, () => {
+    it("G6: check reports exactly one outcome and the origin", async () => {
+      const { remote } = await make();
+      const c = await remote.check();
+      assert.ok(["ok", "network", "auth", "rate", "server", "missing", "insecure"].includes(c.result));
+      assert.equal(typeof c.origin, "string");
+    });
+
+    it("create, get and list agree; the marker travels with the task", async () => {
+      const { remote, projectId } = await make();
+      const t = task({ title: "A", labels: ["x"], due: "2026-03-01" });
+      const id = await remote.create(projectId, t, "G1");
+      const got = await remote.get(id);
+      assert.equal(got.markerGuid, "G1");
+      assert.equal(got.task.title, "A");
+      assert.deepEqual(got.task.labels, ["x"]);
+      assert.equal(got.task.due, "2026-03-01");
+      const l = await remote.list(projectId, {});
+      assert.deepEqual(l.tasks.map((x) => x.id), [id]);
+      assert.equal(l.maxUpdated, got.updated);
+      assert.equal(l.onePage, true);
+      assert.equal(await remote.locate(projectId, id), "in-scope");
+    });
+
+    it("update returns done, and stale as a value", async () => {
+      const { remote, projectId } = await make();
+      const t = task({ title: "A" });
+      const id = await remote.create(projectId, t, null);
+      assert.equal(await remote.update(id, { title: "B" }, t, "G2"), "done");
+      assert.equal(await remote.update(id, { title: "C" }, t), "stale");
+      const got = await remote.get(id);
+      assert.equal(got.task.title, "B");
+      assert.equal(got.markerGuid, "G2");
+      assert.equal(await remote.update(id, {}, got.task, null), "done");
+      assert.equal((await remote.get(id)).markerGuid, null);
+    });
+
+    it("park removes the marker, null un-parks", async () => {
+      const { remote, projectId } = await make();
+      const id = await remote.create(projectId, task(), "G3");
+      await remote.park(id, "deleted");
+      let got = await remote.get(id);
+      assert.deepEqual(got.reserved, ["deleted"]);
+      assert.equal(got.markerGuid, null);
+      await remote.park(id, null);
+      got = await remote.get(id);
+      assert.deepEqual(got.reserved, []);
+    });
+
+    it("remove, then get rejects missing and locate says gone", async () => {
+      const { remote, projectId } = await make();
+      const id = await remote.create(projectId, task(), null);
+      await remote.remove(id);
+      assert.equal(await remote.locate(projectId, id), "gone");
+      await assert.rejects(remote.get(id), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "missing");
+    });
+  });
+}

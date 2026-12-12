@@ -1,0 +1,583 @@
+// @ts-check
+// The second adapter of each port (design file 11): in-memory TaskStore and
+// TaskRemote with fault injection, barriers and request counting.
+
+/**
+ * @typedef {import("../src/engine.js").Task} Task
+ * @typedef {import("../src/engine.js").Pair} Pair
+ * @typedef {import("../src/engine.js").Meta} Meta
+ * @typedef {import("../src/engine.js").LocalTask} LocalTask
+ * @typedef {import("../src/engine.js").RemoteTask} RemoteTask
+ * @typedef {import("../src/engine.js").ReservedKind} ReservedKind
+ * @typedef {import("../src/engine.js").TaskStore} TaskStore
+ * @typedef {import("../src/engine.js").TaskRemote} TaskRemote
+ * @typedef {import("../src/engine.js").RemoteError} RemoteError
+ * @typedef {import("../src/engine.js").StoreError} StoreError
+ * @typedef {{ op: string, from?: number, to?: number, error: string }} Fault
+ * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
+ */
+
+const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
+const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
+
+/** @param {unknown} x */
+const clone = (x) => (x === undefined ? x : structuredClone(x));
+/** @param {unknown} a @param {unknown} b */
+const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * @param {Task} a
+ * @param {Task} b
+ * @param {boolean} withParent
+ */
+function sameTask(a, b, withParent) {
+  return FIELDS.every((f) => (f === "parent" && !withParent) || eq(a[f], b[f]));
+}
+
+/** @param {Partial<Task>} [over] @returns {Task} */
+export function task(over = {}) {
+  return { title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over };
+}
+
+/** @param {string} op @param {string} message @returns {StoreError} */
+export function storeError(op, message) {
+  return { class: "store", op, message };
+}
+
+/** @param {RemoteError["class"]} cls @param {string} [message] @returns {RemoteError} */
+export function remoteError(cls, message = cls) {
+  const status = { auth: 401, rate: 429, server: 500, missing: 404 }[/** @type {"auth"} */ (cls)];
+  return status ? { class: cls, status, message } : { class: cls, message };
+}
+
+/**
+ * Shared fault and barrier machinery. `error` is an error class or
+ * "lost-response" (the write is applied, then a typed error is thrown) or
+ * "partial" (store only: create leaves the line without note lines, then throws).
+ */
+class Hooks {
+  /** @param {boolean} isStore */
+  constructor(isStore) {
+    this.isStore = isStore;
+    /** @type {Fault | null} */ this.fault = null;
+    this.counts = new Map();
+    /** @type {Map<string, { promise: Promise<void>, resolve: () => void, waiting: number, waiters: Array<[number, () => void]> }>} */
+    this.barriers = new Map();
+    /** @type {string[]} */ this.calls = [];
+    this.writes = 0;
+    /** @type {(() => void) | null} */ this.afterWrite = null;
+  }
+
+  /** @param {Fault | null} f */
+  setFault(f) {
+    this.fault = f;
+    this.counts = new Map();
+  }
+
+  /** @param {string} name @returns {Barrier} */
+  barrier(name) {
+    /** @type {() => void} */ let resolve = () => {};
+    const promise = new Promise((r) => (resolve = () => r(undefined)));
+    const b = { promise, resolve, waiting: 0, waiters: /** @type {Array<[number, () => void]>} */ ([]) };
+    this.barriers.set(name, b);
+    return Object.assign(/** @type {Promise<void>} */ (promise), {
+      resolve,
+      reached: (/** @type {number} */ n) =>
+        b.waiting >= n ? Promise.resolve() : new Promise((r) => b.waiters.push([n, () => r(undefined)])),
+    });
+  }
+
+  /** @param {string} op @param {boolean} write @returns {Promise<"ok" | "lost" | "partial">} */
+  async enter(op, write) {
+    this.calls.push(op);
+    const b = this.barriers.get(op);
+    if (b) {
+      b.waiting++;
+      for (const [n, r] of b.waiters) if (b.waiting >= n) r();
+      await b.promise;
+    }
+    return this.hit(op, write);
+  }
+
+  /** @param {string} op @param {boolean} write @returns {"ok" | "lost" | "partial"} */
+  hit(op, write) {
+    const f = this.fault;
+    if (!f) return "ok";
+    const match = f.op === op || (f.op === "write" && write) || (f.op === "store" && this.isStore);
+    if (!match) return "ok";
+    const n = (this.counts.get(f.op) ?? 0) + 1;
+    this.counts.set(f.op, n);
+    if (n < (f.from ?? 1) || n > (f.to ?? Infinity)) return "ok";
+    if (f.error === "lost-response") return "lost";
+    if (f.error === "partial") return "partial";
+    throw this.isStore ? storeError(op, `fault ${f.error}`) : remoteError(/** @type {RemoteError["class"]} */ (f.error));
+  }
+
+  lostError() {
+    return this.isStore ? storeError("lost-response", "lost response") : remoteError("network", "lost response");
+  }
+
+  wrote() {
+    this.writes++;
+    this.afterWrite?.();
+  }
+}
+
+/**
+ * Merge `b` into `a` keeping getters and setters alive (Object.assign would call them).
+ * @template A, B
+ * @param {A} a
+ * @param {B} b
+ * @returns {A & B}
+ */
+function extend(a, b) {
+  return /** @type {A & B} */ (Object.defineProperties(a, Object.getOwnPropertyDescriptors(b)));
+}
+
+/** @param {number} sec */
+const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
+
+/**
+ * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
+ *   meta: Meta | null, reserved: ReservedKind[], initTag: number | null, isTask: boolean }} Line
+ * @typedef {{ guid: string, collectionGuid: string, role: string | null, title: string,
+ *   lease: { instance: string, until: number } | null,
+ *   entries: Array<{ id: string, kind: string, entry: any, picked: any }> }} Rec
+ */
+
+export function fakeStore() {
+  const hooks = new Hooks(true);
+  let seq = 0;
+  /** @type {Map<string, Rec>} */ const records = new Map();
+  /** @type {Map<string, Line>} */ const lines = new Map();
+  const nextGuid = (/** @type {string} */ p) => `${p}${String(++seq).padStart(6, "0")}`;
+  const logRole = (/** @type {string} */ kind) => (kind === "tombstone" ? "tombstones" : "conflicts");
+
+  /** @param {Pair} pair @param {string} role */
+  const roleRecords = (pair, role) =>
+    [...records.values()].filter((r) => r.collectionGuid === pair.collectionGuid && r.role === role).sort((a, b) => (a.guid < b.guid ? -1 : 1));
+  /** @param {Pair} pair */
+  const roles = (pair) => ({
+    target: roleRecords(pair, "target").map((r) => r.guid),
+    conflicts: roleRecords(pair, "conflicts").map((r) => r.guid),
+    tombstones: roleRecords(pair, "tombstones").map((r) => r.guid),
+  });
+  /** @param {Line} l @param {Pair} pair */
+  const inScope = (l, pair) => {
+    const r = records.get(l.recordGuid);
+    return !!r && r.collectionGuid === pair.collectionGuid && r.role !== "conflicts" && r.role !== "tombstones";
+  };
+
+  const api = /** @satisfies {TaskStore} */ ({
+    async list(pair) {
+      await hooks.enter("list", false);
+      return [...lines.values()]
+        .filter((l) => l.isTask && inScope(l, pair))
+        .map((l) => ({
+          guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: { .../** @type {Task} */ (clone(l.task)), parent: null },
+          meta: /** @type {Meta | null} */ (clone(l.meta)), reserved: [...l.reserved], initTag: l.initTag,
+        }));
+    },
+    async locate(pair, guid) {
+      await hooks.enter("locate", false);
+      const l = lines.get(guid);
+      if (!l) return "gone";
+      return inScope(l, pair) ? "in-scope" : "elsewhere";
+    },
+    async create(pair, t, meta, parentGuid, recordGuid) {
+      const mode = await hooks.enter("create", true);
+      const parent = parentGuid ? lines.get(parentGuid) : undefined;
+      const target = roles(pair).target[0];
+      const rec = parent ? parent.recordGuid : recordGuid && records.get(recordGuid)?.collectionGuid === pair.collectionGuid ? recordGuid : target;
+      if (!rec) throw storeError("create", "target record missing");
+      const guid = nextGuid("g");
+      const partial = mode === "partial";
+      lines.set(guid, {
+        guid, recordGuid: rec, parentGuid: parent ? parentGuid : null, isTask: true,
+        task: { .../** @type {Task} */ (clone(t)), parent: null, description: partial ? "" : t.description },
+        meta: /** @type {Meta | null} */ (clone(meta)), reserved: [], initTag: null,
+      });
+      hooks.wrote();
+      if (partial) throw storeError("create", "partial create");
+      if (mode === "lost") throw hooks.lostError();
+      return guid;
+    },
+    async update(guid, changed, expect, parentGuid) {
+      const mode = await hooks.enter("update", true);
+      const l = lines.get(guid);
+      if (!l || !l.isTask || !sameTask(l.task, expect, false)) return "stale";
+      for (const f of FIELDS) if (f !== "parent" && f in changed) /** @type {any} */ (l.task)[f] = clone(/** @type {any} */ (changed)[f]);
+      if (parentGuid !== undefined) l.parentGuid = parentGuid;
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+      return "done";
+    },
+    async setMeta(guid, meta) {
+      const mode = await hooks.enter("setMeta", true);
+      const l = lines.get(guid);
+      if (!l) throw storeError("setMeta", `no line ${guid}`);
+      l.meta = /** @type {Meta | null} */ (clone(meta));
+      l.initTag = null;
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+    },
+    async park(guid, kind) {
+      const mode = await hooks.enter("park", true);
+      const l = lines.get(guid);
+      if (!l) throw storeError("park", `no line ${guid}`);
+      if (kind === null) {
+        l.reserved = [];
+        l.initTag = null;
+      } else {
+        if (!l.reserved.includes(kind)) l.reserved.push(kind);
+        l.meta = null;
+      }
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+    },
+    async remove(guid) {
+      const mode = await hooks.enter("remove", true);
+      const l = lines.get(guid);
+      if (!l) throw storeError("remove", `no line ${guid}`);
+      for (const c of lines.values()) if (c.parentGuid === guid) c.parentGuid = l.parentGuid;
+      lines.delete(guid);
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+    },
+    async lease(pair) {
+      await hooks.enter("lease", false);
+      const r = records.get(roles(pair).target[0] ?? "");
+      return /** @type {{ instance: string, until: number } | null} */ (clone(r?.lease ?? null));
+    },
+    async setLease(pair, lease) {
+      await hooks.enter("setLease", true);
+      const r = records.get(roles(pair).target[0] ?? "");
+      if (!r) throw storeError("setLease", "target record missing");
+      r.lease = /** @type {{ instance: string, until: number } | null} */ (clone(lease));
+      hooks.wrote();
+    },
+    async log(pair, kind, entry) {
+      const mode = await hooks.enter("log", true);
+      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
+      if (!rec) throw storeError("log", `no ${logRole(kind)} record`);
+      const id = nextGuid("e");
+      rec.entries.push({ id, kind, entry: clone(entry), picked: kind === "tombstone" ? false : null });
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+      return id;
+    },
+    async readLog(pair, kind) {
+      await hooks.enter("readLog", false);
+      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
+      return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ id: e.id, entry: /** @type {any} */ (clone(e.entry)), picked: e.picked }));
+    },
+    async dropLog(pair, kind, id) {
+      await hooks.enter("dropLog", true);
+      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
+      if (rec) rec.entries = rec.entries.filter((e) => e.id !== id);
+      hooks.wrote();
+    },
+    async roles(pair) {
+      await hooks.enter("roles", false);
+      return roles(pair);
+    },
+    async ensureRecords(pair, opts = {}) {
+      await hooks.enter("ensureRecords", true);
+      for (const role of RECORD_ROLES) {
+        if (roles(pair)[role].length) continue;
+        if (role === "target" && !opts.createTarget) continue;
+        const guid = nextGuid("r");
+        records.set(guid, { guid, collectionGuid: pair.collectionGuid, role, title: role === "target" ? (opts.createTarget ?? "") : `Vikunja sync: ${role}`, lease: null, entries: [] });
+        hooks.wrote();
+      }
+      return roles(pair);
+    },
+  });
+
+  return extend(api, {
+    hooks,
+    /** @param {Fault | null} f */ fault: (f) => hooks.setFault(f),
+    /** @param {string} name */ barrier: (name) => hooks.barrier(name),
+    get writes() { return hooks.writes; },
+    get calls() { return hooks.calls; },
+    set afterWrite(/** @type {(() => void) | null} */ fn) { hooks.afterWrite = fn; },
+    /** @param {string} op */ callCount: (op) => hooks.calls.filter((c) => c === op).length,
+    resetCounters() { hooks.writes = 0; hooks.calls.length = 0; },
+    // ----- test helpers: the user's actions in Thymer -----
+    /** @param {string} collectionGuid @param {string | null} [role] @param {string} [title] */
+    addRecord(collectionGuid, role = null, title = "") {
+      const guid = nextGuid("r");
+      records.set(guid, { guid, collectionGuid, role, title, lease: null, entries: [] });
+      return guid;
+    },
+    /** @param {string} guid */ deleteRecord(guid) {
+      records.delete(guid);
+      for (const [g, l] of lines) if (l.recordGuid === guid) lines.delete(g);
+    },
+    /** @param {string} recordGuid @param {Task} t @param {{ parentGuid?: string | null, meta?: Meta | null, reserved?: ReservedKind[], initTag?: number | null }} [o] */
+    seed(recordGuid, t, o = {}) {
+      const guid = nextGuid("g");
+      lines.set(guid, { guid, recordGuid, parentGuid: o.parentGuid ?? null, isTask: true, task: { .../** @type {Task} */ (clone(t)) }, meta: /** @type {Meta | null} */ (clone(o.meta ?? null)), reserved: [...(o.reserved ?? [])], initTag: o.initTag ?? null });
+      return guid;
+    },
+    /** @param {string} guid */ line: (guid) => lines.get(guid),
+    /** @param {string} guid @param {Partial<Task>} patch */ edit(guid, patch) {
+      const l = lines.get(guid);
+      if (l) Object.assign(l.task, clone(patch));
+    },
+    /** @param {string} guid */ deleteLine(guid) {
+      const l = lines.get(guid);
+      if (!l) return;
+      for (const c of lines.values()) if (c.parentGuid === guid) c.parentGuid = l.parentGuid;
+      lines.delete(guid);
+    },
+    /** @param {string} guid */ loseStatus(guid) {
+      const l = lines.get(guid);
+      if (l) l.isTask = false;
+    },
+    /** @param {string} guid @param {string} recordGuid */ moveLine(guid, recordGuid) {
+      const l = lines.get(guid);
+      if (l) l.recordGuid = recordGuid;
+    },
+    /** @param {string} guid @param {ReservedKind[]} reserved */ setReserved(guid, reserved) {
+      const l = lines.get(guid);
+      if (l) l.reserved = [...reserved];
+    },
+    /** @param {string} guid @param {string | null} parentGuid */ reparent(guid, parentGuid) {
+      const l = lines.get(guid);
+      if (l) l.parentGuid = parentGuid;
+    },
+    /** @param {string} guid @param {Meta | null} meta */ pokeMeta(guid, meta) {
+      const l = lines.get(guid);
+      if (l) l.meta = /** @type {Meta | null} */ (clone(meta));
+    },
+    /** @param {Pair} pair @param {{ instance: string, until: number } | null} lease */ pokeLease(pair, lease) {
+      const r = records.get(roles(pair).target[0] ?? "");
+      if (r) r.lease = lease;
+    },
+    /** @param {Pair} pair @param {string} kind @param {boolean | "local" | "remote" | "both" | null} picked @param {(e: any) => boolean} [which] */
+    tick(pair, kind, picked, which = () => true) {
+      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
+      for (const e of rec?.entries ?? []) if (e.kind === kind && which(e.entry)) e.picked = picked;
+    },
+    /** @param {Pair} pair @param {string} kind */ entries(pair, kind) {
+      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
+      return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ ...e, entry: /** @type {any} */ (clone(e.entry)) }));
+    },
+    /** @param {Pair} pair */ tasks(pair) {
+      return [...lines.values()].filter((l) => l.isTask && inScope(l, pair));
+    },
+    lineCount: () => lines.size,
+  });
+}
+
+/** @param {{ pageSize?: number, tick?: number, composite?: boolean }} [opts] */
+export function fakeRemote(opts = {}) {
+  const pageSize = opts.pageSize ?? 50;
+  const tick = opts.tick ?? 1;
+  const composite = opts.composite ?? true;
+  const hooks = new Hooks(false);
+  let nextId = 1;
+  let clock = 1_700_000_000;
+  let requests = 0;
+  let labelsSeen = false;
+  const knownLabels = new Set();
+  /** @typedef {{ id: number, projectId: number, updated: number, task: Task, markerGuid: string | null, reserved: ReservedKind[], rawDue: string | null, rawStart: string | null }} Row */
+  /** @type {Map<number, Row>} */ const rows = new Map();
+
+  /** @param {Row} r */ const bump = (r) => { r.updated = clock; clock += tick; };
+  /** @param {string | null} d */ const raw = (d) => (d && /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d);
+  /** @param {Row} r @returns {RemoteTask} */
+  const view = (r) => ({
+    id: r.id, projectId: r.projectId, updated: iso(r.updated), task: /** @type {Task} */ (clone(r.task)),
+    markerGuid: r.markerGuid, reserved: [...r.reserved],
+  });
+  /** @param {string[]} labels */
+  const labelCost = (labels) => {
+    let n = 0;
+    if (!labelsSeen) { labelsSeen = true; n += Math.max(1, Math.ceil(knownLabels.size / 50)); }
+    for (const l of labels) if (!knownLabels.has(l)) { knownLabels.add(l); n++; }
+    return n;
+  };
+
+  const api = /** @satisfies {TaskRemote} */ ({
+    async check() {
+      await hooks.enter("check", false);
+      requests += 2;
+      return { result: "ok", version: "v2.8.0", origin: "https://fake.example" };
+    },
+    async list(projectId, o = {}) {
+      await hooks.enter("list", false);
+      const all = [...rows.values()].filter((r) => r.projectId === projectId);
+      if (o.since === undefined) {
+        const pages = Math.max(1, Math.ceil(all.length / pageSize));
+        for (let i = 0; i < pages; i++) {
+          requests++;
+          if (i > 0) hooks.hit("list", false);
+        }
+        const tasks = all.sort((a, b) => a.id - b.id).map(view);
+        return { tasks, maxUpdated: all.length ? iso(Math.max(...all.map((r) => r.updated))) : null, onePage: all.length <= pageSize, needsFull: false };
+      }
+      const since = Date.parse(o.since) / 1000;
+      const seen = new Map();
+      let cursor = { u: since, id: -1 };
+      let needsFull = false;
+      let pages = 0;
+      for (;;) {
+        requests++;
+        pages++;
+        if (pages > 1) hooks.hit("list", false);
+        const set = all
+          .filter((r) => (composite && cursor.id >= 0 ? r.updated > cursor.u || (r.updated === cursor.u && r.id > cursor.id) : r.updated >= cursor.u))
+          .sort((a, b) => a.updated - b.updated || a.id - b.id);
+        const page = set.slice(0, pageSize);
+        if (page.length && page.every((r) => seen.has(r.id))) { needsFull = true; break; }
+        for (const r of page) seen.set(r.id, r);
+        if (page.length < pageSize) break;
+        const last = /** @type {Row} */ (page[page.length - 1]);
+        cursor = { u: last.updated, id: last.id };
+      }
+      const got = [...seen.values()];
+      return { tasks: got.map(view), maxUpdated: got.length ? iso(Math.max(...got.map((r) => r.updated))) : null, onePage: pages === 1, needsFull };
+    },
+    async get(id) {
+      await hooks.enter("get", false);
+      requests++;
+      const r = rows.get(id);
+      if (!r) throw remoteError("missing");
+      return view(r);
+    },
+    async locate(projectId, id) {
+      await hooks.enter("locate", false);
+      requests++;
+      const r = rows.get(id);
+      return !r ? "gone" : r.projectId === projectId ? "in-scope" : "elsewhere";
+    },
+    async create(projectId, t, markerGuid) {
+      const mode = await hooks.enter("create", true);
+      requests++;
+      const id = nextId++;
+      const r = /** @type {Row} */ ({ id, projectId, updated: 0, task: { ...t, labels: [], parent: null }, markerGuid, reserved: [], rawDue: raw(t.due), rawStart: raw(t.start) });
+      rows.set(id, r);
+      bump(r);
+      hooks.wrote();
+      if (t.labels.length) {
+        requests += 1 + labelCost(t.labels);
+        await hooks.enter("label", false);
+        r.task.labels = [...t.labels];
+        bump(r);
+      }
+      if (t.parent !== null) {
+        requests++;
+        await hooks.enter("parent", false);
+        r.task.parent = t.parent;
+        bump(r);
+      }
+      if (mode === "lost") throw hooks.lostError();
+      return id;
+    },
+    async update(id, changed, expect, markerGuid) {
+      const mode = await hooks.enter("update", true);
+      requests++;
+      const r = rows.get(id);
+      if (!r) throw remoteError("missing");
+      if (!sameTask(r.task, expect, true)) return "stale";
+      requests++;
+      for (const f of ["title", "done", "due", "start", "description"]) {
+        if (!(f in changed)) continue;
+        /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
+        if (f === "due") r.rawDue = raw(r.task.due);
+        if (f === "start") r.rawStart = raw(r.task.start);
+      }
+      if (markerGuid !== undefined) r.markerGuid = markerGuid;
+      bump(r);
+      hooks.wrote();
+      if (changed.labels !== undefined) {
+        requests += 1 + labelCost(changed.labels);
+        await hooks.enter("label", false);
+        r.task.labels = [...changed.labels];
+        bump(r);
+      }
+      if ("parent" in changed) {
+        requests += expect.parent !== null ? 2 : 1;
+        await hooks.enter("parent", false);
+        r.task.parent = changed.parent ?? null;
+        bump(r);
+      }
+      if (mode === "lost") throw hooks.lostError();
+      return "done";
+    },
+    async park(id, kind) {
+      const mode = await hooks.enter("park", true);
+      requests++;
+      const r = rows.get(id);
+      if (!r) throw remoteError("missing");
+      if (kind === null) r.reserved = [];
+      else {
+        if (!r.reserved.includes(kind)) r.reserved.push(kind);
+        r.markerGuid = null;
+      }
+      bump(r);
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+    },
+    async remove(id) {
+      const mode = await hooks.enter("remove", true);
+      requests++;
+      if (!rows.delete(id)) throw remoteError("missing");
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+    },
+  });
+
+  return extend(api, {
+    hooks,
+    /** @param {Fault | null} f */ fault: (f) => hooks.setFault(f),
+    /** @param {string} name */ barrier: (name) => hooks.barrier(name),
+    get requests() { return requests; },
+    get writes() { return hooks.writes; },
+    get calls() { return hooks.calls; },
+    set afterWrite(/** @type {(() => void) | null} */ fn) { hooks.afterWrite = fn; },
+    resetCounters() { requests = 0; hooks.writes = 0; hooks.calls.length = 0; },
+    /** A new remote object per run: label lookups are cached for one run only. */
+    newRun() { labelsSeen = false; },
+    /** @param {number} s */ advance(s) { clock += s; },
+    // ----- test helpers: the user's actions in Vikunja -----
+    /** @param {number} projectId @param {Task} t @param {{ markerGuid?: string | null, reserved?: ReservedKind[] }} [o] */
+    seed(projectId, t, o = {}) {
+      const id = nextId++;
+      const r = /** @type {Row} */ ({ id, projectId, updated: 0, task: /** @type {Task} */ (clone(t)), markerGuid: o.markerGuid ?? null, reserved: [...(o.reserved ?? [])], rawDue: raw(t.due), rawStart: raw(t.start) });
+      for (const l of t.labels) knownLabels.add(l);
+      rows.set(id, r);
+      bump(r);
+      return id;
+    },
+    /** A due date as the server stores it, e.g. "2026-07-15T12:00:00Z" reads back as a date. */
+    /** @param {number} id @param {string} due */ seedRawDue(id, due) {
+      const r = rows.get(id);
+      if (r) {
+        r.rawDue = due;
+        r.task.due = due.endsWith("T12:00:00Z") ? due.slice(0, 10) : due;
+      }
+    },
+    /** @param {number} id */ rawDue: (id) => rows.get(id)?.rawDue,
+    /** @param {number} id */ row: (id) => rows.get(id),
+    /** @param {number} id @param {Partial<Task>} patch */ edit(id, patch) {
+      const r = rows.get(id);
+      if (!r) return;
+      Object.assign(r.task, clone(patch));
+      for (const l of r.task.labels) knownLabels.add(l);
+      bump(r);
+    },
+    /** @param {number} id */ deleteTask(id) { rows.delete(id); },
+    /** @param {number} id @param {number} projectId */ moveTask(id, projectId) {
+      const r = rows.get(id);
+      if (r) { r.projectId = projectId; bump(r); }
+    },
+    /** @param {number} id @param {ReservedKind[]} reserved */ setReserved(id, reserved) {
+      const r = rows.get(id);
+      if (r) { r.reserved = [...reserved]; bump(r); }
+    },
+    /** @param {number} projectId */ tasks: (projectId) => [...rows.values()].filter((r) => r.projectId === projectId),
+  });
+}

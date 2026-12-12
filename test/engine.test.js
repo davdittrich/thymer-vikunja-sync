@@ -1,0 +1,1266 @@
+// @ts-check
+// Behavior tests of the sync engine through `sync` and `audit`, against the fakes
+// (design file 12). Every test name starts with its tag (G1-G10, Breaker, Lease,
+// Config, Records); the goal map is generated from these tags.
+
+// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
+import { describe, it } from "node:test";
+// @ts-ignore same reason
+import assert from "node:assert/strict";
+import { audit, newCache, sync } from "../src/engine.js";
+import { fakeRemote, fakeStore, task } from "./fakes.js";
+import { remoteContract, storeContract } from "./contract.js";
+
+/**
+ * @typedef {import("../src/engine.js").Opts} Opts
+ * @typedef {import("../src/engine.js").Pair} Pair
+ * @typedef {import("../src/engine.js").Deps} Deps
+ * @typedef {import("../src/engine.js").Task} Task
+ * @typedef {Awaited<ReturnType<typeof world>>} World
+ */
+
+const eq = assert.equal;
+const deep = assert.deepEqual;
+
+/**
+ * A pair with its three records, a shared clock and the deps of instance "A".
+ * @param {{ remote?: Parameters<typeof fakeRemote>[0], pair?: Partial<Pair>, others?: Pair[] }} [o]
+ */
+async function world(o = {}) {
+  const store = fakeStore();
+  const remote = fakeRemote(o.remote);
+  /** @type {Pair} */
+  const pair = { id: "p1", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true, ...o.pair };
+  const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [pair, ...(o.others ?? [])] };
+  await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
+  const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
+  const box = { t: 1_800_000_000_000 };
+  /** @type {Deps} */
+  const deps = {
+    store, remote, cache: newCache(), instance: "A", now: () => box.t, config, authBaseUrl: "https://v.example",
+    sleep: async (ms) => { box.t += ms; },
+  };
+  return { store, remote, pair, config, target, box, deps };
+}
+
+/** @param {World} w @param {Partial<Opts>} [o] @param {Pair} [pair] @param {Deps} [deps] */
+async function run(w, o = {}, pair = w.pair, deps = w.deps) {
+  w.remote.newRun();
+  return sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, ...o });
+}
+
+/** @param {World} w */
+function reset(w) {
+  w.store.resetCounters();
+  w.remote.resetCounters();
+}
+
+/** A linked pair: a line with meta and a Vikunja task with its marker, equal to each other.
+ * @param {World} w @param {Partial<Task>} [over]
+ * @param {{ parentGuid?: string | null, parentId?: number | null, pair?: Pair, record?: string }} [o] */
+function link(w, over = {}, o = {}) {
+  const pair = o.pair ?? w.pair;
+  const t = task({ ...over, parent: o.parentId ?? null });
+  const guid = w.store.seed(o.record ?? w.target, t, { parentGuid: o.parentGuid ?? null });
+  const id = w.remote.seed(pair.projectId, t, { markerGuid: guid });
+  w.store.pokeMeta(guid, { v: 1, vikunjaId: id, base: t });
+  return { guid, id };
+}
+
+/** @param {World} w @param {string} guid */
+const lt = (w, guid) => /** @type {Task} */ (w.store.line(guid)?.task);
+/** @param {World} w @param {number} id */
+const rt = (w, id) => /** @type {Task} */ (w.remote.row(id)?.task);
+
+/** The audit is clean and the next run writes nothing. @param {World} w */
+async function settle(w, pair = w.pair) {
+  const a = await audit(pair, w.deps);
+  deep(a.doubleClaims, [], "double claims");
+  deep(a.unlinked, [], "unlinked tasks");
+  reset(w);
+  const r = await run(w, {}, pair);
+  eq(r.halted, undefined, `idle run halted: ${r.halted}`);
+  eq(w.store.writes, 0, `store writes in an idle run: ${w.store.calls.join(",")}`);
+  eq(w.remote.writes, 0, `remote writes in an idle run: ${w.remote.calls.join(",")}`);
+  return a;
+}
+
+/** Every linked line equals its Vikunja task, with the marker pointing back. @param {World} w */
+function assertMirrored(w) {
+  for (const l of w.store.tasks(w.pair)) {
+    if (!l.meta) continue;
+    const r = w.remote.row(l.meta.vikunjaId);
+    if (!r) throw new Error(`remote ${l.meta.vikunjaId} of ${l.guid}`);
+    const par = l.parentGuid ? (w.store.line(l.parentGuid)?.meta?.vikunjaId ?? null) : null;
+    deep({ ...l.task, parent: par }, r.task);
+    eq(r.markerGuid, l.guid);
+  }
+}
+
+/** @param {number} a */
+function mulberry32(a) {
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A store on which every instance believes it holds the lease: the Thymer sync delay at its worst. @param {any} s @param {string} instance */
+const noLease = (s, instance) => Object.assign(Object.create(s), { lease: async () => ({ instance, until: Infinity }), setLease: async () => {} });
+
+describe("engine", () => {
+  // ------------------------------------------------------------------ 1-2
+  it("G1: a second run after a sync makes zero writes", async () => {
+    const w = await world();
+    for (let i = 0; i < 3; i++) {
+      w.store.seed(w.target, task({ title: `L${i}`, due: `2026-03-0${i + 1}` }));
+      w.remote.seed(1, task({ title: `R${i}`, labels: ["a"] }));
+    }
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(r.counts.created, 6);
+    const a = await audit(w.pair, w.deps);
+    eq(a.linkedPairs, 6); // G2's count check: zero writes must not come from skipped tasks
+    eq(a.localCount, 6);
+    eq(a.remoteCount, 6);
+    await settle(w);
+  });
+
+  it("G1: an edit on each side reaches the other in one run", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    const b = link(w, { title: "B", due: "2026-03-01" });
+    w.store.edit(a.guid, { title: "A2" });
+    w.remote.edit(b.id, { due: "2026-04-01", done: true });
+    const r = await run(w);
+    eq(r.counts.updated, 2);
+    eq(rt(w, a.id).title, "A2");
+    eq(lt(w, b.guid).due, "2026-04-01");
+    eq(lt(w, b.guid).done, true);
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 3-7
+  it("G2: 1,000 tasks per side; first sync; Audit equals direct counts", async () => {
+    const w = await world();
+    for (let i = 0; i < 1000; i++) {
+      w.store.seed(w.target, task({ title: `L${i}` }));
+      w.remote.seed(1, task({ title: `R${i}` }));
+    }
+    const r = await run(w);
+    eq(r.halted, undefined);
+    const a = await audit(w.pair, w.deps);
+    eq(a.linkedPairs, 2000);
+    eq(a.localCount, w.store.tasks(w.pair).length);
+    eq(a.remoteCount, w.remote.tasks(1).length);
+    eq(a.localCount, 2000);
+    await settle(w);
+  });
+
+  describe("G2: a fault between the two writes of each create row; the next run adopts", () => {
+    it("Thymer line to Vikunja task: the task exists, the line has no meta", async () => {
+      const w = await world();
+      w.store.seed(w.target, task({ title: "X" }));
+      w.store.fault({ op: "setMeta", from: 1, error: "store" });
+      let r = await run(w);
+      eq(r.halted, "error");
+      eq(w.remote.tasks(1).length, 1);
+      w.store.fault(null);
+      r = await run(w);
+      eq(r.halted, undefined);
+      eq(r.counts.adopted, 1);
+      eq(w.remote.tasks(1).length, 1);
+      eq(w.store.tasks(w.pair).length, 1);
+      await settle(w);
+    });
+
+    it("Vikunja task to Thymer line: a crash before the marker", async () => {
+      const w = await world();
+      w.remote.seed(1, task({ title: "Y", description: "note" }));
+      w.remote.fault({ op: "update", from: 1, error: "network" });
+      let r = await run(w);
+      eq(r.halted, "error");
+      eq(w.store.tasks(w.pair).length, 1);
+      w.remote.fault(null);
+      r = await run(w);
+      eq(r.counts.adopted, 1);
+      eq(w.store.tasks(w.pair).length, 1);
+      eq(w.remote.tasks(1).length, 1);
+      await settle(w);
+      assertMirrored(w);
+    });
+
+    it("Vikunja task to Thymer line: a crash before the full base", async () => {
+      const w = await world();
+      w.remote.seed(1, task({ title: "Y", description: "note" }));
+      w.store.fault({ op: "setMeta", from: 1, error: "store" });
+      let r = await run(w);
+      eq(r.halted, "error");
+      w.store.fault(null);
+      r = await run(w);
+      eq(r.halted, undefined);
+      eq(w.store.tasks(w.pair).length, 1);
+      eq(w.remote.tasks(1).length, 1);
+      await settle(w);
+      assertMirrored(w);
+    });
+  });
+
+  it("G2: barriers make two instances create the same task; the next full run deletes the equal Vikunja copy after a tombstone", async () => {
+    const w = await world();
+    const x = w.store.seed(w.target, task({ title: "X", labels: ["a"] }));
+    /** @type {Deps} */ const depsA = { ...w.deps, store: noLease(w.store, "A") };
+    /** @type {Deps} */ const depsB = { ...w.deps, instance: "B", cache: newCache(), store: noLease(w.store, "B") };
+    const gate = w.remote.barrier("create");
+    const pa = run(w, {}, w.pair, depsA);
+    const pb = run(w, {}, w.pair, depsB);
+    await gate.reached(2);
+    gate.resolve();
+    await Promise.all([pa, pb]);
+    eq(w.remote.tasks(1).length, 2);
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(r.counts.repaired >= 1, true);
+    eq(w.remote.tasks(1).length, 1);
+    const t = w.store.entries(w.pair, "tombstone");
+    eq(t.length, 1);
+    eq(t[0]?.entry.reason, "duplicate");
+    eq(t[0]?.entry.guid, x);
+    eq(w.store.line(x)?.meta?.vikunjaId, w.remote.tasks(1)[0]?.id);
+    await settle(w);
+  });
+
+  it("G2: a copied line becomes new; the original keeps its link", async () => {
+    const w = await world();
+    const o = link(w, { title: "Orig" });
+    const meta = w.store.line(o.guid)?.meta ?? null;
+    const copy = w.store.seed(w.target, task({ title: "Orig" }), { meta });
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(w.store.line(o.guid)?.meta?.vikunjaId, o.id);
+    eq(w.remote.row(o.id)?.markerGuid, o.guid);
+    const cm = w.store.line(copy)?.meta;
+    assert.ok(cm && cm.vikunjaId !== o.id);
+    eq(w.remote.tasks(1).length, 2);
+    await settle(w);
+  });
+
+  it("G2: a Vikunja copy that differs from the original is parked duplicate, never deleted", async () => {
+    const w = await world();
+    const x = w.store.seed(w.target, task({ title: "X" }));
+    const a = w.remote.seed(1, task({ title: "X" }), { markerGuid: x });
+    const b = w.remote.seed(1, task({ title: "X", description: "edited by hand" }), { markerGuid: x });
+    w.store.pokeMeta(x, { v: 1, vikunjaId: a, base: task({ title: "X" }) });
+    const r = await run(w);
+    eq(r.halted, undefined);
+    deep(w.remote.row(b)?.reserved, ["duplicate"]);
+    eq(w.remote.row(b)?.markerGuid, null);
+    eq(rt(w, b).description, "edited by hand");
+    eq(w.remote.row(a)?.markerGuid, x);
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    await settle(w);
+  });
+
+  it("G2: lines that name one task when the marker names none: the lowest GUID keeps the link, the others are parked duplicate", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "Y" }));
+    const meta = { v: 1, vikunjaId: id, base: task({ title: "Y" }) };
+    const g1 = w.store.seed(w.target, task({ title: "Y" }), { meta });
+    const g2 = w.store.seed(w.target, task({ title: "Y" }), { meta });
+    eq((await run(w)).halted, undefined);
+    eq(w.store.line(g1)?.meta?.vikunjaId, id);
+    eq(w.remote.row(id)?.markerGuid, g1);
+    deep(w.store.line(g2)?.reserved, ["duplicate"]);
+    eq(w.store.line(g2)?.meta, null);
+    eq(w.remote.tasks(1).length, 1);
+    await settle(w);
+  });
+
+  for (const side of /** @type {const} */ (["thymer", "vikunja"])) {
+    it(`G3: if the tombstone cannot be written, nothing is removed (${side} side deleted)`, async () => {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const x = link(w, { title: "X" });
+      await run(w);
+      if (side === "thymer") w.store.deleteLine(x.guid);
+      else w.remote.deleteTask(x.id);
+      w.store.fault({ op: "log", from: 1, error: "store" });
+      let r = await run(w);
+      eq(r.halted, "error");
+      assert.ok(side === "thymer" ? w.remote.row(x.id) : w.store.line(x.guid), "the survivor is still there");
+      w.store.fault(null);
+      r = await run(w);
+      eq(r.halted, undefined);
+      eq(w.store.entries(w.pair, "tombstone").length, 1);
+      eq(side === "thymer" ? w.remote.row(x.id) : w.store.line(x.guid), undefined);
+    });
+  }
+
+  it("G2: lost meta is adopted; differing fields become conflicts", async () => {
+    const w = await world();
+    const g = w.store.seed(w.target, task({ title: "A", due: "2026-03-01" }));
+    const id = w.remote.seed(1, task({ title: "A2", due: "2026-03-01" }), { markerGuid: g });
+    const r = await run(w);
+    eq(r.counts.adopted, 1);
+    eq(r.counts.conflicts, 1);
+    eq(w.store.line(g)?.meta?.vikunjaId, id);
+    const c = w.store.entries(w.pair, "conflict");
+    eq(c.length, 1);
+    eq(c[0]?.entry.field, "title");
+    eq(lt(w, g).title, "A");
+    eq(rt(w, id).title, "A2");
+    eq(w.remote.tasks(1).length, 1);
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 8-9
+  for (const mode of /** @type {const} */ (["flag", "delete"])) {
+    it(`G3: deletion on each side, ${mode} mode; each tombstone restores`, async () => {
+      const w = await world({ pair: { deleteMode: mode } });
+      const r2 = w.store.addRecord("C1");
+      const s = link(w, { title: "S" }, { record: r2 });
+      const v = link(w, { title: "V" });
+      link(w, { title: "Keep" });
+      await run(w);
+      w.store.deleteLine(s.guid);
+      w.remote.deleteTask(v.id);
+      let r = await run(w);
+      eq(r.halted, undefined);
+      const tombs = w.store.entries(w.pair, "tombstone");
+      eq(tombs.length, 2);
+      const ts = tombs.find((t) => t.entry.guid === s.guid)?.entry;
+      const tv = tombs.find((t) => t.entry.vikunjaId === v.id)?.entry;
+      eq(ts.side, "thymer");
+      eq(ts.survivor.title, "S");
+      eq(ts.recordGuid, r2);
+      eq(ts.base, null);
+      eq(ts.reason, mode === "flag" ? "deleted" : "delete-mode");
+      eq(tv.side, "vikunja");
+      eq(tv.survivor.title, "V");
+      eq(tv.base.title, "V");
+      eq(tv.mode, mode);
+      if (mode === "flag") {
+        deep(w.remote.row(s.id)?.reserved, ["deleted"]);
+        deep(w.store.line(v.guid)?.reserved, ["deleted"]);
+      } else {
+        eq(w.remote.row(s.id), undefined);
+        eq(w.store.line(v.guid), undefined);
+      }
+      eq((await run(w)).counts.parked + (await run(w)).counts.deleted, 0); // nothing is parked or deleted twice
+      w.store.tick(w.pair, "tombstone", true);
+      r = await run(w);
+      eq(r.counts.restored, 2);
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+      for (const title of ["S", "V"]) {
+        assert.ok(w.store.tasks(w.pair).some((l) => l.task.title === title && l.reserved.length === 0), `line ${title}`);
+        assert.ok(w.remote.tasks(1).some((x) => x.task.title === title && x.reserved.length === 0), `task ${title}`);
+      }
+      if (mode === "flag") eq(w.remote.row(s.id)?.reserved.length, 0); // the same Vikunja task, un-parked
+      await settle(w);
+      assertMirrored(w);
+    });
+  }
+
+  it("G3: child task lines move up; a restored parent does not take them back", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const p = link(w, { title: "P" });
+    const c = link(w, { title: "C" }, { parentGuid: p.guid, parentId: p.id });
+    await run(w);
+    w.remote.deleteTask(p.id);
+    w.remote.edit(c.id, { parent: null }); // the server drops the relation with the parent
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(w.store.line(p.guid), undefined);
+    eq(w.store.line(c.guid)?.parentGuid, null);
+    assert.ok(w.remote.row(c.id));
+    w.store.tick(w.pair, "tombstone", true);
+    eq((await run(w)).counts.restored, 1);
+    eq(w.store.line(c.guid)?.parentGuid, null);
+    assert.ok(w.store.tasks(w.pair).some((l) => l.task.title === "P"));
+    await settle(w);
+  });
+
+  it("G2, G3: a failed listing ends the run with zero writes", async () => {
+    for (const side of /** @type {const} */ (["remote", "store", "page2"])) {
+      const w = await world({ remote: { pageSize: 2 }, pair: { deleteMode: "delete" } });
+      for (let i = 0; i < 5; i++) link(w, { title: `T${i}` });
+      await run(w);
+      w.remote.deleteTask(1); // a deletion the run could act on
+      w.store.edit(w.store.tasks(w.pair)[1]?.guid ?? "", { title: "edited" });
+      reset(w);
+      if (side === "remote") w.remote.fault({ op: "list", from: 1, error: "network" });
+      if (side === "store") w.store.fault({ op: "list", from: 1, error: "store" });
+      if (side === "page2") w.remote.fault({ op: "list", from: 2, error: "server" });
+      const r = await run(w);
+      eq(r.halted, "error", side);
+      eq(r.errors.length, 1, side);
+      eq(w.store.writes, 0, side);
+      eq(w.remote.writes, 0, side);
+      eq(w.store.entries(w.pair, "tombstone").length, 0, side);
+    }
+  });
+
+  // ------------------------------------------------------------------ 10-11
+  it("G4: default waits; a preferred side wins and logs history; a pick applies", async () => {
+    const w = await world();
+    const a = link(w, { title: "T", due: "2026-03-01" });
+    w.store.edit(a.guid, { due: "2026-03-03" });
+    w.remote.edit(a.id, { due: "2026-03-05" });
+    const r = await run(w);
+    eq(r.counts.conflicts, 1);
+    eq(lt(w, a.guid).due, "2026-03-03");
+    eq(rt(w, a.id).due, "2026-03-05");
+    const c = w.store.entries(w.pair, "conflict");
+    eq(c.length, 1);
+    deep({ f: c[0]?.entry.field, l: c[0]?.entry.local, r: c[0]?.entry.remote }, { f: "due", l: "2026-03-03", r: "2026-03-05" });
+    await settle(w); // a waiting conflict writes nothing
+    w.store.tick(w.pair, "conflict", "local");
+    await run(w);
+    eq(rt(w, a.id).due, "2026-03-03");
+    eq(lt(w, a.guid).due, "2026-03-03");
+    eq(w.store.entries(w.pair, "conflict").length, 0);
+    await settle(w);
+
+    const p = await world({ pair: { prefer: "vikunja" } });
+    const b = link(p, { title: "T", due: "2026-03-01" });
+    p.store.edit(b.guid, { due: "2026-03-03" });
+    p.remote.edit(b.id, { due: "2026-03-05" });
+    await run(p);
+    eq(lt(p, b.guid).due, "2026-03-05");
+    eq(rt(p, b.id).due, "2026-03-05");
+    eq(p.store.entries(p.pair, "conflict").length, 0);
+    const h = p.store.entries(p.pair, "history");
+    eq(h.length, 1);
+    eq(h[0]?.entry.local, "2026-03-03");
+    await settle(p);
+  });
+
+  it("G5: title, done, due, date range, labels, description and parent round trip in both directions", async () => {
+    const w = await world();
+    const par = w.store.seed(w.target, task({ title: "Parent", labels: ["b", "a"], due: "2026-05-01", start: "2026-04-28", description: "l1\nl2" }));
+    w.store.seed(w.target, task({ title: "Child", done: true }), { parentGuid: par });
+    const rp = w.remote.seed(1, task({ title: "RParent", labels: ["z"] }));
+    w.remote.seed(1, task({ title: "RChild", description: "d", parent: rp }));
+    eq((await run(w)).halted, undefined);
+    assertMirrored(w);
+    const child = w.remote.tasks(1).find((r) => r.task.title === "Child");
+    eq(child?.task.parent, w.store.line(par)?.meta?.vikunjaId);
+    const rchild = w.store.tasks(w.pair).find((l) => l.task.title === "RChild");
+    eq(rchild?.parentGuid, w.store.tasks(w.pair).find((l) => l.task.title === "RParent")?.guid);
+    await settle(w);
+    // edits in both directions
+    w.store.edit(par, { title: "Parent2", labels: ["a"], description: "x", start: null, due: "2026-06-01" });
+    w.remote.edit(rp, { title: "RParent2", done: true, labels: [], due: "2026-07-01", start: "2026-06-30" });
+    eq((await run(w)).halted, undefined);
+    assertMirrored(w);
+    eq(rt(w, rp).title, "RParent2");
+    eq(lt(w, par).title, "Parent2");
+    await settle(w);
+    // a Vikunja time of exactly 12:00 UTC shows as a date and stays in Vikunja
+    const d = w.remote.seed(1, task({ title: "Noon" }));
+    w.remote.seedRawDue(d, "2026-07-15T12:00:00Z");
+    await run(w);
+    const noon = w.store.tasks(w.pair).find((l) => l.task.title === "Noon");
+    eq(noon?.task.due, "2026-07-15");
+    eq(w.remote.rawDue(d), "2026-07-15T12:00:00Z");
+    await settle(w);
+    eq(w.remote.rawDue(d), "2026-07-15T12:00:00Z");
+    w.store.edit(noon?.guid ?? "", { due: "2026-07-16" });
+    await run(w);
+    eq(w.remote.rawDue(d), "2026-07-16T12:00:00Z");
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 12
+  it("G8, Lease: two instances with writes never execute for one pair while the other's confirmed lease is valid", async () => {
+    const w = await world();
+    w.store.seed(w.target, task({ title: "FromThymer" }));
+    w.remote.seed(1, task({ title: "FromVikunja" }));
+    /** @type {Deps} */ const depsB = { ...w.deps, instance: "B", cache: newCache() };
+    const gate = w.remote.barrier("create");
+    const pa = run(w);
+    await gate.reached(1); // A holds a confirmed lease and is about to write
+    const before = { s: w.store.writes, r: w.remote.writes };
+    const rb = await run(w, {}, w.pair, depsB);
+    eq(rb.halted, "lease");
+    eq(w.store.writes, before.s);
+    eq(w.remote.writes, before.r);
+    gate.resolve();
+    const ra = await pa;
+    eq(ra.halted, undefined);
+    eq(ra.counts.created, 2);
+    eq(await w.store.lease(w.pair), null); // released at the end
+    eq((await run(w, {}, w.pair, depsB)).halted, undefined);
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 13
+  describe("G9: safe first run", () => {
+    /** @param {World} w */
+    function fixture(w) {
+      const same = { local: w.store.seed(w.target, task({ title: "Same", due: "2026-03-01" })), remote: w.remote.seed(1, task({ title: "Same", due: "2026-03-01" })) };
+      w.store.seed(w.target, task({ title: "OnlyL" }));
+      w.remote.seed(1, task({ title: "OnlyR" }));
+      w.store.seed(w.target, task({ title: "Dup" }));
+      w.store.seed(w.target, task({ title: "Dup" }));
+      w.remote.seed(1, task({ title: "Dup" }));
+      w.store.seed(w.target, task({ title: "Dup2" }));
+      w.remote.seed(1, task({ title: "Dup2" }));
+      w.remote.seed(1, task({ title: "Dup2" }));
+      return same;
+    }
+
+    it("an inactive pair makes zero writes and zero requests on every automatic trigger", async () => {
+      const w = await world({ pair: { active: false } });
+      fixture(w);
+      reset(w);
+      for (const o of /** @type {const} */ ([{ kind: "full" }, { kind: "incremental" }, { kind: "full", mode: "dry" }])) {
+        const r = await run(w, o);
+        eq(r.halted, "inactive");
+      }
+      eq(w.store.writes, 0);
+      eq(w.remote.writes, 0);
+      eq(w.remote.requests, 0);
+    });
+
+    it("the confirmed apply links, creates and parks ambiguous tasks on both sides", async () => {
+      const w = await world({ pair: { active: false } });
+      const same = fixture(w);
+      reset(w);
+      const dry = await run(w, { mode: "dry", allowInitialMatch: true });
+      eq(dry.halted, undefined);
+      const plan = dry.plan ?? [];
+      assert.ok(plan.length > 0);
+      eq(w.store.writes + w.remote.writes, 0);
+      eq(plan.filter((p) => p.op === "link").length, 1);
+      eq(plan.filter((p) => p.op === "create").length, 2);
+      eq(plan.filter((p) => p.op === "park").length, 6);
+      const r = await run(w, { allowInitialMatch: true, confirmedPlan: plan });
+      eq(r.halted, undefined); // 6 parks exceed the breaker, but the confirmed plan authorizes them
+      eq(w.store.line(same.local)?.meta?.vikunjaId, same.remote);
+      eq(w.remote.row(same.remote)?.markerGuid, same.local);
+      const parkedL = w.store.tasks(w.pair).filter((l) => l.reserved.includes("unmatched")).length;
+      const parkedR = w.remote.tasks(1).filter((x) => x.reserved.includes("unmatched")).length;
+      eq(parkedL, 3);
+      eq(parkedR, 3);
+      eq(w.store.tasks(w.pair).filter((l) => l.meta).length, 3); // Same, OnlyL, OnlyR
+      w.pair.active = true;
+      const a = await settle(w);
+      eq(a.parked.local, 3);
+      eq(a.parked.remote, 3);
+    });
+
+    it("without the confirmed plan the same apply stops at the breaker", async () => {
+      const w = await world({ pair: { active: false } });
+      fixture(w);
+      reset(w);
+      const r = await run(w, { allowInitialMatch: true });
+      eq(r.halted, "breaker");
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("a plan that changed after confirmation returns plan-changed with the new plan", async () => {
+      const w = await world({ pair: { active: false } });
+      fixture(w);
+      const dry = await run(w, { mode: "dry", allowInitialMatch: true });
+      w.store.seed(w.target, task({ title: "Late" }));
+      reset(w);
+      const r = await run(w, { allowInitialMatch: true, confirmedPlan: dry.plan });
+      eq(r.halted, "plan-changed");
+      assert.ok(r.plan && r.plan.length === (dry.plan?.length ?? 0) + 1);
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+  });
+
+  // ------------------------------------------------------------------ 14
+  it("Breaker: two syncs share deps; one pair loses 60 of 200 links and halts with zero deletions; the other completes; confirmBreaker proceeds", async () => {
+    /** @type {Pair} */
+    const pairB = { id: "p2", collectionGuid: "C2", projectId: 2, deleteMode: "flag", prefer: "none", active: true };
+    const w = await world({ others: [pairB] });
+    await w.store.ensureRecords(pairB, { createTarget: "B" });
+    const tb = /** @type {string} */ ((await w.store.roles(pairB)).target[0]);
+    const a = [];
+    for (let i = 0; i < 200; i++) a.push(link(w, { title: `a${i}` }));
+    const b = [];
+    for (let i = 0; i < 10; i++) b.push(link(w, { title: `b${i}` }, { pair: pairB, record: tb }));
+    await run(w);
+    await run(w, {}, pairB);
+    for (const x of a.slice(0, 60)) w.remote.deleteTask(x.id);
+    for (const x of b.slice(0, 2)) w.remote.deleteTask(x.id);
+    reset(w);
+    const ra = await run(w);
+    eq(ra.halted, "breaker");
+    eq(ra.breaker?.length, 60);
+    eq(w.store.writes, 0);
+    eq(w.remote.writes, 0);
+    const rb = await run(w, {}, pairB);
+    eq(rb.halted, undefined);
+    eq(rb.counts.parked, 2);
+    const rc = await run(w, { confirmBreaker: true });
+    eq(rc.halted, undefined);
+    eq(rc.counts.parked, 60);
+    eq(w.store.tasks(w.pair).filter((l) => l.reserved.includes("deleted")).length, 60);
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 15
+  it("G3: moved out of scope on either side: parked moved, link removed, nothing deleted", async () => {
+    const w = await world();
+    const x = link(w, { title: "X" });
+    const y = link(w, { title: "Y" });
+    const other = w.store.addRecord("C9");
+    w.store.moveLine(x.guid, other);
+    w.remote.moveTask(y.id, 99);
+    const r = await run(w);
+    eq(r.halted, undefined);
+    deep(w.remote.row(x.id)?.reserved, ["moved"]);
+    eq(w.remote.row(x.id)?.markerGuid, null);
+    deep(w.store.line(y.guid)?.reserved, ["moved"]);
+    eq(w.store.line(y.guid)?.meta, null);
+    assert.ok(w.store.line(x.guid) && w.remote.row(y.id)); // nothing deleted
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    eq(w.remote.row(y.id)?.reserved.length, 0); // the task outside the pair is untouched
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 16
+  describe("G10: request counts match each row of the budget table", () => {
+    /** Run with the counters at zero and return the requests the run made. @param {World} w @param {Partial<Opts>} o */
+    async function requests(w, o) {
+      w.remote.resetCounters();
+      const r = await run(w, o);
+      eq(r.halted, undefined);
+      return w.remote.requests;
+    }
+
+    it("idle runs, update rows and create rows", async () => {
+      const w = await world({ remote: { pageSize: 5 } });
+      const t = [];
+      for (let i = 0; i < 12; i++) t.push(link(w, { title: `T${i}`, labels: ["known"] }));
+      await run(w);
+      eq(await requests(w, { kind: "full" }), 3); // ceil(12 / 5)
+      eq(await requests(w, { kind: "incremental" }), 1);
+      const [a, b, c, d] = t;
+      w.store.edit(a?.guid ?? "", { title: "x" });
+      eq(await requests(w, { kind: "incremental" }), 1 + 2); // list + 1 read + 1 update
+      w.store.edit(b?.guid ?? "", { labels: ["known", "z"] });
+      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 1 + 1 + 1); // + bulk labels + lookup + 1 new label
+      w.store.edit(b?.guid ?? "", { labels: ["known"] });
+      await run(w);
+      w.store.reparent(c?.guid ?? "", a?.guid ?? "");
+      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 1); // + parent (no old parent)
+      w.store.reparent(c?.guid ?? "", b?.guid ?? "");
+      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 2); // + parent with the old one removed
+      w.store.seed(w.target, task({ title: "new" }));
+      eq(await requests(w, { kind: "incremental" }), 1 + 1); // list + create
+      w.store.seed(w.target, task({ title: "new2", labels: ["known"] }), { parentGuid: d?.guid ?? null });
+      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 1 + 1 + 1); // list + create + bulk labels + lookup + parent
+      await settle(w);
+    });
+  });
+
+  // ------------------------------------------------------------------ 17
+  it("G1, G10: 200 random edits applied through incremental runs and through full runs give identical end states", async () => {
+    const mk = async () => {
+      const w = await world({ remote: { pageSize: 5 } });
+      const ts = [];
+      for (let i = 0; i < 30; i++) ts.push(link(w, { title: `T${i}` }));
+      await run(w);
+      return { w, ts };
+    };
+    const inc = await mk();
+    const full = await mk();
+    const rnd = mulberry32(20261211);
+    let n = 0;
+    for (let batch = 0; batch < 20; batch++) {
+      for (let e = 0; e < 10; e++) {
+        const op = Math.floor(rnd() * 9);
+        const i = Math.floor(rnd() * 30);
+        const k = n++;
+        for (const { w, ts } of [inc, full]) {
+          const x = ts[i];
+          if (!x) continue;
+          const lineExists = !!w.store.line(x.guid);
+          if (op === 0 && lineExists) w.store.edit(x.guid, { title: `l${k}` });
+          else if (op === 1 && w.remote.row(x.id)) w.remote.edit(x.id, { title: `r${k}` });
+          else if (op === 2 && lineExists) w.store.edit(x.guid, { done: !lt(w, x.guid).done });
+          else if (op === 3 && w.remote.row(x.id)) w.remote.edit(x.id, { due: `2026-0${1 + (k % 9)}-01` });
+          else if (op === 4) w.store.seed(w.target, task({ title: `N${k}` }));
+          else if (op === 5) w.remote.seed(1, task({ title: `M${k}` }));
+          else if (op === 6 && lineExists) w.store.edit(x.guid, { labels: [`l${k % 3}`] });
+          else if (op === 7 && w.remote.row(x.id)) w.remote.edit(x.id, { description: `d${k}` });
+          else if (op === 8 && lineExists && i % 7 === 0) w.store.deleteLine(x.guid);
+        }
+      }
+      eq((await run(inc.w, { kind: "incremental" })).halted, undefined);
+      eq((await run(full.w, { kind: "full" })).halted, undefined);
+    }
+    /** @param {World} w */
+    const snap = (w) => ({
+      local: w.store.tasks(w.pair).map((l) => ({ t: l.task, r: l.reserved, p: l.meta ? w.remote.row(l.meta.vikunjaId)?.task.title : null })).sort((a, b) => (a.t.title < b.t.title ? -1 : 1)),
+      remote: w.remote.tasks(1).map((r) => ({ t: { ...r.task, parent: null }, r: r.reserved, m: r.markerGuid !== null })).sort((a, b) => (a.t.title < b.t.title ? -1 : 1)),
+    });
+    deep(snap(inc.w), snap(full.w));
+    assert.ok(snap(full.w).local.length > 30);
+    // the runs did sync: every line is linked or parked, and no Vikunja task is left without its partner
+    for (const { w } of [inc, full]) {
+      assert.ok(w.store.tasks(w.pair).every((l) => l.meta || l.reserved.length));
+      assert.ok(w.remote.tasks(1).every((r) => r.markerGuid || r.reserved.length));
+    }
+  });
+
+  // ------------------------------------------------------------------ 18-20
+  it("G1: echo: after a writing run, the next incremental run writes nothing", async () => {
+    const w = await world({ remote: { pageSize: 5 } });
+    const t = [];
+    for (let i = 0; i < 12; i++) t.push(link(w, { title: `T${i}` }));
+    await run(w);
+    w.store.edit(t[0]?.guid ?? "", { title: "changed" });
+    eq((await run(w, { kind: "incremental" })).counts.updated, 1);
+    reset(w);
+    const r = await run(w, { kind: "incremental" });
+    eq(r.counts.updated + r.counts.created + r.counts.linked + r.counts.parked, 0);
+    eq(w.store.writes + w.remote.writes, 0);
+  });
+
+  describe("G1: watermark", () => {
+    it("is the largest listed updated, unchanged after a failed run", async () => {
+      const w = await world();
+      const t = link(w, { title: "A" });
+      link(w, { title: "B" });
+      const r = await run(w);
+      const max = w.remote.tasks(1).map((x) => x.updated).reduce((a, b) => Math.max(a, b));
+      eq(r.watermark, new Date(max * 1000).toISOString().replace(".000Z", "Z"));
+      eq(w.deps.cache.watermark, r.watermark);
+      w.store.edit(t.guid, { title: "A2" });
+      w.remote.fault({ op: "update", from: 1, error: "network" });
+      const failed = await run(w, { kind: "incremental" });
+      eq(failed.halted, "error");
+      eq(failed.watermark, undefined);
+      eq(w.deps.cache.watermark, r.watermark);
+    });
+
+    for (const composite of [true, false]) {
+      it(`never passes a tie (composite filter ${composite ? "available" : "unavailable"}); no task of the tie second is missed`, async () => {
+        const w = await world({ remote: { pageSize: 3, tick: 0, composite } });
+        const t = [];
+        for (let i = 0; i < 7; i++) t.push(link(w, { title: `T${i}` })); // all seven share one second
+        await run(w);
+        w.remote.edit(t[5]?.id ?? 0, { title: "late in the tie second" });
+        const r = await run(w, { kind: "incremental" });
+        eq(r.halted, undefined);
+        eq(lt(w, t[5]?.guid ?? "").title, "late in the tie second");
+        w.remote.edit(t[2]?.id ?? 0, { title: "again" });
+        await run(w, { kind: "incremental" });
+        eq(lt(w, t[2]?.guid ?? "").title, "again");
+        await settle(w);
+      });
+    }
+  });
+
+  it("G2, G3: a Thymer deletion on a multi-page pair is noticed by an incremental run through cache.knownLinks", async () => {
+    const w = await world({ remote: { pageSize: 5 } });
+    const t = [];
+    for (let i = 0; i < 12; i++) t.push(link(w, { title: `T${i}` }));
+    await run(w);
+    w.store.deleteLine(t[3]?.guid ?? "");
+    w.remote.resetCounters();
+    const r = await run(w, { kind: "incremental" });
+    eq(r.halted, undefined);
+    deep(w.remote.row(t[3]?.id ?? 0)?.reserved, ["deleted"]);
+    eq(w.remote.calls.filter((c) => c === "list").length, 1); // no full listing
+    eq(w.store.entries(w.pair, "tombstone").length, 1);
+  });
+
+  // ------------------------------------------------------------------ 21-22
+  it("G2: offline: the run halts; finished tasks keep their links; the next run completes", async () => {
+    const w = await world();
+    const t = [];
+    for (let i = 0; i < 6; i++) t.push(link(w, { title: `T${i}` }));
+    for (const x of t) w.store.edit(x.guid, { title: `${lt(w, x.guid).title}!` });
+    w.remote.fault({ op: "write", from: 3, error: "network" });
+    let r = await run(w);
+    eq(r.halted, "error");
+    eq(r.errors[0]?.class, "network");
+    eq(w.remote.writes, 2);
+    eq(w.store.line(t[0]?.guid ?? "")?.meta?.base.title, "T0!"); // finished tasks have their base
+    eq(w.store.line(t[2]?.guid ?? "")?.meta?.base.title, "T2");
+    w.remote.fault(null);
+    r = await run(w);
+    eq(r.halted, undefined);
+    for (const x of t) eq(rt(w, x.id).title, lt(w, x.guid).title);
+    await settle(w);
+  });
+
+  it("G2: lost create response: the next run adopts; no duplicate", async () => {
+    const w = await world();
+    w.store.seed(w.target, task({ title: "X" }));
+    w.remote.fault({ op: "create", from: 1, error: "lost-response" });
+    let r = await run(w);
+    eq(r.halted, "error");
+    w.remote.fault(null);
+    r = await run(w);
+    eq(r.counts.adopted, 1);
+    eq(w.remote.tasks(1).length, 1);
+    await settle(w);
+
+    const v = await world();
+    v.remote.seed(1, task({ title: "Y" }));
+    v.store.fault({ op: "create", from: 1, error: "lost-response" });
+    eq((await run(v)).halted, "error");
+    v.store.fault(null);
+    r = await run(v);
+    eq(r.halted, undefined);
+    eq(v.store.tasks(v.pair).length, 1);
+    eq(v.remote.tasks(1).length, 1);
+    await settle(v);
+  });
+
+  // ------------------------------------------------------------------ 23-24
+  it("G4: stale write: an edit on each side between plan and write gives stale; nothing is overwritten", async () => {
+    const w = await world();
+    const x = link(w, { title: "X" });
+    w.store.edit(x.guid, { title: "L" });
+    let gate = w.remote.barrier("update");
+    let p = run(w);
+    await gate.reached(1);
+    w.remote.edit(x.id, { title: "V" });
+    gate.resolve();
+    let r = await p;
+    eq(r.counts.stale, 1);
+    eq(rt(w, x.id).title, "V");
+    eq(lt(w, x.guid).title, "L");
+    eq((await run(w)).counts.conflicts, 1); // the next run sees both edits
+    eq(w.store.entries(w.pair, "conflict").length, 1);
+
+    // the Thymer side, on a multi-page pair read incrementally: the Vikunja change that
+    // could not be applied must be listed again, so the watermark stays where it was
+    const v = await world({ remote: { pageSize: 3 } });
+    const y = link(v, { title: "Y" });
+    for (let i = 0; i < 9; i++) link(v, { title: `Other${i}` });
+    await run(v);
+    v.remote.edit(y.id, { title: "R" });
+    gate = v.store.barrier("update");
+    p = run(v, { kind: "incremental" });
+    await gate.reached(1);
+    v.store.edit(y.guid, { title: "L2" });
+    gate.resolve();
+    r = await p;
+    eq(r.counts.stale, 1);
+    eq(r.watermark, undefined);
+    eq(lt(v, y.guid).title, "L2");
+    eq(rt(v, y.id).title, "R");
+    eq((await run(v, { kind: "incremental" })).counts.conflicts, 1);
+  });
+
+  it("G3: parking removes the link; removing the tag un-parks; nothing is parked again", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    const v = link(w, { title: "V" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    w.remote.deleteTask(v.id);
+    await run(w);
+    eq(w.remote.row(s.id)?.markerGuid, null);
+    eq(w.store.line(v.guid)?.meta, null);
+    const again = await run(w);
+    eq(again.counts.parked, 0);
+    eq(w.store.entries(w.pair, "tombstone").length, 2);
+    w.remote.setReserved(s.id, []);
+    w.store.setReserved(v.guid, []);
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(r.counts.created, 2); // each un-parked task joins as new and gets a partner
+    eq(w.store.entries(w.pair, "tombstone").length, 2); // nothing parked or deleted again
+    eq(w.remote.row(s.id)?.reserved.length, 0);
+    assert.ok(w.remote.row(s.id)?.markerGuid);
+    await settle(w);
+    assertMirrored(w);
+  });
+
+  // ------------------------------------------------------------------ 25
+  it("G3: tombstones: a restore whose survivor gained a new link only resolves", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    await run(w);
+    w.remote.setReserved(s.id, []); // the user un-parks the survivor by hand
+    await run(w); // it joins as new: a line is made and linked
+    eq(w.store.entries(w.pair, "tombstone").length, 1);
+    const lines = w.store.tasks(w.pair).length;
+    w.store.tick(w.pair, "tombstone", true);
+    const r = await run(w);
+    eq(r.counts.restored, 0);
+    eq(w.store.tasks(w.pair).length, lines);
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    await settle(w);
+  });
+
+  it("G3: tombstones: a restored line returns to its original record, or to the target record when that is gone", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const r2 = w.store.addRecord("C1");
+    const a = link(w, { title: "A" }, { record: r2 });
+    const b = link(w, { title: "B" }, { record: r2 });
+    await run(w);
+    w.store.deleteLine(a.guid);
+    w.store.deleteLine(b.guid);
+    await run(w);
+    w.store.deleteRecord(r2);
+    const tombs = w.store.entries(w.pair, "tombstone");
+    eq(tombs.length, 2);
+    w.store.tick(w.pair, "tombstone", true, (e) => e.survivor.title === "A");
+    await run(w);
+    eq(w.store.tasks(w.pair).find((l) => l.task.title === "A")?.recordGuid, w.target); // original record gone
+    // a restore into an original record that still exists
+    const w2 = await world({ pair: { deleteMode: "delete" } });
+    const rec = w2.store.addRecord("C1");
+    const c = link(w2, { title: "C" }, { record: rec });
+    await run(w2);
+    w2.store.deleteLine(c.guid);
+    await run(w2);
+    w2.store.tick(w2.pair, "tombstone", true);
+    await run(w2);
+    eq(w2.store.tasks(w2.pair).find((l) => l.task.title === "C")?.recordGuid, rec);
+    await settle(w2);
+  });
+
+  it("G3: tombstones: 520 deletions leave the newest 500", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    w.deps.now = () => ++w.box.t; // distinct tombstone times
+    const t = [];
+    for (let i = 0; i < 520; i++) t.push(link(w, { title: `T${i}` }));
+    await run(w);
+    for (const x of t) w.remote.deleteTask(x.id);
+    const r = await run(w, { confirmBreaker: true });
+    eq(r.halted, undefined);
+    const kept = w.store.entries(w.pair, "tombstone");
+    eq(kept.length, 500);
+    const dropped = new Set(t.slice(0, 20).map((x) => x.id));
+    assert.ok(kept.every((k) => !dropped.has(k.entry.vikunjaId)), "the oldest 20 are the ones dropped");
+  });
+
+  // ------------------------------------------------------------------ 26
+  describe("G4: conflicts", () => {
+    /** @param {World} w */
+    async function conflicted(w) {
+      const a = link(w, { title: "T" });
+      w.store.edit(a.guid, { title: "L" });
+      w.remote.edit(a.id, { title: "V" });
+      await run(w);
+      return a;
+    }
+
+    it("an edit made before a pick is applied reopens the entry", async () => {
+      const w = await world();
+      const a = await conflicted(w);
+      w.store.tick(w.pair, "conflict", "local");
+      w.remote.edit(a.id, { title: "V2" });
+      await run(w);
+      const c = w.store.entries(w.pair, "conflict");
+      eq(c.length, 1);
+      eq(c[0]?.entry.remote, "V2");
+      eq(c[0]?.picked, null); // the tick is cleared
+      eq(rt(w, a.id).title, "V2");
+      eq(lt(w, a.guid).title, "L");
+    });
+
+    it("a double tick is no pick", async () => {
+      const w = await world();
+      const a = await conflicted(w);
+      w.store.tick(w.pair, "conflict", "both");
+      await run(w);
+      eq(w.store.entries(w.pair, "conflict").length, 1);
+      eq(rt(w, a.id).title, "V");
+      eq(lt(w, a.guid).title, "L");
+    });
+
+    it("entries converged by hand are removed", async () => {
+      const w = await world();
+      const a = await conflicted(w);
+      eq(w.store.entries(w.pair, "conflict").length, 1);
+      w.store.edit(a.guid, { title: "V" });
+      await run(w);
+      eq(w.store.entries(w.pair, "conflict").length, 0);
+      await settle(w);
+    });
+
+    it("one entry per task and field", async () => {
+      const w = await world();
+      const a = link(w, { title: "T", description: "d" });
+      w.store.edit(a.guid, { title: "L", description: "dl" });
+      w.remote.edit(a.id, { title: "V", description: "dv" });
+      await run(w);
+      await run(w);
+      await run(w, { kind: "incremental" });
+      deep(w.store.entries(w.pair, "conflict").map((c) => c.entry.field).sort(), ["description", "title"]);
+    });
+  });
+
+  // ------------------------------------------------------------------ 27-28
+  describe("Lease", () => {
+    it("a claim that loses the re-read does not execute", async () => {
+      const w = await world();
+      w.store.seed(w.target, task({ title: "X" }));
+      w.deps.sleep = async (ms) => {
+        w.box.t += ms;
+        w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+      };
+      const r = await run(w);
+      eq(r.halted, "lease");
+      eq(w.remote.writes, 0);
+    });
+
+    it("a lost lease stops a running execute loop at once", async () => {
+      const w = await world();
+      for (let i = 0; i < 5; i++) w.store.seed(w.target, task({ title: `X${i}` }));
+      let first = true;
+      w.remote.afterWrite = () => {
+        if (!first) return;
+        first = false;
+        w.box.t += 70_000;
+        w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+      };
+      const r = await run(w);
+      eq(r.halted, "lease");
+      eq(w.remote.writes, 1);
+      eq((await w.store.lease(w.pair))?.instance, "B"); // not cleared by the loser
+    });
+
+    it("an expired lease is taken over; a lease more than 4 minutes in the future counts as expired", async () => {
+      for (const until of [-1, 300_000]) {
+        const w = await world();
+        w.store.seed(w.target, task({ title: "X" }));
+        w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + until });
+        const r = await run(w);
+        eq(r.halted, undefined, `until ${until}`);
+        eq(r.counts.created, 1);
+        eq(await w.store.lease(w.pair), null);
+      }
+    });
+  });
+
+  it("G8: idle runs make zero lease writes; a dry run never writes the lease", async () => {
+    const w = await world();
+    link(w, { title: "A" });
+    const b = link(w, { title: "B" });
+    reset(w);
+    await run(w);
+    eq(w.store.callCount("setLease"), 0);
+    w.store.edit(b.guid, { title: "B2" });
+    await run(w, { mode: "dry" });
+    eq(w.store.callCount("setLease"), 0);
+    eq(w.store.writes + w.remote.writes, 0);
+    await run(w);
+    eq(w.store.callCount("setLease"), 2); // claim and release
+  });
+
+  // ------------------------------------------------------------------ 29
+  describe("Config, G7: invalid configuration halts with zero requests", () => {
+    /** @param {(w: World) => void | Promise<void>} mutate @param {Parameters<typeof world>[0]} [o] */
+    async function halts(mutate, o) {
+      const w = await world(o);
+      link(w, { title: "A" });
+      await mutate(w);
+      reset(w);
+      const r = await run(w);
+      eq(r.halted, "config");
+      eq(w.remote.requests, 0);
+      eq(w.store.writes + w.remote.writes, 0);
+    }
+    it("repeated IDs", async () => {
+      await halts((w) => { w.config.pairs.push({ ...w.pair, id: "p2", projectId: 2 }); });
+      await halts((w) => { w.config.pairs.push({ ...w.pair, id: "p2", collectionGuid: "C2" }); });
+    });
+    it("values out of range", async () => {
+      await halts((w) => { w.config.fullMinutes = 5; });
+      await halts((w) => { w.config.intervalMinutes = 0; });
+      await halts((w) => { w.pair.projectId = 0; });
+    });
+    it("a changed address", async () => {
+      await halts((w) => { w.deps.authBaseUrl = "https://other.example"; });
+    });
+    it("a plain-HTTP address that is not loopback", async () => {
+      await halts((w) => { w.config.baseUrl = "http://v.example"; w.deps.authBaseUrl = "http://v.example"; });
+    });
+    it("a loopback address over plain HTTP is accepted", async () => {
+      const w = await world();
+      w.config.baseUrl = "http://localhost:3456";
+      w.deps.authBaseUrl = "http://localhost:3456";
+      w.store.seed(w.target, task({ title: "A" }));
+      const r = await run(w);
+      eq(r.halted, undefined);
+      eq(r.counts.created, 1);
+    });
+    it("meta version 2", async () => {
+      await halts((w) => {
+        const l = w.store.tasks(w.pair)[0];
+        if (l?.meta) w.store.pokeMeta(l.guid, { ...l.meta, v: 2 });
+      });
+    });
+  });
+
+  // ------------------------------------------------------------------ 30
+  it("G10: one-page pair: an incremental run lists the project in one request and notices a Vikunja deletion; a full page continues paging", async () => {
+    const w = await world({ remote: { pageSize: 10 } });
+    const t = [];
+    for (let i = 0; i < 4; i++) t.push(link(w, { title: `T${i}` }));
+    await run(w);
+    eq(w.deps.cache.onePage, true);
+    w.remote.deleteTask(t[1]?.id ?? 0);
+    w.remote.resetCounters();
+    const r = await run(w, { kind: "incremental" });
+    eq(r.halted, undefined);
+    eq(w.remote.calls.filter((c) => c === "list").length, 1);
+    eq(w.remote.calls.filter((c) => c === "get").length, 0);
+    deep(w.store.line(t[1]?.guid ?? "")?.reserved, ["deleted"]);
+    for (let i = 0; i < 12; i++) link(w, { title: `U${i}` }); // 15 tasks now: the project no longer fits one page
+    w.remote.resetCounters();
+    await run(w, { kind: "incremental" });
+    eq(w.remote.requests, 2); // the listing continues to the second page
+  });
+
+  // ------------------------------------------------------------------ 31
+  it("G2: a failed label call leaves the base unwritten; the next run retries", async () => {
+    const w = await world();
+    const x = link(w, { title: "X", labels: ["a"] });
+    w.store.edit(x.guid, { title: "N", labels: ["a", "b"] });
+    w.remote.fault({ op: "label", from: 1, error: "network" });
+    let r = await run(w);
+    eq(r.halted, "error");
+    eq(rt(w, x.id).title, "N");
+    deep(rt(w, x.id).labels, ["a"]);
+    eq(w.store.line(x.guid)?.meta?.base.title, "X");
+    w.remote.fault(null);
+    r = await run(w);
+    eq(r.halted, undefined);
+    deep(rt(w, x.id).labels, ["a", "b"]);
+    eq(w.store.line(x.guid)?.meta?.base.title, "N");
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 32
+  describe("G9: removing an unmatched tag", () => {
+    /** @param {World} w @param {number} nLocal @param {number} nRemote */
+    async function ambiguous(w, nLocal, nRemote) {
+      const l = [];
+      const r = [];
+      for (let i = 0; i < nLocal; i++) l.push(w.store.seed(w.target, task({ title: "T", due: "2026-03-01" })));
+      for (let i = 0; i < nRemote; i++) r.push(w.remote.seed(1, task({ title: "T", due: "2026-03-01" })));
+      eq((await run(w, { allowInitialMatch: true, confirmBreaker: true })).halted, undefined);
+      w.pair.active = true;
+      return { l, r };
+    }
+
+    it("links to the one tagged task on the other side", async () => {
+      const w = await world({ pair: { active: false } });
+      const { l, r } = await ambiguous(w, 2, 1);
+      for (const g of l) deep(w.store.line(g)?.reserved, ["unmatched"]);
+      w.store.setReserved(l[0] ?? "", []);
+      const res = await run(w);
+      eq(res.counts.linked, 1);
+      eq(w.store.line(l[0] ?? "")?.meta?.vikunjaId, r[0]);
+      eq(w.remote.row(r[0] ?? 0)?.reserved.length, 0);
+      eq(w.remote.row(r[0] ?? 0)?.markerGuid, l[0]);
+      deep(w.store.line(l[1] ?? "")?.reserved, ["unmatched"]); // the other one stays parked
+      eq(w.remote.tasks(1).length, 1);
+      await settle(w);
+    });
+
+    it("creates a partner when several tagged tasks match; no duplicate", async () => {
+      const w = await world({ pair: { active: false } });
+      const { l, r } = await ambiguous(w, 1, 2);
+      w.store.setReserved(l[0] ?? "", []);
+      const res = await run(w);
+      eq(res.counts.created, 1);
+      eq(w.remote.tasks(1).length, 3);
+      for (const id of r) deep(w.remote.row(id)?.reserved, ["unmatched"]);
+      eq(w.remote.tasks(1).filter((x) => x.markerGuid === l[0]).length, 1);
+      await settle(w);
+    });
+  });
+
+  // ------------------------------------------------------------------ 33-34
+  it("G2, G4: a fault between creating a line and its note lines leaves the Vikunja description intact", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "R", description: "D" }));
+    w.store.fault({ op: "create", from: 1, error: "partial" });
+    let r = await run(w);
+    eq(r.halted, "error");
+    eq(rt(w, id).description, "D");
+    w.store.fault(null);
+    r = await run(w);
+    eq(r.halted, undefined);
+    eq(rt(w, id).description, "D");
+    eq(w.store.tasks(w.pair).length, 1);
+    eq(w.store.tasks(w.pair)[0]?.task.description, "D");
+    await settle(w);
+  });
+
+  it("G2: with the Q4 fallback, a line with a #vs-init tag and no meta is adopted; the tag is removed", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "R", description: "D" }));
+    const g = w.store.seed(w.target, task({ title: "R" }), { initTag: id });
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(r.counts.adopted, 1);
+    eq(w.store.line(g)?.initTag, null);
+    eq(w.store.line(g)?.meta?.vikunjaId, id);
+    eq(lt(w, g).description, "D");
+    eq(w.remote.row(id)?.markerGuid, g);
+    eq(w.remote.tasks(1).length, 1);
+    await settle(w);
+  });
+
+  // ------------------------------------------------------------------ 35
+  describe("Records", () => {
+    it("activation creates the target and both log records with their roles", async () => {
+      const store = fakeStore();
+      /** @type {Pair} */
+      const pair = { id: "p", collectionGuid: "Cx", projectId: 5, deleteMode: "flag", prefer: "none", active: false };
+      const roles = await store.ensureRecords(pair, { createTarget: "Vikunja: X" });
+      deep([roles.target.length, roles.conflicts.length, roles.tombstones.length], [1, 1, 1]);
+      deep(await store.ensureRecords(pair), roles); // idempotent
+    });
+
+    it("a deleted log record is recreated empty", async () => {
+      const w = await world();
+      link(w, { title: "A" });
+      const before = await w.store.roles(w.pair);
+      w.store.deleteRecord(before.conflicts[0] ?? "");
+      eq((await run(w)).halted, undefined);
+      const after = await w.store.roles(w.pair);
+      eq(after.conflicts.length, 1);
+      assert.notEqual(after.conflicts[0], before.conflicts[0]);
+      eq(w.store.entries(w.pair, "conflict").length, 0);
+    });
+
+    it("a deleted target record returns target-missing", async () => {
+      const w = await world();
+      link(w, { title: "A" });
+      w.store.deleteRecord(w.target);
+      reset(w);
+      const r = await run(w);
+      eq(r.halted, "target-missing");
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("a second record with the same role is reported by Audit; the lowest GUID wins", async () => {
+      const w = await world();
+      link(w, { title: "A" });
+      const extra = w.store.addRecord("C1", "conflicts");
+      const a = await audit(w.pair, w.deps);
+      deep(a.roleConflicts, [extra]);
+    });
+  });
+});
+
+storeContract("fakeStore", async () => {
+  const store = fakeStore();
+  /** @type {Pair} */
+  const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
+  await store.ensureRecords(pair, { createTarget: "t" });
+  return { store, pair };
+});
+remoteContract("fakeRemote", async () => ({ remote: fakeRemote(), projectId: 1 }));
