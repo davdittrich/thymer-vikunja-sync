@@ -347,7 +347,7 @@ date without time: Thymer shows the date only, and Vikunja keeps its time,
 because the plugin writes the date back only when the Thymer date changes.
 
 **Reserved tags and labels** carry state, never content: `vikunja-deleted`,
-`vikunja-moved`, `vikunja-duplicate`, `vikunja-unmatched` and `vs-init-<id>`
+`vikunja-moved`, `vikunja-duplicate` and `vikunja-unmatched`
 in Thymer; `thymer-deleted`, `thymer-moved`, `thymer-duplicate`,
 `thymer-unmatched` and `thymer-sync:<guid>` in Vikunja.
 
@@ -374,10 +374,8 @@ run finish an interrupted create instead of repeating it:
 Writing the full base last means a crash can never make an empty local
 description look like a deliberate deletion of the Vikunja description.
 
-**If Q4 fails** (the line and its meta cannot appear in one call), the line is
-created with a temporary text tag `#vs-init-<vikunjaId>` in its first
-segments, which are part of the creating call; the tag is removed after the
-meta is written. A line with that tag is adopted like a line with meta.
+Q4 passed: the line and its meta appear in one call, so no fallback tag
+exists.
 
 **Duplicates.** Three rules keep them rare and short-lived:
 
@@ -703,7 +701,7 @@ decisions are in the header's reports.
     line and its marker to appear together.
 *   **Reason for Rejection**: Rejected by author (D1, round 1 report): a third
     ID and a pending state on both sides, for a crash window that the
-    `#vs-init` tag already closes.
+    meta in the creating call (Q4) already closes.
 
 ### C. Link storage: a table on the device
 
@@ -835,7 +833,7 @@ the rows of the assumptions register, which step 1 settles.
 | Line meta persists and syncs | Q2 | link, base | as designed | stop the build | persists: pass (app restart, move, indent); syncs to a second device: untested |
 | Records take meta | Q2 | roles, lease | record meta | reserved first line in the record | fail: no `setMetaProperty` on records; reserved first line applies |
 | GUIDs survive move and undo | Q3 | link, deletion | as designed | stop the build | move and indent: pass; undo: untested |
-| Meta set in the creating call | Q4 | Thymer create | as designed | `#vs-init` tag | pass (`properties {key}`); task status not set by the call |
+| Meta set in the creating call | Q4 | Thymer create | as designed | none needed | pass (`properties {key}`); task status not set by the call |
 | Updates reset omitted fields | Q5 | Vikunja update | full-task update | full-task update (harmless) | confirmed: priority, description, due_date reset; send the full task |
 | Hidden comment survives the editor | Q6 | marker | comment | last-line token, then label | fail; last-line token survived |
 | Listing endpoint, paging, `updated` filter, composite tie filter, `GET` lookups | Q7 | file 9 endpoints, keyset paging | as recorded | full listings; ties read in full | pass on `/tasks?filter`; tie filter checked on 4 ties only |
@@ -929,7 +927,6 @@ Validation uses the ranges above. Constants, all in `src/engine.js`:
 | --- | --- | --- |
 | `davdittrich.vikunja-sync.auth` | `localStorage` | `{ baseUrl, token }` |
 | `davdittrich.vikunja-sync.instance` | `localStorage` | random ID, made once per device |
-| `davdittrich.vikunja-sync.watermark.<pairId>` | `localStorage` | server `updated` string |
 | `davdittrich.vikunja-sync.lastFull.<pairId>` | `localStorage` | epoch ms |
 | `davdittrich.vikunja-sync.diag` | `localStorage` | diagnostics temporary IDs |
 | `davdittrich.vikunja-sync` | line meta | `Meta` JSON |
@@ -948,7 +945,7 @@ Task       = { title: string, done: boolean, due: string | null,
                parent: number | null }               // parent's Vikunja ID
 ReservedKind = "deleted" | "moved" | "duplicate" | "unmatched"
 LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
-               meta: Meta | null, reserved: ReservedKind[], initTag: number | null }
+               meta: Meta | null, reserved: ReservedKind[] }
 RemoteTask = { id, projectId, updated: string, task: Task,
                markerGuid: string | null, reserved: ReservedKind[] }
 Meta       = { v: 1, vikunjaId: number, base: Task }
@@ -1057,8 +1054,9 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     *   Scheduling: every event (load, focus, becoming visible or hidden,
         timer tick, a command, a finished run, a token change) goes to
         `schedule.decide`, and `plugin.js` carries out its answer: start a
-        run of a given kind, keep one pending run, save the watermark and
-        `lastFull`, or halt. The tick is `setInterval(intervalMinutes ×
+        run of a given kind, keep one pending run, save `lastFull`, or
+        halt. The watermark stays in memory (`cache.watermark`); every load
+        starts with a full run. The tick is `setInterval(intervalMinutes ×
         60_000)`.
     *   Each run holds `navigator.locks.request("davdittrich.vikunja-sync:" +
         pair.id, …)` (fallback: an in-window flag) and builds a new remote.
@@ -1130,7 +1128,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         cleared in `finally`.
     *   Parent: the nearest ancestor task line in scope; for Vikunja, the
         `parenttask` relation with the lowest ID inside the pair; a cycle is
-        rejected and reported in `errors`. Restores run parents before
+        rejected and reported as a warning (`rep.cycles`), not as an error;
+        its tasks sync without the parent link. Restores run parents before
         children; a child whose parent cannot be restored goes to the top.
     *   End of a full run: tombstones beyond `TOMBSTONE_KEEP` and history
         beyond `HISTORY_KEEP` are dropped, oldest first.
@@ -1196,7 +1195,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     *   Reading: title from `text`, `bold`, `italic`, `code`, `link` and `ref`
         segments; the first `datetime` segment is due (a range gives start
         and due); `hashtag` segments are labels, reserved ones go to
-        `reserved` or `initTag`; description from child lines with no task
+        `reserved`; description from child lines with no task
         status and no children.
     *   Writing changes only the segments of changed fields; other segments,
         rich formatting and reserved tags stay. Dates are built with
@@ -1209,7 +1208,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     | --- | --- |
     | `list` | `collection.getAllRecords()`, each record's line items; log records skipped by role |
     | `locate` | `data.getLineItem(guid)`, then `getRecord()` and its collection |
-    | `create` | `parentLine.getRecord()` or the target record; `createLineItem(parent, after, "task", segments, properties)` with the meta in `properties` (Q4; else the `#vs-init` tag); `setTaskStatus` if Q4 cannot set it; then one `createLineItem` per note line |
+    | `create` | `parentLine.getRecord()` or the target record; `createLineItem(parent, after, "task", segments, properties)` with the meta in `properties` (Q4); `setTaskStatus` if Q4 cannot set it; then one `createLineItem` per note line |
     | `update` | re-read and compare with `expect` (synchronous), then `setSegments`, `setTaskStatus`, leaf note lines created, changed or deleted; parent via `move(newParent, after)` (L2620), the record as parent and its last top-level line as `after` for the top level |
     | `setMeta` | `setMetaProperty("davdittrich.vikunja-sync", json)` |
     | `park` | `setSegments` adding or removing the reserved hashtag; `setMetaProperty(key, null)` |
@@ -1311,8 +1310,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         creates a partner when there is none or several; no duplicate.
     33. G2, G4: a fault between creating a line and its note lines leaves the
         Vikunja description intact.
-    34. G2: with the Q4 fallback, a line with a `#vs-init` tag and no meta is
-        adopted; the tag is removed.
+    34. (Removed: Q4 passed, so the Thymer create has no fallback tag.)
     35. Records: activation creates the target and both log records with
         their roles; a deleted log record is recreated empty; a deleted
         target record returns `target-missing`; a second record with the
@@ -1386,7 +1384,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     | Q1 | none | `GET /api/v1/info`, then an authenticated project list | `fetch("https://api.github.com/zen")` | both succeed; origin recorded | platform unsupported |
     | Q2 | test line, test record | set meta; read back; reload; move; indent; copy; second device; record meta; values of 1–64 KB | read back on the same line at once | line meta survives all but copy; copy behavior, record support and size recorded | stop the build; record meta missing → reserved-line fallback |
     | Q3 | test line | move, indent, delete then undo | GUID before | same GUID | stop the build |
-    | Q4 | test record | `createLineItem` with meta and status in its call; read at once | meta set later on another line | meta present; status recorded | use the `#vs-init` fallback |
+    | Q4 | test record | `createLineItem` with meta and status in its call; read at once | meta set later on another line | meta present; status recorded | redesign the Thymer create |
     | Q5 | test task with priority 3 | update sending only `title` | read before | priority after the update recorded | if reset: send the full task (planned); if kept: also fine |
     | Q6 | two test tasks, one per description marker form | user edits both in the Vikunja UI | markers read before | first form that survives | label form |
     | Q7 | projects `VS-Diag-A` and `VS-Diag-B` made by "start"; 60 tasks in A (10 done, 5 with labels, 2 parent–child pairs; 28 sharing one `updated` second through one bulk update, only when the author sets `custom.allowBulk`; the first 120-task, 60-bulk form took a small server down on 2026-12-12); one task moved to B, one deleted; all IDs recorded | find the `/api/v1` base and view IDs; candidate listings `/api/v1/projects/{id}/views/{view}/tasks` and `/api/v1/tasks/all?filter=project = {id}`; sort; `updated >=`; `GET` on the moved and the deleted task | `GET` by each recorded ID | counts equal; labels and relations equal; moved task `elsewhere`, deleted task `gone`; composite tie filter works or not; page size and precision recorded | fix the endpoint or stay with full listings |

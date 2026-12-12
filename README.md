@@ -104,7 +104,8 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
 3. If the collection has no target record yet, the plugin picks the record
    for tasks that come from Vikunja. Open a record of the collection in a
    panel first, and the plugin offers to use it (its lines stay). Otherwise it
-   offers to create a record named `Vikunja: project <ID>`. It also creates
+   offers to create a record named `Vikunja: <project title>` (`Vikunja: project
+   <ID>` when the project list cannot load). It also creates
    two log records: "Vikunja sync: conflicts" and "Vikunja sync: tombstones".
 4. The plugin runs a dry run and shows its plan, for example "3 create in
    Vikunja, 2 create in Thymer". It writes nothing before you choose
@@ -166,7 +167,6 @@ These carry state. Do not use them for other purposes.
 | `#vikunja-moved` | `thymer-moved` | The other side moved out of the pair. Parked. |
 | `#vikunja-duplicate` | `thymer-duplicate` | A duplicate. Parked. |
 | `#vikunja-unmatched` | `thymer-unmatched` | An ambiguous match. Parked. |
-| `#vs-init-<n>` | | A temporary tag while a task is being created. The plugin removes it. |
 | | `thymer-sync:<guid>` | Link marker label, used when the description token is not available. |
 
 A parked task gets no writes. Remove the tag or label by hand to unpark it.
@@ -298,8 +298,8 @@ before it sends the token there. If the server rejects the token, syncing
 stops until you enter a new one.
 
 The shared configuration holds the server address, the two intervals and the
-pairs. Device storage also holds the device ID and, per pair, the last
-watermark and the time of the last full run.
+pairs. Device storage also holds the device ID and, per pair, the time of
+the last full run.
 
 ## Pinned SDK commit
 

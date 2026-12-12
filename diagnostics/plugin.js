@@ -688,7 +688,7 @@ PROBES.Q4 = {
 			}
 			return {
 				outcome: !control ? "untested" : hit ? "pass" : "fail",
-				observed: "control (meta set later) readable: " + control + "; " + seen.join(" | ") + (hit ? "" : "; use the #vs-init fallback"),
+				observed: "control (meta set later) readable: " + control + "; " + seen.join(" | ") + (hit ? "" : "; the sync plugin cannot link lines"),
 			};
 		} finally {
 			await ctx.saveState(ctx.state());

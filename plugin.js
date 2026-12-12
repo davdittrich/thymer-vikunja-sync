@@ -21,7 +21,7 @@ import { createRemote } from "./src/vikunja.js";
  * @typedef {import("./src/schedule.js").RunKind} RunKind
  * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
  * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
- * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason">>} RunReport
+ * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles">>} RunReport
  * @typedef {{ baseUrl: string, token: string }} Auth
  * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean }} PairState
  */
@@ -41,8 +41,6 @@ const HALTS = /** @type {Record<string, string>} */ ({
   "plan-changed": "the plan changed",
 });
 
-/** @param {string} id */
-const watermarkKey = (id) => `${KEY}.watermark.${id}`;
 /** @param {string} id */
 const lastFullKey = (id) => `${KEY}.lastFull.${id}`;
 /** @param {unknown} e @returns {string} */
@@ -122,7 +120,8 @@ function describeReport(r) {
   if (r.halted === "config") return `Configuration problem: ${r.reason ?? "invalid"}`;
   if (r.halted) return HALTS[r.halted] ?? `halted: ${r.halted}`;
   const counts = Object.entries(r.counts ?? {}).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(", ");
-  return `${r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}`;
+  const warn = r.cycles ? ` (warning: ${r.cycles} in parent cycles synced without the parent link)` : "";
+  return `${r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
 }
 
 /** @param {string} tag @param {Record<string, any>} [props] @param {...(Node | string)} kids */
@@ -216,9 +215,12 @@ export class Plugin extends AppPlugin {
     const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active }, ev);
     s.pending = d.pending;
     if (d.halt !== undefined) s.authHalt = d.halt === "auth";
-    if (d.persist?.watermark !== undefined) localStorage.setItem(watermarkKey(pair.id), d.persist.watermark);
     if (d.persist?.lastFull !== undefined) localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
-    if (d.halt === "auth") this.setStatus("Token rejected: syncing stops until the token changes");
+    if (d.halt === "auth") {
+      // One token serves every pair: halt them all, so runs already queued on the chain also stop.
+      for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
+      this.setStatus("Token rejected: syncing stops until the token changes");
+    }
     return d;
   }
 
@@ -236,7 +238,8 @@ export class Plugin extends AppPlugin {
     const job = this.chain.then(async () => {
       /** @type {R | null} */ let report = null;
       try {
-        report = await this.locked(pair, async () => {
+        // A queued automatic run of a halted pair sends nothing (a command is refused earlier, in runCommand).
+        report = s.authHalt && !loud ? null : await this.locked(pair, async () => {
           const made = this.makeRemote();
           if ("error" in made) {
             this.setStatus(made.error);
@@ -377,7 +380,8 @@ export class Plugin extends AppPlugin {
       if (open && (await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it"))) {
         await this.store.ensureRecords(pair, { adoptTarget: open.guid });
       } else {
-        const name = `Vikunja: project ${pair.projectId}`;
+        const title = (await this.loadProjects()).find((x) => x.id === pair.projectId)?.title;
+        const name = `Vikunja: ${title ?? `project ${pair.projectId}`}`;
         if (!(await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create"))) return;
         await this.store.ensureRecords(pair, { createTarget: name });
       }
