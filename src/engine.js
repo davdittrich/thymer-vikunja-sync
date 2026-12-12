@@ -22,8 +22,8 @@
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "unpark" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
- *   expect?: Expect, title?: string }} PlannedWrite
- *   `title` (set on parks and deletions) is an addition: the breaker prompt names the task, not its ref.
+ *   expect?: Expect, title: string, why?: ReservedKind }} PlannedWrite
+ *   `title` is an addition: the breaker prompt and the Activate confirmation name the task, not its ref.
  * @typedef {{ id: string, collectionGuid: string, projectId: number, deleteMode: "flag" | "delete",
  *   prefer: "none" | "thymer" | "vikunja", active: boolean }} Pair
  * @typedef {{ baseUrl: string, intervalMinutes: number, fullMinutes: number, pairs: Pair[] }} Config
@@ -40,7 +40,7 @@
  * @typedef {{
  *   list(pair: Pair): Promise<LocalTask[]>,
  *   locate(pair: Pair, guid: string): Promise<"in-scope" | "elsewhere" | "gone">,
- *   create(pair: Pair, task: Task, meta: Meta, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
+ *   create(pair: Pair, task: Task, meta: Meta | null, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
  *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid?: string | null): Promise<"done" | "stale">,
  *   setMeta(guid: string, meta: Meta | null): Promise<void>,
  *   park(guid: string, kind: ReservedKind | null): Promise<void>,
@@ -362,7 +362,8 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     if (isComplete) {
       const loc = await remote.locate(pair.projectId, vid);
       if (loc !== "in-scope") return { lost: loc === "gone" ? "gone" : "moved" };
-      return { r: await remote.get(vid) };
+      const r = await remote.get(vid);
+      return r.projectId === pair.projectId ? { r } : { lost: "moved" }; // a 403 placeholder has projectId 0
     }
     try {
       const r = await remote.get(vid);
@@ -463,6 +464,7 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
         throw e;
       }
       if (r.projectId === pair.projectId && r.markerGuid === guid && !r.reserved.length) orphans.push(r);
+      else j.goneKnown.push(guid); // moved, parked or linked again: no longer this line's partner (bj6.147)
     }
   }
   for (const r of orphans) {
@@ -631,10 +633,12 @@ async function run(pair, deps, opts, rep) {
 
   /** @type {Map<string, number>} */ const guidToId = new Map();
   /** @type {Map<number, string>} */ const idToGuid = new Map();
-  for (const p of j.pairs) {
-    guidToId.set(p.l.guid, p.r.id);
-    idToGuid.set(p.r.id, p.l.guid);
-  }
+  /** @param {string} guid @param {number} id */
+  const link = (guid, id) => {
+    guidToId.set(guid, id);
+    idToGuid.set(id, guid);
+  };
+  for (const p of j.pairs) link(p.l.guid, p.r.id);
   const newRemoteIds = new Set(newRemote.map((r) => r.id));
   const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
 
@@ -667,8 +671,8 @@ async function run(pair, deps, opts, rep) {
   /** @type {ConflictEntry[]} */ const open = [];
   const rowsByGuid = groupBy(conflictRows, (row) => /** @type {string} */ (row.entry.guid));
 
-  /** @param {Task} survivor @param {Task | null} base @param {string} guid @param {number} vid @param {TombstoneEntry["side"]} side @param {string | null} recordGuid @param {TombstoneEntry["reason"]} reason @returns {TombstoneEntry} */
-  const tomb = (survivor, base, guid, vid, side, recordGuid, reason) => ({ guid, vikunjaId: vid, side, recordGuid, at: deps.now(), reason, survivor, base, mode: pair.deleteMode });
+  /** @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {TombstoneEntry} */
+  const tomb = (entry) => ({ ...entry, at: deps.now(), mode: pair.deleteMode });
 
   // 3. Merge each linked pair against its base.
   for (const p of j.pairs) {
@@ -708,11 +712,12 @@ async function run(pair, deps, opts, rep) {
     const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
     const writes = /** @type {PlannedWrite[]} */ ([]);
     const expect = { local: l.task, remote: r.task };
-    if (has(toRemote)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote, expect });
-    if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect });
-    if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid });
-    for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}` });
-    for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id });
+    const title = l.task.title;
+    if (has(toRemote)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote, expect, title });
+    if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
+    if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+    for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
+    for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
     if (!writes.length) continue;
     steps.push({
       stage: 50,
@@ -770,29 +775,54 @@ async function run(pair, deps, opts, rep) {
   counts.conflicts = open.length;
   rep.conflicts = open;
 
+  // The two create shapes (bj6.172). A new Vikunja task for a line carries the line's marker from the start.
+  /** @param {string} guid @param {Task} t */
+  const createTask = async (guid, t) => {
+    const id = await remote.create(pair.projectId, t, guid);
+    link(guid, id);
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+  };
+  /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
+   * base holds only what the meta write itself leaves on the line: store.create writes the done status and the
+   * description after it (bj6.140). Once it returns, the line is done, and the base must say so: a stale marker write
+   * would else read a later Vikunja uncheck as unchanged (bj6.187).
+   * @param {number} id @param {Task} t @param {string | null} pg @param {string | null} recordGuid @returns {Promise<string>} */
+  const createLine = async (id, t, pg, recordGuid) => {
+    const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
+    link(guid, id);
+    if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
+    return guid;
+  };
+  /** A stale task keeps the first base: the next run adopts the line. @param {string} guid @param {number} id @param {Task} t @param {Task} expect @returns {Promise<boolean>} */
+  const markLine = async (guid, id, t, expect) => {
+    const res = await remote.update(id, {}, expect, guid);
+    if (res === "stale") {
+      counts.stale++;
+      return false;
+    }
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+    return true;
+  };
+
   // New tasks: creates, parents first.
   /** @type {Map<string, number>} */ const depthL = new Map();
   /** @param {string} guid @param {number} guard @returns {number} */
-  const dl = (guid, guard = 0) => {
+  const lineDepth = (guid, guard = 0) => {
     const memo = depthL.get(guid);
     if (memo !== undefined) return memo;
     const l = localByGuid.get(guid);
     const pg = l ? lpar(l) : null;
-    const d = pg && newLocalGuids.has(pg) && guard < 1000 ? 1 + dl(pg, guard + 1) : 0;
+    const d = pg && newLocalGuids.has(pg) && guard < 1000 ? 1 + lineDepth(pg, guard + 1) : 0;
     depthL.set(guid, d);
     return d;
   };
   for (const { l, copy } of newLocal) {
     steps.push({
-      stage: 10 + dl(l.guid),
-      writes: [{ op: "create", side: "vikunja", ref: l.guid }],
+      stage: 10 + lineDepth(l.guid),
+      writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
       async run() {
         const pg = lpar(l);
-        const t = { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) };
-        const id = await remote.create(pair.projectId, t, l.guid);
-        guidToId.set(l.guid, id);
-        idToGuid.set(id, l.guid);
-        await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: id, base: t });
+        await createTask(l.guid, { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
         counts.created++;
         if (copy) counts.repaired++;
       },
@@ -800,33 +830,25 @@ async function run(pair, deps, opts, rep) {
   }
   /** @type {Map<number, number>} */ const depthR = new Map();
   /** @param {number} id @param {number} guard @returns {number} */
-  const dr = (id, guard = 0) => {
+  const remoteDepth = (id, guard = 0) => {
     const memo = depthR.get(id);
     if (memo !== undefined) return memo;
     const r = remoteById.get(id);
     const pp = r ? rpar(r) : null;
-    const d = pp !== null && newRemoteIds.has(pp) && guard < 1000 ? 1 + dr(pp, guard + 1) : 0;
+    const d = pp !== null && newRemoteIds.has(pp) && guard < 1000 ? 1 + remoteDepth(pp, guard + 1) : 0;
     depthR.set(id, d);
     return d;
   };
   for (const r of newRemote) {
     steps.push({
-      stage: 10 + dr(r.id),
-      writes: [{ op: "create", side: "thymer", ref: r.id }],
+      stage: 10 + remoteDepth(r.id),
+      writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
       async run() {
         const pp = rpar(r);
         const pg = pp === null ? null : (idToGuid.get(pp) ?? null);
         const t = { ...r.task, parent: pg === null ? null : pp };
-        const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: r.id, base: { ...t, description: "" } }, pg, null);
-        idToGuid.set(r.id, guid);
-        guidToId.set(guid, r.id);
-        const res = await remote.update(r.id, {}, r.task, guid);
-        if (res === "stale") {
-          counts.stale++; // the line has its meta: the next run adopts it
-          return;
-        }
-        await store.setMeta(guid, { v: META_VERSION, vikunjaId: r.id, base: t });
-        counts.created++;
+        const guid = await createLine(r.id, t, pg, null);
+        if (await markLine(guid, r.id, t, r.task)) counts.created++;
       },
     });
   }
@@ -835,10 +857,10 @@ async function run(pair, deps, opts, rep) {
   const ticked = tombRows.filter((row) => row.picked === true);
   const tickedByVid = new Map(ticked.map((row) => [/** @type {TombstoneEntry} */ (row.entry).vikunjaId, row]));
   /** @param {typeof tombRows[number]} row @param {number} guard @returns {number} */
-  const dt = (row, guard = 0) => {
+  const restoreDepth = (row, guard = 0) => {
     const par = /** @type {TombstoneEntry} */ (row.entry).survivor.parent;
     const up = par === null ? undefined : tickedByVid.get(par);
-    return up && up !== row && guard < 1000 ? 1 + dt(up, guard + 1) : 0;
+    return up && up !== row && guard < 1000 ? 1 + restoreDepth(up, guard + 1) : 0;
   };
   for (const row of ticked) {
     const e = /** @type {TombstoneEntry} */ (row.entry);
@@ -848,22 +870,26 @@ async function run(pair, deps, opts, rep) {
       const pg = t.parent === null ? null : (idToGuid.get(t.parent) ?? null);
       return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
     };
-    /** Both sides are gone: a fresh task and a fresh line from the survivor. */
+    const drop = () => store.dropLog(pair, "tombstone", row.id);
+    /** Both sides are gone: a fresh line from the survivor, then its task. The tombstone goes once the line exists, so a
+     * retry finds the line as new and creates the task by its marker, never a second pair (bj6.141). */
     const recreate = async () => {
       const { pg, t } = nest(sv);
-      const id = await remote.create(pair.projectId, t, null);
-      const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
-      idToGuid.set(id, guid);
-      guidToId.set(guid, id);
-      const res = await remote.update(id, {}, t, guid);
-      if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-      else counts.stale++;
+      const guid = await store.create(pair, t, null, pg, e.recordGuid);
+      await drop();
+      await createTask(guid, t);
       counts.restored++;
     };
     /** @type {() => Promise<void>} */ let body = recreate;
     let side = /** @type {"thymer" | "vikunja"} */ ("thymer");
     let op = /** @type {PlannedWrite["op"]} */ ("restore");
-    if (e.side === "thymer") {
+    if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
+      op = "resolve"; // a restore that stopped after its line: the join adopts it (bj6.141)
+      body = async () => {
+        if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null); // the unpark may be what failed (bj6.188)
+        await drop();
+      };
+    } else if (e.side === "thymer") {
       let cur = remoteById.get(e.vikunjaId) ?? null;
       if (!cur) {
         try {
@@ -875,19 +901,16 @@ async function run(pair, deps, opts, rep) {
       }
       if (cur && cur.markerGuid !== null) {
         op = "resolve";
-        body = async () => {}; // the survivor gained a new link: only mark the tombstone resolved
+        body = drop; // the survivor gained a new link: only mark the tombstone resolved
       } else if (cur) {
         const c = cur;
         body = async () => {
           const { pg, t } = nest(c.task);
-          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: c.id, base: { ...t, description: "" } }, pg, e.recordGuid);
-          idToGuid.set(c.id, guid);
-          guidToId.set(guid, c.id);
+          const guid = await createLine(c.id, t, pg, e.recordGuid);
           if (c.reserved.length) await remote.park(c.id, null);
-          const res = await remote.update(c.id, {}, c.task, guid);
-          if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: c.id, base: t });
-          else counts.stale++;
+          await markLine(guid, c.id, t, c.task);
           counts.restored++;
+          await drop();
         };
       }
     } else {
@@ -895,75 +918,59 @@ async function run(pair, deps, opts, rep) {
       const l = localByGuid.get(e.guid);
       if (l?.meta) {
         op = "resolve";
-        body = async () => {};
+        body = async () => {
+          if (l.reserved.length) await store.park(l.guid, null); // the unpark may be what failed (bj6.189)
+          await drop();
+        };
       } else if (l) {
         body = async () => {
           const pg = lpar(l);
           const t = { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) };
-          const id = await remote.create(pair.projectId, t, l.guid);
-          guidToId.set(l.guid, id);
-          idToGuid.set(id, l.guid);
-          await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: id, base: t });
+          await createTask(l.guid, t);
           if (l.reserved.length) await store.park(l.guid, null);
           counts.restored++;
+          await drop();
         };
       } else side = "thymer";
     }
-    steps.push({
-      stage: op === "resolve" ? 80 : 30 + dt(row),
-      writes: [{ op, side, ref: e.guid }],
-      async run() {
-        await body();
-        await store.dropLog(pair, "tombstone", row.id);
-      },
-    });
+    steps.push({ stage: op === "resolve" ? 80 : 30 + restoreDepth(row), writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
   }
 
   // Deletions, parks and moves; every removal writes its tombstone first.
-  for (const { l, kind } of j.lostRemote) {
-    const t = tomb({ ...l.task }, l.meta?.base ?? null, l.guid, l.meta?.vikunjaId ?? 0, "vikunja", l.recordGuid, pair.deleteMode === "delete" ? "delete-mode" : "deleted");
+  /**
+   * A task whose partner is lost: park a moved one; otherwise log its tombstone, then delete it or park it (bj6.173).
+   * @param {"gone" | "moved"} kind @param {Omit<PlannedWrite, "op">} write the side that parks or deletes, with ref and title
+   * @param {Omit<TombstoneEntry, "at" | "mode" | "reason">} lost @param {(k: ReservedKind) => Promise<void>} park @param {() => Promise<void>} remove
+   */
+  const lose = (kind, write, lost, park, remove) => {
     const del = kind === "gone" && pair.deleteMode === "delete";
     steps.push({
       stage: 70,
-      writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid, title: l.task.title }],
+      writes: [{ ...write, op: del ? "delete" : "park" }],
       async run() {
         if (kind === "moved") {
-          await store.park(l.guid, "moved");
+          await park("moved");
           counts.parked++;
           return;
         }
-        await store.log(pair, "tombstone", { ...t, at: deps.now() });
+        await store.log(pair, "tombstone", tomb({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" }));
         if (del) {
-          await store.remove(l.guid);
+          await remove();
           counts.deleted++;
         } else {
-          await store.park(l.guid, "deleted");
+          await park("deleted");
           counts.parked++;
         }
       },
     });
+  };
+  for (const { l, kind } of j.lostRemote) {
+    const lost = { guid: l.guid, vikunjaId: l.meta?.vikunjaId ?? 0, side: /** @type {const} */ ("vikunja"), recordGuid: l.recordGuid, survivor: { ...l.task }, base: l.meta?.base ?? null };
+    lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k), () => store.remove(l.guid));
   }
   for (const { r, guid, kind } of j.lostLocal) {
-    const del = kind === "gone" && pair.deleteMode === "delete";
-    steps.push({
-      stage: 70,
-      writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id, title: r.task.title }],
-      async run() {
-        if (kind === "moved") {
-          await remote.park(r.id, "moved");
-          counts.parked++;
-          return;
-        }
-        await store.log(pair, "tombstone", tomb(r.task, null, guid, r.id, "thymer", cache.knownRecords.get(guid) ?? null, pair.deleteMode === "delete" ? "delete-mode" : "deleted"));
-        if (del) {
-          await remote.remove(r.id);
-          counts.deleted++;
-        } else {
-          await remote.park(r.id, "deleted");
-          counts.parked++;
-        }
-      },
-    });
+    const lost = { guid, vikunjaId: r.id, side: /** @type {const} */ ("thymer"), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
+    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k), () => remote.remove(r.id));
   }
   for (const d of j.dupRemote) {
     if (!sameTask(d.winner.task, d.loser.task)) continue;
@@ -972,7 +979,7 @@ async function run(pair, deps, opts, rep) {
       stage: 70,
       writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
       async run() {
-        await store.log(pair, "tombstone", tomb(d.winner.task, line?.meta?.base ?? null, d.guid, d.loser.id, "vikunja", line?.recordGuid ?? null, "duplicate"));
+        await store.log(pair, "tombstone", tomb({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null }));
         await remote.remove(d.loser.id);
         counts.deleted++;
         counts.repaired++;
@@ -982,7 +989,7 @@ async function run(pair, deps, opts, rep) {
   for (const { l, kind } of parkLocal) {
     steps.push({
       stage: 70,
-      writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title }],
+      writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title, why: kind }],
       async run() {
         await store.park(l.guid, kind);
         counts.parked++;
@@ -993,7 +1000,7 @@ async function run(pair, deps, opts, rep) {
   for (const { r, kind } of parkRemote) {
     steps.push({
       stage: 70,
-      writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title }],
+      writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
       async run() {
         await remote.park(r.id, kind);
         counts.parked++;
@@ -1060,8 +1067,8 @@ async function run(pair, deps, opts, rep) {
       }
       await s.run();
     }
-    // End of a full run: trim the logs, oldest first.
-    if (opts.kind === "full") {
+    // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no lease, skips it (bj6.135).
+    if (opts.kind === "full" && held) {
       const tombs = await store.readLog(pair, "tombstone");
       if (tombs.length > TOMBSTONE_KEEP) {
         const byAge = tombs.map((row, i) => ({ row, i })).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);

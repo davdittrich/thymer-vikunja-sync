@@ -658,6 +658,24 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("bj6.185: a full run treats a 403 placeholder (projectId 0) after an in-scope locate as moved, not as the remote task", async () => {
+    const w = await world();
+    const y = link(w, { title: "Y" });
+    w.remote.moveTask(y.id, 99);
+    const before = JSON.stringify(w.remote.row(y.id));
+    // locate says in-scope; get answers the placeholder of a 403 (projectId 0)
+    const remote = Object.assign(Object.create(w.remote), {
+      locate: async () => "in-scope",
+      get: async (/** @type {number} */ id) => ({ ...(await w.remote.get(id)), projectId: 0 }),
+    });
+    const r = await run(w, {}, w.pair, { ...w.deps, remote });
+    eq(r.halted, undefined);
+    deep(w.store.line(y.guid)?.reserved, ["moved"]);
+    eq(w.store.line(y.guid)?.meta, null);
+    eq(JSON.stringify(w.remote.row(y.id)), before, "the placeholder never reaches a write");
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+  });
+
   // ------------------------------------------------------------------ 16
   describe("G10: request counts match each row of the budget table", () => {
     /** Run with the counters at zero and return the requests the run made. @param {World} w @param {Partial<Opts>} o */
@@ -807,6 +825,35 @@ describe("engine", () => {
     eq(w.remote.calls.filter((c) => c === "list").length, 1); // no full listing
     eq(w.store.entries(w.pair, "tombstone").length, 1);
   });
+
+  it("bj6.147: an incremental run drops a knownLinks entry whose task moved away, so the next run does not read it again", async () => {
+    const w = await world({ remote: { pageSize: 5 } });
+    const t = [];
+    for (let i = 0; i < 12; i++) t.push(link(w, { title: `T${i}` }));
+    await run(w);
+    const x = /** @type {{ guid: string, id: number }} */ (t[3]);
+    w.remote.moveTask(x.id, 99);
+    w.store.deleteLine(x.guid);
+    eq((await run(w, { kind: "incremental" })).halted, undefined);
+    eq(w.deps.cache.knownLinks.has(x.guid), false);
+    w.remote.resetCounters();
+    await run(w, { kind: "incremental" });
+    eq(w.remote.calls.filter((c) => c === "get").length, 0);
+  });
+
+  for (const mode of /** @type {const} */ (["flag", "delete"])) {
+    it(`bj6.148: a line that lost its task status counts as deleted: tombstone, then ${mode === "flag" ? "park" : "delete"} (${mode})`, async () => {
+      const w = await world({ pair: { deleteMode: mode } });
+      const a = link(w, { title: "A" });
+      await run(w);
+      w.store.loseStatus(a.guid); // store.locate still answers in-scope
+      const r = await run(w);
+      eq(r.halted, undefined);
+      eq(w.store.entries(w.pair, "tombstone").length, 1);
+      if (mode === "flag") deep(w.remote.row(a.id)?.reserved, ["deleted"]);
+      else eq(w.remote.row(a.id), undefined);
+    });
+  }
 
   describe("bj6.32: an orphan younger than the grace time whose line this device never saw is left alone", () => {
     const NOW_S = 1_800_000_000; // the world's clock, in seconds
@@ -1166,6 +1213,111 @@ describe("engine", () => {
     eq(w.remote.row(id)?.markerGuid, restored[0]?.guid);
   });
 
+  it("bj6.140: a create from Vikunja that stops before the line's done status is set does not reopen the task", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "D", done: true }));
+    w.remote.fault({ op: "update", error: "server" }); // the marker write fails after the line exists
+    eq((await run(w)).halted, "error");
+    w.remote.fault(null);
+    const guid = /** @type {string} */ (w.store.tasks(w.pair)[0]?.guid);
+    w.store.edit(guid, { done: false }); // thymer.js sets the status after the meta: the window closed in between
+    const meta = /** @type {import("../src/engine.js").Meta} */ (w.store.line(guid)?.meta);
+    await w.store.setMeta(guid, { ...meta, base: { ...meta.base, done: false } }); // create never returned (bj6.187)
+    await run(w);
+    eq(rt(w, id).done, true, "the Vikunja task stays done");
+    eq(lt(w, guid).done, true);
+    assertMirrored(w);
+    await settle(w);
+  });
+
+  it("bj6.141: a restore of a task gone on both sides is idempotent when a write fails", async () => {
+    for (const fault of [{ op: "create", error: "store", on: "store" }, { op: "create", error: "server", on: "remote" }]) {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const s = link(w, { title: "S" });
+      await run(w);
+      w.store.deleteLine(s.guid);
+      await run(w); // delete mode: the Vikunja task goes too, after its tombstone
+      eq(w.remote.tasks(1).length, 0);
+      w.store.tick(w.pair, "tombstone", true);
+      w[/** @type {"store" | "remote"} */ (fault.on)].fault(fault);
+      eq((await run(w)).halted, "error", fault.on);
+      w[/** @type {"store" | "remote"} */ (fault.on)].fault(null);
+      await run(w);
+      eq(w.remote.tasks(1).length, 1, `${fault.on}: one Vikunja task`);
+      eq(w.store.tasks(w.pair).length, 1, `${fault.on}: one line`);
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+      assertMirrored(w);
+      await settle(w);
+    }
+  });
+
+  it("bj6.141: a restore from a parked survivor whose marker write fails makes no second line on retry", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    await run(w); // flag mode: the survivor is parked deleted
+    w.store.tick(w.pair, "tombstone", true);
+    w.remote.fault({ op: "update", error: "server" });
+    eq((await run(w)).halted, "error");
+    w.remote.fault(null);
+    await run(w);
+    eq(w.store.tasks(w.pair).length, 1);
+    eq(w.remote.tasks(1).length, 1);
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    assertMirrored(w);
+    await settle(w);
+  });
+
+  it("bj6.187: a Vikunja uncheck made during a create is not overwritten by the next run", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "D", done: true }));
+    const gate = w.remote.barrier("update");
+    const first = run(w);
+    await gate.reached(1);
+    w.remote.edit(id, { done: false });
+    gate.resolve();
+    eq((await first).counts.stale, 1);
+    await run(w);
+    eq(w.remote.row(id)?.task.done, false);
+    eq(w.store.tasks(w.pair)[0]?.task.done, false);
+    await settle(w);
+  });
+
+  it("bj6.188: a restore whose unpark fails is repaired on retry", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    await run(w);
+    w.store.tick(w.pair, "tombstone", true);
+    w.remote.fault({ op: "park", error: "server" });
+    eq((await run(w)).halted, "error");
+    w.remote.fault(null);
+    await run(w);
+    deep(w.remote.row(s.id)?.reserved, []);
+    await run(w); // the join adopts the unparked task and writes its marker
+    eq(w.store.tasks(w.pair).length, 1);
+    await settle(w);
+    assertMirrored(w);
+  });
+
+  it("bj6.189: a restore whose line unpark fails is repaired on retry", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    await run(w);
+    w.remote.deleteTask(s.id);
+    await run(w);
+    w.store.tick(w.pair, "tombstone", true);
+    w.store.fault({ op: "park", error: "store" });
+    eq((await run(w)).halted, "error");
+    w.store.fault(null);
+    await run(w);
+    deep(w.store.line(s.guid)?.reserved, []);
+    await settle(w);
+    assertMirrored(w);
+  });
+
   it("G3: tombstones: 520 deletions leave the newest 500", async () => {
     const w = await world({ pair: { deleteMode: "delete" } });
     w.deps.now = () => ++w.box.t; // distinct tombstone times
@@ -1179,6 +1331,50 @@ describe("engine", () => {
     eq(kept.length, 500);
     const dropped = new Set(t.slice(0, 20).map((x) => x.id));
     assert.ok(kept.every((k) => !dropped.has(k.entry.vikunjaId)), "the oldest 20 are the ones dropped");
+  });
+
+  it("bj6.135, G8: an idle full run does not trim the logs: the trim writes only under the lease", async () => {
+    const w = await world();
+    link(w, { title: "A" });
+    await run(w);
+    const sv = task({ title: "S" });
+    for (let i = 0; i < 501; i++) await w.store.log(w.pair, "tombstone", { guid: `g${i}`, vikunjaId: 1000 + i, side: "thymer", recordGuid: null, at: i, reason: "deleted", survivor: sv, base: null, mode: "flag" });
+    reset(w);
+    const r = await run(w);
+    eq(r.halted, undefined);
+    eq(w.store.writes, 0, `idle run wrote: ${w.store.calls.join(",")}`);
+    eq(w.store.entries(w.pair, "tombstone").length, 501);
+  });
+
+  it("bj6.181: a planned park says why, so an unmatched task is not mistaken for a duplicate", async () => {
+    const w = await world();
+    const t = { title: "M", due: "2026-05-01" };
+    w.store.seed(w.target, task(t));
+    w.store.seed(w.target, task(t));
+    w.remote.seed(1, task(t));
+    const r = await run(w, { mode: "dry", allowInitialMatch: true });
+    const parks = (r.plan ?? []).filter((x) => x.op === "park");
+    assert.equal(parks.length, 3);
+    assert.ok(parks.every((x) => x.why === "unmatched"));
+  });
+
+  it("bj6.181: every planned write names its task by title", async () => {
+    const w = await world();
+    const gone = link(w, { title: "Gone" });
+    const edited = link(w, { title: "E" });
+    await run(w);
+    w.store.deleteLine(gone.guid);
+    await run(w);
+    w.store.tick(w.pair, "tombstone", true); // a restore
+    w.store.edit(edited.guid, { title: "E2" }); // an update
+    w.store.seed(w.target, task({ title: "NewL" })); // a create in Vikunja
+    w.remote.seed(1, task({ title: "NewR" })); // a create in Thymer
+    w.store.seed(w.target, task({ title: "M", due: "2026-05-01" })); // a link by initial match
+    w.remote.seed(1, task({ title: "M", due: "2026-05-01" }));
+    const r = await run(w, { mode: "dry", allowInitialMatch: true });
+    const plan = r.plan ?? [];
+    deep(new Set(plan.map((p) => p.op)), new Set(["restore", "update", "create", "link"]));
+    deep(plan.map((p) => p.title).sort(), ["E2", "Gone", "M", "NewL", "NewR"]);
   });
 
   // ------------------------------------------------------------------ 26
