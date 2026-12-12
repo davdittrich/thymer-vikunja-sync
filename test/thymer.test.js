@@ -91,7 +91,8 @@ function fakeSdk() {
     const snapshot = Object.keys(raw.props).length ? structuredClone(raw.props) : null;
     const status = raw.status;
     return {
-      guid: raw.guid, type: raw.type, parent_guid: raw.parent, props: snapshot, segments: structuredClone(raw.segments),
+      // The real SDK reports the record guid as parent_guid of a top-level line (bj6.12), never null.
+      guid: raw.guid, type: raw.type, parent_guid: raw.parent ?? raw.rec, props: snapshot, segments: structuredClone(raw.segments),
       getTaskStatus: () => (raw.type === "task" ? status : null),
       getRecord: () => recObj(raw.rec),
       setSegments: async (/** @type {any[]} */ s) => write("setSegments", raw.guid, () => { raw.segments = structuredClone(s); return true; }),

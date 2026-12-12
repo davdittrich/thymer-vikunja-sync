@@ -133,10 +133,13 @@ function readMeta(props) {
   return { v: m.v, vikunjaId: m.vikunjaId, base: normalize(m.base) };
 }
 
+/** The SDK reports the record's own guid as `parent_guid` of a top-level line (live run, bj6.12); this reads null there. @param {PluginLineItem} l @returns {string | null} */
+const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_guid);
+
 /** @param {PluginLineItem[]} lines @returns {Claim | null} The first top-level line that claims a role. */
 function claimOf(lines) {
   for (const line of lines) {
-    if (line.parent_guid !== null) continue;
+    if (parentOf(line) !== null) continue;
     const c = json(line.props?.[ROLE_KEY]);
     if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, line };
   }
@@ -271,7 +274,7 @@ export function createTaskStore(sdk) {
     return line;
   }
   /** @param {PluginLineItem[]} lines @param {string | null} parent @param {string} [except] */
-  const lastChild = (lines, parent, except) => lines.filter((l) => l.parent_guid === parent && l.guid !== except).at(-1) ?? null;
+  const lastChild = (lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null;
 
   /** @param {Pair} pair @param {LogKind} kind */
   async function logHolder(pair, kind) {
@@ -410,7 +413,8 @@ export function createTaskStore(sdk) {
       const lines = await rec.getLineItems(false);
       const parents = parentSet(lines);
       const kids = lines.filter((l) => l.parent_guid === guid);
-      const up = line.parent_guid ? await fresh("remove", line.parent_guid) : rec;
+      const above = parentOf(line);
+      const up = above ? await fresh("remove", above) : rec;
       // Everything but a leaf note line moves up one level; the note lines go with the task.
       /** @type {PluginLineItem | null} */ let after = line;
       for (const k of kids) {
@@ -459,7 +463,7 @@ export function createTaskStore(sdk) {
       if (!holder) return [];
       const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
       return holder.lines.flatMap((l) => {
-        const e = l.parent_guid === null ? json(l.props?.[ENTRY_KEY]) : null;
+        const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
         if (!e || e.kind !== kind) return [];
         const [local, remote] = holder.lines.filter((k) => k.parent_guid === l.guid);
         const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;

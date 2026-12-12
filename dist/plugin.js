@@ -136,14 +136,14 @@ var plugins = (() => {
     return null;
   }
   __name(validate, "validate");
-  function cycles(parentOf) {
+  function cycles(parentOf2) {
     const bad = /* @__PURE__ */ new Set();
     const done = /* @__PURE__ */ new Set();
-    for (const start of parentOf.keys()) {
+    for (const start of parentOf2.keys()) {
       const path = [];
       const idx = /* @__PURE__ */ new Map();
       let n = start;
-      while (n !== null && n !== void 0 && !done.has(n) && parentOf.has(n)) {
+      while (n !== null && n !== void 0 && !done.has(n) && parentOf2.has(n)) {
         const at = idx.get(n);
         if (at !== void 0) {
           for (const x of path.slice(at)) bad.add(x);
@@ -151,7 +151,7 @@ var plugins = (() => {
         }
         idx.set(n, path.length);
         path.push(n);
-        n = parentOf.get(n);
+        n = parentOf2.get(n);
       }
       for (const x of path) done.add(x);
     }
@@ -1146,9 +1146,10 @@ var plugins = (() => {
     return { v: m.v, vikunjaId: m.vikunjaId, base: normalize(m.base) };
   }
   __name(readMeta, "readMeta");
+  var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
   function claimOf(lines) {
     for (const line of lines) {
-      if (line.parent_guid !== null) continue;
+      if (parentOf(line) !== null) continue;
       const c = json(line.props?.[ROLE_KEY]);
       if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, line };
     }
@@ -1263,7 +1264,7 @@ var plugins = (() => {
       return line;
     }
     __name(fresh, "fresh");
-    const lastChild = /* @__PURE__ */ __name((lines, parent, except) => lines.filter((l) => l.parent_guid === parent && l.guid !== except).at(-1) ?? null, "lastChild");
+    const lastChild = /* @__PURE__ */ __name((lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null, "lastChild");
     async function logHolder(pair, kind) {
       const role = kind === "tombstone" ? "tombstones" : "conflicts";
       const s = claims(await scanPair(pair), pair, role)[0];
@@ -1417,7 +1418,8 @@ var plugins = (() => {
           const lines = await rec.getLineItems(false);
           const parents = parentSet(lines);
           const kids = lines.filter((l) => l.parent_guid === guid);
-          const up = line.parent_guid ? await fresh("remove", line.parent_guid) : rec;
+          const above = parentOf(line);
+          const up = above ? await fresh("remove", above) : rec;
           let after = line;
           for (const k of kids) {
             if (isNote(k, parents)) continue;
@@ -1466,7 +1468,7 @@ var plugins = (() => {
           if (!holder) return [];
           const ticked = /* @__PURE__ */ __name((l) => l?.getTaskStatus() === "done", "ticked");
           return holder.lines.flatMap((l) => {
-            const e = l.parent_guid === null ? json(l.props?.[ENTRY_KEY]) : null;
+            const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
             if (!e || e.kind !== kind) return [];
             const [local, remote] = holder.lines.filter((k) => k.parent_guid === l.guid);
             const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
