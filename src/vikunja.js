@@ -102,8 +102,12 @@ export function htmlToText(html) {
   /** @type {string[]} */ const lines = [];
   let cur = "";
   let bullet = false;
+  let pre = false; // inside <pre>: each newline of the text ends a line, tabs stay
+  let lead = false; // just after <pre>: HTML drops one newline
+  /** @type {Set<number>} */ const kept = new Set(); // indices of preformatted lines: the edge trim leaves them alone
   const push = () => {
-    lines.push(cur.replace(/[\t\r\n\f\v]+/g, " ").trimEnd());
+    if (pre) kept.add(lines.length);
+    lines.push((pre ? cur : cur.replace(/[\t\r\n\f\v]+/g, " ")).trimEnd());
     cur = "";
   };
   const flush = () => (cur.trim() ? push() : void (cur = ""));
@@ -116,7 +120,10 @@ export function htmlToText(html) {
         cur = "- ";
         bullet = false;
       }
-      cur += tok === "<" ? "<" : decode(tok);
+      const text = lead ? tok.replace(/^\r?\n/, "") : tok;
+      lead = false;
+      if (pre && tok !== "<") text.split(/\r\n?|\n/).forEach((part, i) => (i && push(), (cur += decode(part))));
+      else cur += tok === "<" ? "<" : decode(tok);
       continue;
     }
     const tag = name.toLowerCase();
@@ -126,9 +133,17 @@ export function htmlToText(html) {
       flush();
       bullet = !close;
     } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr)$/.test(tag)) flush();
+    if (tag === "pre") lead = pre = !close; // after the flush: a closing tag still flushes its last line as preformatted
   }
   flush();
-  return lines.join("\n").trim();
+  // Trim the text's edges but not preformatted lines: blank lines at both ends, the indent of a first non-pre line.
+  let a = 0;
+  let b = lines.length;
+  while (a < b && !kept.has(a) && !lines[a]) a++;
+  while (b > a && !kept.has(b - 1) && !lines[b - 1]) b--;
+  const out = lines.slice(a, b);
+  if (out.length && !kept.has(a)) out[0] = /** @type {string} */ (out[0]).trimStart();
+  return out.join("\n");
 }
 
 /** Plain lines to the editor's HTML: one paragraph per line. @param {string} text */
@@ -467,11 +482,12 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const keep = rawLabels.filter((l) => (kind === null ? !RESERVED_LABEL.has(l.title.toLowerCase()) : !MARKER_LABEL.test(l.title)));
       const ids = keep.map((l) => l.id);
       if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
+      // Labels first: a failure after this leaves the reserved label, or (before it) the marker; never neither (a missing marker with no label recreates the deleted task).
+      if (!same(ids, rawLabels.map((l) => l.id))) await setLabels(id, ids);
       if (kind !== null) {
         const description = withMarker(String(raw.description ?? ""), null);
         if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
       }
-      if (!same(ids, rawLabels.map((l) => l.id))) await setLabels(id, ids);
     },
 
     async remove(id) {

@@ -820,6 +820,26 @@ describe("Vikunja adapter: marker, reserved labels", () => {
     await assert.rejects(remote.park(999, "deleted"), (/** @type {any} */ e) => e.class === "missing");
   });
 
+  it("bj6.92: a disconnect during park's bulk-label request leaves the marker or the reserved label, never neither", async () => {
+    let failed = false;
+    const s = fakeServer({
+      onRequest: (e) => {
+        if (!failed && e.method === "POST" && e.path === "/tasks/1/labels/bulk") {
+          failed = true;
+          throw new TypeError("fetch failed");
+        }
+        return undefined;
+      },
+    });
+    const id = s.seed(1, { description: "<p>[thymer:g]</p>" });
+    eq(id, 1);
+    const { remote } = make(s);
+    await assert.rejects(remote.park(id, "deleted"), (/** @type {any} */ e) => e.class === "network");
+    const t = (await remote.list(1)).tasks[0];
+    assert.ok(t, "the parked task vanished");
+    assert.ok(t.markerGuid !== null || t.reserved.length > 0, "the parked task kept neither marker nor reserved label");
+  });
+
   it("remove deletes the task", async () => {
     const s = fakeServer();
     const id = s.seed(1, {});
@@ -916,6 +936,38 @@ describe("Vikunja adapter: audit fixes", () => {
       const ms = timed(() => htmlToText(hostile));
       assert.ok(ms < LIMIT_MS, `htmlToText took ${ms} ms on ${hostile.slice(0, 8)}...`);
     }
+  });
+
+  it("bj6.98: a preformatted block keeps its lines, blank lines and indentation", () => {
+    eq(htmlToText("<pre><code>a\nb</code></pre>"), "a\nb");
+    eq(htmlToText("<p>x</p><pre>a\n  b</pre>"), "x\na\n  b");
+    eq(htmlToText('<pre><code class="language-js">a\n  b\n\nc</code></pre>'), "a\n  b\n\nc");
+    eq(htmlToText("<pre>a\r\nb\rc</pre>"), "a\nb\nc");
+    for (const t of ["a", "a\nb", "a\n\nb", "- x\n  y", "a < b & c"]) eq(htmlToText(textToHtml(t)), t);
+  });
+
+  it("bj6.98: hostile preformatted input converts in linear time", () => {
+    for (const hostile of ["<pre>".repeat(40000) + "\n", "<code>a\n".repeat(80000), "<pre><", "<pre>" + "a\n".repeat(80000), "<pre>" + "\n".repeat(160000),
+      "<pre>" + "\t".repeat(160000), "<pre>" + "\ta\n".repeat(60000), "<pre>\n".repeat(30000), "<pre>\r\n".repeat(25000) + "</pre>\n".repeat(20000), "<pre><code>" + "\n\t".repeat(80000)]) {
+      const ms = timed(() => htmlToText(hostile));
+      assert.ok(ms < LIMIT_MS, `htmlToText took ${ms} ms on ${hostile.slice(0, 8)}...`);
+    }
+  });
+
+  it("bj6.101: a preformatted block keeps its tabs and the indent of its first line; other text is trimmed as before", () => {
+    eq(htmlToText("<pre><code>\tif (x)\n\t\ty();</code></pre>"), "\tif (x)\n\t\ty();");
+    eq(htmlToText("<pre>  a\nb</pre>"), "  a\nb");
+    eq(htmlToText("<p>x</p><pre>\ta\n\tb</pre><p>y</p>"), "x\n\ta\n\tb\ny");
+    eq(htmlToText("<p></p><p> a </p><p></p>"), "a");
+    eq(htmlToText("<p>a\tb</p>"), "a b");
+    eq(htmlToText(" \t a\n\t"), "a");
+  });
+
+  it("bj6.102: the newline right after <pre> is dropped once, as HTML does", () => {
+    eq(htmlToText("<p>x</p><pre><code>\na\nb\n</code></pre><p>y</p>"), "x\na\nb\ny");
+    eq(htmlToText("<p>x</p><pre>\r\na\nb</pre>"), "x\na\nb");
+    eq(htmlToText("<pre>\n\na</pre>"), "\na");
+    eq(htmlToText("<pre><code>a\n\nb</code></pre>"), "a\n\nb");
   });
 
   it("bj6.31: hostile markers are read and rewritten in linear time (COMMENT, TOKEN_TAIL)", async () => {
