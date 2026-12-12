@@ -14,6 +14,12 @@ anything.
   token" in the main `README.md`, plus `tasks_labels`: create,
   `labels`: delete and `projects`: create, update, delete (the plugin makes its
   own projects, labels fixture tasks one by one, and cleans up). Revoke it when you finish.
+* The `custom.token` field sits in the plugin configuration. That configuration
+  syncs to your other devices and to every member of the workspace, and members
+  can read it. Use a test workspace that only you can open. `Diagnostics: clean
+  up` blanks `custom.token` when it finishes with nothing left over; revoke the
+  token in Vikunja anyway. If the blanking fails, the plugin says so in
+  `VS-Diag`: clear the field by hand.
 * The Vikunja address must start with `https://`. Plain `http://` works only
   for `localhost`, `127.0.0.1` or `[::1]`.
 
@@ -47,7 +53,9 @@ Open the command palette and run the commands in this order. Each name is exact.
    tasks. Run it once, after `start`.
 4. `Diagnostics: clean up`. It deletes every recorded object and checks each
    with a lookup that must answer "not found". It lists any object it could not
-   delete. Run it last, then revoke the token.
+   delete. Run it last, then revoke the token. When nothing is left over it
+   also blanks `custom.token` and the plugin reloads; paste the token again
+   before the next run.
 
 Two steps ask you to type an answer as a new line in `VS-Diag`:
 `Q12 answer: <day of month shown>` and `Q13 answer: yes` (or `no`).

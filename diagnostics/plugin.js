@@ -28,7 +28,7 @@ function checkRequestCap(count, cap) {
 
 // Filled by M0-2 (Vikunja), M0-3 (Thymer) and M0-4 (fixtures).
 const PROBES = {};
-const FIXTURES = { create: null };
+const FIXTURES = {};
 
 // Object kinds recorded in state.objects as { kind, id, ... }. Each cleaner
 // deletes one object and answers whether a lookup still finds it.
@@ -248,7 +248,7 @@ PROBES.Q7 = {
 			for (const k of [20, 22]) {
 				await must(await ctx.vk("PUT", "/api/v1/tasks/" + ids[k] + "/relations", { other_task_id: ids[k + 1], relation_kind: "subtask" }), "relation");
 			}
-			// Approved budget skips the bulk call (it may have overloaded the server); set BULK_APPROVED true only with the author's approval.
+			// The bulk call may overload the server: it runs only when the author sets custom.allowBulk to true in plugin.json.
 			const BULK_APPROVED = ctx.inputs.allowBulk === true;
 			if (BULK_APPROVED) {
 				const bulk = await logged(ctx, "POST", "/api/v1/tasks/bulk", { task_ids: ids.slice(30, 58), fields: ["priority"], values: { priority: 2 } });
@@ -444,11 +444,9 @@ PROBES.Q12 = {
 		{
 			say: "Open the task vs12 in the Vikunja web UI. Add a line to VS-Diag in the form: Q12 answer: <day of month shown>  (expected 15).",
 			async check(ctx) {
-				const rec = await ctx.diagRecord();
-				const lines = (await rec.getLineItems(false)).map((l) => (l.segments || []).map((s) => s.text || "").join(""));
-				const hit = lines.reverse().find((x) => /^Q12 answer:\s*\d+/.test(x));
-				if (!hit) return { outcome: "untested", observed: "no \"Q12 answer:\" line found" };
-				const day = parseInt(hit.replace(/^Q12 answer:\s*/, ""), 10);
+				const a = await readAnswer(ctx, "Q12");
+				if (!/^\d/.test(a || "")) return { outcome: "untested", observed: "no \"Q12 answer:\" line found" };
+				const day = parseInt(a, 10);
 				return { outcome: day === 15 ? "pass" : "fail", observed: "UI showed day " + day + " for 2026-07-15T12:00:00Z" };
 			},
 		},
@@ -906,6 +904,8 @@ FIXTURES.create = async function (ctx) {
 };
 
 for (const q of ["Q1", "Q5", "Q6", "Q7", "Q8", "Q10", "Q11", "Q12"]) PROBES[q].vikunja = true;
+// A Thymer-only run (no address, no token) skips the Vikunja probes.
+const skipped = (p, thymerOnly) => thymerOnly && p.vikunja;
 
 class Plugin extends AppPlugin {
 	onLoad() {
@@ -967,6 +967,14 @@ class Plugin extends AppPlugin {
 	}
 
 	async guard(fn) {
+		// One command at a time: a second one would reset the shared request counter of the first.
+		if (this._busy) {
+			try {
+				await this.writeLine("Another command is still running. Wait for it to finish, then run this one again.");
+			} catch (_) {}
+			return;
+		}
+		this._busy = true;
 		this._reqs = 0; // the request cap applies per command
 		try {
 			await fn();
@@ -977,6 +985,8 @@ class Plugin extends AppPlugin {
 			} catch (_) {
 				this.ui.addToaster({ title: "Diagnostics", message: this.redact(msg), dismissible: true });
 			}
+		} finally {
+			this._busy = false;
 		}
 	}
 
@@ -1035,8 +1045,8 @@ class Plugin extends AppPlugin {
 		const guid = col.createRecord(DIAG_TITLE);
 		if (!guid) throw new Error("Could not create " + DIAG_TITLE);
 		for (let i = 0; i < 20 && !rec; i++) {
-			rec = (await col.getAllRecords()).find((r) => gid(r) === guid);
-			if (!rec) await new Promise((r) => setTimeout(r, 250));
+			rec = await this.findRecord(guid);
+			if (!rec) await sleep(250);
 		}
 		if (!rec) throw new Error(DIAG_TITLE + " not visible after creation");
 		return rec;
@@ -1134,12 +1144,6 @@ class Plugin extends AppPlugin {
 		}
 	}
 
-	async track(obj) {
-		const st = this.loadState();
-		st.objects.push(obj);
-		await this.saveState(st);
-	}
-
 	ctx() {
 		return {
 			plugin: this,
@@ -1150,8 +1154,6 @@ class Plugin extends AppPlugin {
 			findRecord: (g) => this.findRecord(g),
 			findLine: (r, l) => this.findLine(r, l),
 			writeLine: (t) => this.writeLine(t),
-			result: (q, o, t) => this.result(q, o, t),
-			track: (o) => this.track(o),
 			trackQuiet: (o) => this.loadState().objects.push(o),
 			state: () => this.loadState(),
 			saveState: (s) => this.saveState(s),
@@ -1168,7 +1170,11 @@ class Plugin extends AppPlugin {
 		if (!thymerOnly && !this.validAddress(inp.baseUrl)) throw new Error("Address refused: use https://, or http:// on a loopback host.");
 		if (!thymerOnly) checkBudget(plannedRequests(QUESTIONS.filter((q) => PROBES[q] && PROBES[q].vikunja)), inp.maxRequests);
 		await this.collection();
+		// A second 'start' (one per platform) keeps the objects and projects of the first, or clean up could not delete them.
+		const prev = await this.readStateFromRecord();
 		this._state = this.emptyState();
+		this._state.objects = prev.objects || [];
+		for (const k of Object.keys(prev.notes || {})) if (k.startsWith("project.") || k === "fixtures") this._state.notes[k] = prev.notes[k];
 		this._state.phase = "running";
 		this._state.notes.thymerOnly = thymerOnly;
 		await this.saveState(this._state);
@@ -1176,12 +1182,8 @@ class Plugin extends AppPlugin {
 		const ctx = this.ctx();
 		for (const q of QUESTIONS) {
 			const p = PROBES[q];
-			if (!p) {
-				await this.result(q, "untested", "no probe implemented yet");
-				continue;
-			}
 			if (!p.auto) continue;
-			if (thymerOnly && p.vikunja) {
+			if (skipped(p, thymerOnly)) {
 				await this.result(q, "untested", "skipped: Thymer-only run");
 				continue;
 			}
@@ -1194,7 +1196,7 @@ class Plugin extends AppPlugin {
 			}
 		}
 		await this.writeLine("Start finished. Run \"Diagnostics: continue\" for the next manual step.");
-		for (const q of QUESTIONS) if (PROBES[q] && PROBES[q].last && !(thymerOnly && PROBES[q].vikunja)) await PROBES[q].last(ctx);
+		for (const q of QUESTIONS) if (PROBES[q] && PROBES[q].last && !skipped(PROBES[q], thymerOnly)) await PROBES[q].last(ctx);
 	}
 
 	// Reads the next step from the record, so a reload or a second device resumes.
@@ -1202,7 +1204,7 @@ class Plugin extends AppPlugin {
 		const st = await this.readStateFromRecord();
 		if (st.phase !== "running") throw new Error("No run in progress: run \"Diagnostics: start\".");
 		const ctx = this.ctx();
-		const pending = QUESTIONS.filter((q) => PROBES[q] && PROBES[q].steps && !st.notes["done." + q] && !(st.notes.thymerOnly && PROBES[q].vikunja));
+		const pending = QUESTIONS.filter((q) => PROBES[q] && PROBES[q].steps && !st.notes["done." + q] && !skipped(PROBES[q], st.notes.thymerOnly));
 		if (!pending.length) {
 			await this.writeLine("No manual steps left. Run \"Diagnostics: clean up\".");
 			return;
@@ -1258,11 +1260,26 @@ class Plugin extends AppPlugin {
 		}
 		await this.saveState(st);
 		await this.writeLine(left.length ? "Clean up incomplete. Not deleted: " + left.join("; ") : "Clean up done: every recorded object answers not found.");
+		if (!left.length) await this.blankToken();
+	}
+
+	// The token sits in the shared plugin configuration (README): blank it once the run is over.
+	// Saving the configuration reloads the plugin (Q13), so this is the last step.
+	async blankToken() {
+		try {
+			const me = await this.data.getPluginByGuid(this.getGuid());
+			const conf = me.getConfiguration() || {};
+			if (!(conf.custom && conf.custom.token)) return;
+			await this.writeLine("Blanking custom.token in the plugin configuration. Paste it again before the next run.");
+			await me.saveConfiguration({ ...conf, custom: { ...conf.custom, token: "" } });
+		} catch (e) {
+			await this.writeLine("Could not blank custom.token: " + (e && e.message ? e.message : e) + ". Clear it by hand.");
+		}
 	}
 
 	async fixtures() {
-		if (!FIXTURES.create) throw new Error("Fixtures not implemented yet (M0-4).");
 		checkBudget(BUDGET.fixtures, this.inputs().maxRequests);
+		await this.readStateFromRecord(); // another device may have updated VS-STATE since this copy loaded
 		await FIXTURES.create(this.ctx());
 	}
 }

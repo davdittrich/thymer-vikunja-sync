@@ -5,7 +5,7 @@ const src = fs.readFileSync(new URL("../diagnostics/plugin.js", import.meta.url)
 let fetchCalls = 0;
 let lastInit;
 const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch",
-  src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS, aggregate };")(
+  src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS, aggregate, FIXTURES };")(
   class AppPlugin {}, { userAgent: "test" }, { origin: "test" }, { getItem: () => null, setItem() {} },
   async (_url, init) => { fetchCalls++; lastInit = init; return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; });
 const L = load();
@@ -115,6 +115,93 @@ assert.ok(vk.every((q) => L.BUDGET[q] > 0), "every Vikunja probe has a budget");
   assert.equal((await q3(q3ctx(null))).outcome, "fail"); // line b gone
   assert.equal((await q3(q3ctx({ guid: "b" }))).outcome, "pass");
 }
-// 6. the bulk call stays off unless approved
-assert.match(src, /BULK_APPROVED = ctx\.inputs\.allowBulk === true/);
+// 5g. fixtures() reads the record state first: it must not write a stale cached copy over another device's VS-STATE (bj6.131)
+{
+  const p = plugin({ baseUrl: "https://example.org", token: "t", maxRequests: 120 });
+  const fresh = { phase: "running", step: 0, results: {}, objects: [], notes: { "done.Q2": true } };
+  p._state = { phase: "running", step: 0, results: {}, objects: [], notes: {} };
+  p.readStateFromRecord = async () => (p._state = fresh);
+  let seen;
+  const orig = L.FIXTURES.create;
+  L.FIXTURES.create = async (ctx) => { seen = ctx.state(); };
+  try { await p.fixtures(); } finally { L.FIXTURES.create = orig; }
+  assert.equal(seen, fresh);
+}
+// 5h. a second command is refused while one runs: it must not reset the request counter of the running one (bj6.132)
+{
+  const p = plugin({ baseUrl: "https://example.org", token: "t", maxRequests: 10 });
+  let release;
+  let ran2 = false;
+  const first = p.guard(() => new Promise((r) => { release = r; }));
+  p._reqs = 5;
+  await p.guard(async () => { ran2 = true; });
+  assert.equal(ran2, false);
+  assert.equal(p._reqs, 5);
+  release();
+  await first;
+  await p.guard(async () => { ran2 = true; });
+  assert.equal(ran2, true, "the flag clears when the command ends");
+  await p.guard(async () => { throw new Error("boom"); });
+  ran2 = false;
+  await p.guard(async () => { ran2 = true; });
+  assert.equal(ran2, true, "the flag clears when the command throws");
+}
+// 5i. start() keeps the tracked objects and the project/fixtures notes of an earlier run (bj6.133)
+{
+  const p = plugin({});
+  p.collection = async () => ({});
+  const prev = { phase: "running", step: 3, results: { Q1: "pass" }, objects: [{ kind: "vikunja-project", id: 9 }], notes: { "project.VS-Diag-S": 9, fixtures: { project: 9 }, "done.Q2": true } };
+  p.readStateFromRecord = async () => (p._state = prev);
+  let saved;
+  p.saveState = async (st) => { saved = st; throw new Error("stop after the first save"); };
+  await assert.rejects(() => p.start(), /stop after the first save/);
+  assert.deepEqual(saved.objects, prev.objects);
+  assert.equal(saved.notes["project.VS-Diag-S"], 9);
+  assert.deepEqual(saved.notes.fixtures, { project: 9 });
+  assert.equal(saved.phase, "running");
+  assert.deepEqual(saved.results, {});
+  assert.equal(saved.notes["done.Q2"], undefined);
+}
+// 5j. a complete clean up blanks custom.token (bj6.145); an incomplete one keeps it
+{
+  const run = async (vkStatus) => {
+    const p = plugin({ baseUrl: "https://example.org", token: "t", maxRequests: 10 });
+    const conf = { ver: 1, custom: { baseUrl: "https://example.org", token: "t", maxRequests: 10 } };
+    let saved = null;
+    p.data = { getPluginByGuid: async () => ({ getConfiguration: () => conf, saveConfiguration: async (c) => { saved = c; return true; } }) };
+    p.getGuid = () => "g";
+    p.readStateFromRecord = async () => ({ phase: "x", step: 0, results: {}, notes: {}, objects: [{ kind: "vikunja-task", id: 1 }] });
+    p.saveState = async () => {};
+    p.vk = async () => ({ status: vkStatus, ok: true, json: null });
+    await p.cleanUp();
+    return saved;
+  };
+  const done = await run(404);
+  assert.equal(done.custom.token, "");
+  assert.equal(done.custom.baseUrl, "https://example.org");
+  assert.equal(await run(200), null);
+}
+// 6. the bulk call stays off unless approved: run the Q7 probe against a fake server and look at the requests (bj6.146)
+{
+  const run = async (allowBulk) => {
+    const calls = [];
+    let n = 0;
+    const ctx = {
+      inputs: { allowBulk },
+      state: () => ({ notes: {}, objects: [], results: {} }),
+      saveState: async () => {},
+      trackQuiet() {},
+      writeLine: async () => {},
+      vk: async (method, path) => {
+        calls.push(method + " " + path);
+        return { status: 200, ok: true, json: method === "GET" ? [] : { id: ++n }, headers: new Map() };
+      },
+    };
+    await L.PROBES.Q7.run(ctx);
+    return calls;
+  };
+  const bulk = (calls) => calls.filter((c) => c === "POST /api/v1/tasks/bulk").length;
+  assert.equal(bulk(await run(false)), 0);
+  assert.equal(bulk(await run(true)), 1, "control: the probe reaches the bulk call when approved");
+}
 console.log("budget gate: all tests passed");
