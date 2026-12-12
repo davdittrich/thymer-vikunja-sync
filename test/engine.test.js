@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { audit, newCache, sync } from "../src/engine.js";
+import { audit, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 import { remoteContract, storeContract } from "./contract.js";
 
@@ -643,15 +643,16 @@ describe("engine", () => {
       eq(await requests(w, { kind: "incremental" }), 1);
       const [a, b, c, d] = t;
       w.store.edit(a?.guid ?? "", { title: "x" });
-      eq(await requests(w, { kind: "incremental" }), 1 + 2); // list + 1 read + 1 update
+      // each write to an assumed task (not listed since the watermark) also reads it once (bj6.38)
+      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 2); // list + 1 read of the task + 1 update
       w.store.edit(b?.guid ?? "", { labels: ["known", "z"] });
-      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 1 + 1 + 1); // + bulk labels + lookup + 1 new label
+      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 2 + 1 + 1 + 1); // + bulk labels + lookup + 1 new label
       w.store.edit(b?.guid ?? "", { labels: ["known"] });
       await run(w);
       w.store.reparent(c?.guid ?? "", a?.guid ?? "");
-      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 1); // + parent (no old parent)
+      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 2 + 1); // + parent (no old parent)
       w.store.reparent(c?.guid ?? "", b?.guid ?? "");
-      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 2); // + parent with the old one removed
+      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 2); // + parent with the old one removed (c is listed now: its last write set the watermark)
       w.store.seed(w.target, task({ title: "new" }));
       eq(await requests(w, { kind: "incremental" }), 1 + 1); // list + create
       w.store.seed(w.target, task({ title: "new2", labels: ["known"] }), { parentGuid: d?.guid ?? null });
@@ -771,6 +772,121 @@ describe("engine", () => {
     deep(w.remote.row(t[3]?.id ?? 0)?.reserved, ["deleted"]);
     eq(w.remote.calls.filter((c) => c === "list").length, 1); // no full listing
     eq(w.store.entries(w.pair, "tombstone").length, 1);
+  });
+
+  describe("bj6.32: an orphan younger than the grace time whose line this device never saw is left alone", () => {
+    const NOW_S = 1_800_000_000; // the world's clock, in seconds
+    for (const mode of /** @type {const} */ (["flag", "delete"])) {
+      /** @param {number} ageS */
+      const unseen = async (ageS) => {
+        const w = await world({ pair: { deleteMode: mode }, remote: { clock: NOW_S - ageS } });
+        const id = w.remote.seed(1, task({ title: "X" }), { markerGuid: "unseen-line" });
+        reset(w);
+        const r = await run(w);
+        eq(r.halted, undefined);
+        return { w, id, r };
+      };
+
+      it(`unseen and young: no write, no tombstone, no locate (${mode})`, async () => {
+        const { w, id, r } = await unseen(60);
+        eq(w.remote.writes, 0);
+        deep(w.remote.row(id)?.reserved, []);
+        eq(w.store.entries(w.pair, "tombstone").length, 0);
+        eq(r.counts.deleted + r.counts.parked, 0);
+        assert.ok(!w.store.calls.includes("locate"), "the skip comes before store.locate");
+      });
+
+      it(`unseen and one second under the grace time: skipped (${mode})`, async () => {
+        const { w, id } = await unseen(ORPHAN_GRACE_MS / 1000 - 1);
+        deep(w.remote.row(id)?.reserved, []);
+        eq(w.remote.writes, 0);
+      });
+
+      it(`unseen and exactly the grace time old: handled as an orphan (${mode})`, async () => {
+        const { w, id } = await unseen(ORPHAN_GRACE_MS / 1000);
+        if (mode === "delete") eq(w.remote.row(id), undefined);
+        else deep(w.remote.row(id)?.reserved, ["deleted"]);
+      });
+
+      it(`unseen and old: handled as an orphan (${mode})`, async () => {
+        const { w, id } = await unseen(3600);
+        if (mode === "delete") eq(w.remote.row(id), undefined);
+        else deep(w.remote.row(id)?.reserved, ["deleted"]);
+        eq(w.store.entries(w.pair, "tombstone").length, 1);
+      });
+
+      it(`seen and young: handled as an orphan (${mode})`, async () => {
+        const w = await world({ pair: { deleteMode: mode }, remote: { clock: NOW_S - 60 } });
+        const x = link(w, { title: "X" });
+        await run(w);
+        w.store.deleteLine(x.guid);
+        const r = await run(w);
+        eq(r.halted, undefined);
+        if (mode === "delete") eq(w.remote.row(x.id), undefined);
+        else deep(w.remote.row(x.id)?.reserved, ["deleted"]);
+        eq(w.store.entries(w.pair, "tombstone").length, 1);
+      });
+    }
+  });
+
+  it("bj6.28: a parent cycle is counted, not an error; the run completes and the watermark moves", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    const b = link(w, { title: "B" });
+    await run(w);
+    w.store.reparent(a.guid, b.guid);
+    w.store.reparent(b.guid, a.guid);
+    const r = await run(w);
+    deep(r.errors, []);
+    eq(r.halted, undefined);
+    eq(r.cycles, 2); // both lines of the cycle
+    assert.ok(r.watermark, "the watermark moved");
+    eq(w.remote.writes, 0); // the cycle's tasks sync without the parent link
+  });
+
+  describe("bj6.38: an incremental write to an assumed pair reads the real task first", () => {
+    /** Five tasks on three pages; task 0 has a Vikunja parent in another project, unknown to Thymer. */
+    async function setup() {
+      const w = await world({ remote: { pageSize: 2 } });
+      const t = [];
+      for (let i = 0; i < 5; i++) t.push(link(w, { title: `T${i}` }));
+      const x = t[0] ?? { guid: "", id: 0 };
+      const parent = w.remote.seed(99, task({ title: "P" }));
+      w.remote.edit(x.id, { parent });
+      w.remote.edit(t[4]?.id ?? 0, { title: "T4" }); // a later bump: the watermark is above task 0, so an incremental run does not list it
+      await run(w); // full: the foreign parent maps to nothing, the base keeps parent null, the watermark moves past it
+      return { w, x, parent };
+    }
+
+    it("the edit goes through in one incremental run (no stale), one extra GET", async () => {
+      const { w, x, parent } = await setup();
+      w.store.edit(x.guid, { title: "edited" });
+      w.remote.resetCounters();
+      const r = await run(w, { kind: "incremental" });
+      eq(r.halted, undefined);
+      eq(r.counts.stale, 0);
+      eq(r.counts.updated, 1);
+      eq(rt(w, x.id).title, "edited");
+      eq(rt(w, x.id).parent, parent);
+      eq(w.remote.calls.filter((c) => c === "get").length, 1);
+    });
+
+    it("the task is gone when read: skipped, no halt", async () => {
+      const { w, x } = await setup();
+      w.store.edit(x.guid, { title: "edited" });
+      w.remote.deleteTask(x.id);
+      const r = await run(w, { kind: "incremental" });
+      eq(r.halted, undefined);
+      eq(r.counts.skipped, 1);
+    });
+
+    it("a dry run makes no extra GET", async () => {
+      const { w, x } = await setup();
+      w.store.edit(x.guid, { title: "edited" });
+      w.remote.resetCounters();
+      await run(w, { kind: "incremental", mode: "dry" });
+      eq(w.remote.calls.filter((c) => c === "get").length, 0);
+    });
   });
 
   // ------------------------------------------------------------------ 21-22

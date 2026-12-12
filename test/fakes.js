@@ -371,14 +371,14 @@ export function fakeStore() {
   });
 }
 
-/** @param {{ pageSize?: number, tick?: number, composite?: boolean }} [opts] */
+/** @param {{ pageSize?: number, tick?: number, composite?: boolean, clock?: number }} [opts] `clock`: the first `updated`, in seconds */
 export function fakeRemote(opts = {}) {
   const pageSize = opts.pageSize ?? 50;
   const tick = opts.tick ?? 1;
   const composite = opts.composite ?? true;
   const hooks = new Hooks(false);
   let nextId = 1;
-  let clock = 1_700_000_000;
+  let clock = opts.clock ?? 1_700_000_000;
   let requests = 0;
   let labelsSeen = false;
   const knownLabels = new Set();

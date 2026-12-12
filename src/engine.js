@@ -79,10 +79,11 @@
  *   stale: number }} Counts
  * @typedef {{ kind: Opts["kind"], mode: Opts["mode"], durationMs: number, counts: Counts,
  *   plan?: PlannedWrite[], breaker?: PlannedWrite[], conflicts: ConflictEntry[],
- *   errors: (RemoteError | StoreError)[],
+ *   errors: (RemoteError | StoreError)[], cycles: number,
  *   halted?: "config" | "lease" | "breaker" | "error" | "inactive" | "target-missing" | "plan-changed",
  *   reason?: string, watermark?: string }} Report
- *   `reason` (a short text for a `config` halt) is an addition.
+ *   `reason` (a short text for a `config` halt) is an addition. `cycles` counts the lines and tasks
+ *   on a parent cycle: a warning, not an error.
  * @typedef {{ linkedPairs: number, localCount: number, remoteCount: number, doubleClaims: string[],
  *   unlinked: string[], parked: { local: number, remote: number }, roleConflicts: string[] }} AuditReport
  */
@@ -94,6 +95,7 @@ export const LEASE_MS = 120_000;
 export const LEASE_RENEW_MS = 60_000;
 export const LEASE_CONFIRM_MS = 2_000;
 export const LEASE_FUTURE_CAP_MS = 240_000;
+export const ORPHAN_GRACE_MS = 10 * 60_000;
 export const TIMEOUT_MS = 20_000;
 export const RETRY_MAX_MS = [1_000, 4_000, 16_000];
 export const RETRY_AFTER_CAP_MS = 60_000;
@@ -456,6 +458,9 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
   }
   for (const r of orphans) {
     const guid = /** @type {string} */ (r.markerGuid);
+    // A task this device never linked may be a line it has not received yet: leave a young one alone
+    // (a skipped orphan is judged again at the next full run; clock skew over the grace time disables this).
+    if (!cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
     const loc = await store.locate(pair, guid);
     j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
   }
@@ -491,7 +496,7 @@ export async function audit(pair, deps) {
 export async function sync(pair, deps, opts) {
   const t0 = deps.now();
   /** @type {Report} */
-  const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [] };
+  const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
   try {
     await run(pair, deps, opts, rep);
   } catch (e) {
@@ -605,11 +610,10 @@ async function run(pair, deps, opts, rep) {
   }
   for (const d of j.dupRemote) if (!sameTask(d.winner.task, d.loser.task)) parkRemote.push({ r: d.loser, kind: "duplicate" });
 
-  // Parent chains: a cycle is rejected and reported.
+  // Parent chains: a cycle is rejected and reported as a warning (`rep.cycles`), not as an error.
   const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
   const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
-  for (const g of badL) rep.errors.push({ class: "store", op: "cycle", message: `parent cycle at line ${g}` });
-  for (const id of badR) rep.errors.push({ class: "store", op: "cycle", message: `parent cycle at task ${id}` });
+  rep.cycles = badL.size + badR.size;
   /** @param {LocalTask} l */
   const lpar = (l) => (badL.has(l.guid) ? null : l.parentGuid);
   /** @param {RemoteTask} r */
@@ -687,7 +691,9 @@ async function run(pair, deps, opts, rep) {
         if (has(toRemote) || p.needMarker) {
           let res;
           try {
-            res = await remote.update(r.id, toRemote, r.task, p.needMarker ? l.guid : undefined);
+            // an assumed remote is the stored base, whose parent may differ from the real one: read it first
+            const expectRemote = p.assumed ? { ...r.task, parent: (await remote.get(r.id)).task.parent } : r.task;
+            res = await remote.update(r.id, toRemote, expectRemote, p.needMarker ? l.guid : undefined);
           } catch (e) {
             if (isTyped(e) && e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
