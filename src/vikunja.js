@@ -32,8 +32,9 @@ const KINDS = ["deleted", "moved", "duplicate", "unmatched"];
 const RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
 const HASHTAG = /^[\p{L}\p{N}\/-]+$/u;
 const MARKER_LABEL = /^thymer-sync:(.+)$/i;
-const COMMENT = /<!--\s*thymer-sync:(\S+?)\s*-->/;
-const TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s]+)\](?:\s*<\/p>)?\s*$/;
+// Linear time on hostile text: a guid stops at white space or `<` (so a match never spans a second marker start), and at `[` in the token.
+const COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
+const TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s[]+)\](?:\s*<\/p>)?\s*$/;
 const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
 
 const FIX = {
@@ -108,11 +109,12 @@ export function htmlToText(html) {
   let cur = "";
   let bullet = false;
   const push = () => {
-    lines.push(cur.replace(/\s+/g, " ").trim());
+    lines.push(cur.replace(/[\t\r\n\f\v]+/g, " ").trimEnd());
     cur = "";
   };
   const flush = () => (cur.trim() ? push() : void (cur = ""));
-  for (const m of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-z][a-z0-9]*)[^>]*>|[^<]+|</gi)) {
+  // Each branch is linear: an unclosed comment runs to the end, and a tag body stops at `<`.
+  for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9]*)[^<>]*>|[^<]+|</gi)) {
     const [tok, close, name] = m;
     if (tok.startsWith("<!--")) continue;
     if (!name) {
@@ -159,11 +161,13 @@ function toRemote(t) {
   const lines = htmlToText(html).split("\n");
   const token = /^\[thymer:([^\]\s]+)\]$/.exec(lines[lines.length - 1] ?? "");
   if (token) lines.pop();
+  // shortcut: the lowest parenttask id wins, even if it lies outside the sync pair; the adapter does not know the pair, so a parent outside it needs a filter in the engine.
+  /** @type {number[]} */ const parents = (t.related_tasks?.parenttask ?? []).map((/** @type {{ id: number }} */ p) => p.id);
   return {
     id: t.id,
     projectId: t.project_id,
     updated: String(t.updated),
-    task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: lines.join("\n"), parent: t.related_tasks?.parenttask?.[0]?.id ?? null }),
+    task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: lines.join("\n"), parent: parents.length ? Math.min(...parents) : null }),
     markerGuid: comment?.[1] ?? token?.[1] ?? marker,
     reserved,
   };
@@ -260,6 +264,25 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     return Number.isFinite(total) && total > 0 ? page < total : count >= PAGE;
   }
 
+  /**
+   * Calls `add` once per row with a new id, page after page, until the server says last page
+   * or a page adds no new id (a proxy that ignores `page` and hides the total would loop forever).
+   * Returns the number of requests. @param {string} path @param {string[][]} query @param {(row: any) => void} add @returns {Promise<number>}
+   */
+  async function paged(path, query, add) {
+    /** @type {Set<number>} */ const seen = new Set();
+    for (let page = 1; ; page++) {
+      const r = await request("GET", path, { query: [...query, ["page", String(page)]] });
+      const rows = /** @type {any[]} */ (r.body ?? []);
+      const before = seen.size;
+      for (const row of rows) if (!seen.has(row.id)) {
+        seen.add(row.id);
+        add(row);
+      }
+      if (seen.size === before || !more(r, page, rows.length)) return page;
+    }
+  }
+
   /** @param {number} id */
   const getRaw = async (id) => (await request("GET", `/tasks/${id}`)).body;
 
@@ -267,11 +290,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   async function labels() {
     if (labelIndex) return labelIndex;
     const index = new Map();
-    for (let page = 1; ; page++) {
-      const r = await request("GET", "/labels", { query: [["s", ""], ["page", String(page)]] });
-      for (const l of r.body ?? []) if (!index.has(l.title.toLowerCase())) index.set(l.title.toLowerCase(), l);
-      if (!more(r, page, (r.body ?? []).length)) break;
-    }
+    await paged("/labels", [["s", ""]], (l) => void (index.has(l.title.toLowerCase()) || index.set(l.title.toLowerCase(), l)));
     return (labelIndex = index);
   }
 
@@ -297,11 +316,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
     async projects() {
       /** @type {Array<{ id: number, title: string }>} */ const out = [];
-      for (let page = 1; ; page++) {
-        const r = await request("GET", "/projects", { query: [["page", String(page)]] });
-        for (const p of r.body ?? []) if (p.id > 0 && !p.is_archived) out.push({ id: p.id, title: p.title });
-        if (!more(r, page, (r.body ?? []).length)) break;
-      }
+      await paged("/projects", [], (p) => void (p.id > 0 && !p.is_archived && out.push({ id: p.id, title: p.title })));
       return out.sort((a, b) => a.title.localeCompare(b.title));
     },
 
@@ -319,7 +334,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       } catch (e) {
         if (!isRemoteError(e)) throw e;
         const fix = e.class === "network"
-          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (cors.enable and cors.origins, or VIKUNJA_CORS_ENABLE and VIKUNJA_CORS_ORIGINS).`
+          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.`
           : FIX[e.class];
         return out(e.class, fix);
       }
@@ -331,12 +346,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       let needsFull = false;
       const project = `project = ${projectId}`;
       if (o.since === undefined) {
-        for (let page = 1; ; page++) {
-          const r = await request("GET", "/tasks", { query: [["filter", project], ["page", String(page)], ["per_page", String(PAGE)], ["sort_by", "id"], ["order_by", "asc"]] });
-          pages++;
-          for (const t of r.body ?? []) found.set(t.id, toRemote(t));
-          if (!more(r, page, (r.body ?? []).length)) break;
-        }
+        pages = await paged("/tasks", [["filter", project], ["per_page", String(PAGE)], ["sort_by", "id"], ["order_by", "asc"]], (t) => void found.set(t.id, toRemote(t)));
       } else {
         /** @type {{ u: string, id: number } | null} */ let cur = null;
         for (;;) {
@@ -441,7 +451,6 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const keep = rawLabels.filter((l) => (kind === null ? !RESERVED_LABEL.has(l.title.toLowerCase()) : !MARKER_LABEL.test(l.title)));
       const ids = keep.map((l) => l.id);
       if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
-      else if (name !== null) ids.push(.../** @type {number[]} */ (rawLabels.filter((l) => l.title.toLowerCase() === name).map((l) => l.id)));
       if (kind !== null) {
         const description = withMarker(String(raw.description ?? ""), null);
         if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });

@@ -889,6 +889,116 @@ describe("Vikunja adapter: conversions", () => {
   });
 });
 
+// ---------------------------------------------------------------- audit fixes (bj6.31, .35, .39, .40, .24, .26)
+
+describe("Vikunja adapter: audit fixes", () => {
+  /** @param {() => unknown} f @returns {number} ms */
+  const timed = (f) => {
+    const t = performance.now();
+    f();
+    return performance.now() - t;
+  };
+  const LIMIT_MS = 100;
+
+  it("bj6.31: hostile 160 KB strings convert in linear time (comment, tag)", () => {
+    for (const hostile of ["<!--".repeat(40000), "<a".repeat(80000), "<!--" + "a".repeat(160000)]) {
+      const ms = timed(() => htmlToText(hostile));
+      assert.ok(ms < LIMIT_MS, `htmlToText took ${ms} ms on ${hostile.slice(0, 8)}...`);
+    }
+  });
+
+  it("bj6.31: hostile markers are read and rewritten in linear time (COMMENT, TOKEN_TAIL)", async () => {
+    const s = fakeServer();
+    const hostile = ["<!--thymer-sync:".repeat(10000), "<!-- thymer-sync:" + "a".repeat(160000), "<!-- thymer-sync:" + "- ".repeat(80000), "[thymer:".repeat(20000)];
+    const { remote } = make(s);
+    for (const description of hostile) {
+      const id = s.seed(1, { description });
+      let ms = performance.now();
+      const r = await remote.get(id);
+      ms = performance.now() - ms;
+      assert.ok(ms < LIMIT_MS, `get took ${ms} ms on ${description.slice(0, 16)}...`);
+      ms = performance.now();
+      await remote.update(id, {}, r.task, "G");
+      ms = performance.now() - ms;
+      assert.ok(ms < LIMIT_MS, `update took ${ms} ms on ${description.slice(0, 16)}...`);
+    }
+  });
+
+  it("bj6.31: valid markers still parse, a guid may hold a dash", async () => {
+    const s = fakeServer();
+    const a = s.seed(1, { description: "<p>hi</p><!--thymer-sync:G-1-->" });
+    const b = s.seed(1, { description: "<p>hi</p><!-- thymer-sync:G-2 -->" });
+    const c = s.seed(1, { description: "<p>hi</p><p>[thymer:G-3]</p>" });
+    const { remote } = make(s);
+    deep((await Promise.all([a, b, c].map((i) => remote.get(i)))).map((g) => g.markerGuid), ["G-1", "G-2", "G-3"]);
+    eq(htmlToText("<p>a</p><!-- c --><p>b</p><!-- open"), "a\nb");
+  });
+
+  it("bj6.35: runs of spaces in a note line survive a round trip, tabs and newlines become one space", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    eq(htmlToText(textToHtml("a\n    return x")), "a\n    return x");
+    const id = await remote.create(1, { title: "T", done: false, due: null, start: null, labels: [], description: "a\n    return  x", parent: null }, null);
+    eq((await remote.get(id)).task.description, "a\n    return  x");
+    eq(htmlToText("<p>a\t\n b  </p>"), "a  b");
+  });
+
+  it("bj6.39: a server that repeats one full page, with no page header, ends each listing after 2 requests", async () => {
+    const rows = (/** @type {(i: number) => any} */ f) => Array.from({ length: 50 }, (_, i) => f(i + 1));
+    const task = (/** @type {number} */ id) => ({ id, project_id: 1, title: `t${id}`, description: "", done: false, due_date: ZERO, start_date: ZERO, labels: null, related_tasks: {}, updated: fmt(1_800_000_000 + id) });
+    const sent = new Map();
+    // After 10 requests to one path the server answers empty, so a missing stop fails the count, not the heap.
+    const onRequest = (/** @type {Entry} */ e) => {
+      if (e.method !== "GET") return undefined;
+      sent.set(e.path, (sent.get(e.path) ?? 0) + 1);
+      if (sent.get(e.path) > 10) return json([]);
+      return e.path === "/labels" ? json(rows((id) => ({ id, title: `l${id}` })))
+        : e.path === "/projects" ? json(rows((id) => ({ id, title: `p${id}` })))
+          : e.path === "/tasks" ? json(rows(task)) : undefined;
+    };
+    const s = fakeServer({ onRequest });
+    const { remote } = make(s);
+    eq((await remote.projects()).length, 50);
+    eq(s.calls("GET", /^\/projects$/).length, 2);
+    eq((await remote.list(1)).tasks.length, 50);
+    eq(s.calls("GET", /^\/tasks$/).length, 2);
+    await remote.create(1, { title: "T", done: false, due: null, start: null, labels: ["x"], description: "", parent: null }, null);
+    eq(s.calls("GET", /^\/labels$/).length, 2);
+  });
+
+  it("bj6.40: parking a task that already has the label sends no label request", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { description: "<p>d</p>", labels: ["x", "thymer-deleted"] });
+    s.log.length = 0;
+    await make(s).remote.park(id, "deleted");
+    eq(s.calls("POST", /labels\/bulk/).length, 0);
+    deep(s.labelTitles(id), ["thymer-deleted", "x"]);
+  });
+
+  it("bj6.40: parking a task sends each label id once", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { description: "<p>d</p>", labels: ["x"] });
+    await make(s).remote.park(id, "moved");
+    const bulk = s.calls("POST", /labels\/bulk/);
+    eq(bulk.length, 1);
+    eq(new Set(bulk[0]?.body.labels.map((/** @type {{ id: number }} */ l) => l.id)).size, 2);
+  });
+
+  it("bj6.24: the network fix names the exact origin line and points to the README for a proxy", async () => {
+    const s = fakeServer({ onRequest: () => { throw new TypeError("Failed to fetch"); } });
+    const c = await make(s).remote.check();
+    assert.ok(c.fix?.includes(`VIKUNJA_CORS_ORIGINS=${ORIGIN}`));
+    assert.match(c.fix ?? "", /README/);
+  });
+
+  it("bj6.26: the parent is the lowest parenttask id", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, {});
+    s.edit(id, { related_tasks: { parenttask: [{ id: 9 }, { id: 5 }, { id: 7 }] } });
+    eq((await make(s).remote.get(id)).task.parent, 5);
+  });
+});
+
 // ---------------------------------------------------------------- the shared contract
 
 remoteContract("Vikunja adapter", async () => ({ remote: make(fakeServer()).remote, projectId: 1 }));
