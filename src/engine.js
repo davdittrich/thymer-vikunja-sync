@@ -162,7 +162,7 @@ export function normalize(raw) {
     due: normDate(raw.due),
     start: normDate(raw.start),
     labels: [...new Set((raw.labels ?? []).map((/** @type {unknown} */ s) => String(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
-    description: String(raw.description ?? "").replace(/\r\n?/g, "\n").trim(),
+    description: String(raw.description ?? "").replace(/\r\n?/g, "\n").split("\n").map((s) => s.trimEnd()).join("\n").trim(), // no adapter stores a trailing blank (bj6.109)
     parent: raw.parent ?? null,
   };
 }
@@ -442,8 +442,12 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
       j.newRemote.push(r);
       continue;
     }
-    if (!localByGuid.has(r.markerGuid)) orphans.push(r);
-    else j.skipped++;
+    const o = localByGuid.get(r.markerGuid);
+    if (!o) orphans.push(r);
+    else if (!o.meta && o.reserved.includes("unmatched")) {
+      // the marker was written but the unpark failed (bj6.108): finish the match
+      j.pairs.push({ l: o, r, base: null, needMarker: false, mode: "match", unparkL: true });
+    } else j.skipped++;
   }
   if (!isComplete) {
     for (const [guid, vid] of cache.knownLinks) {
@@ -565,7 +569,8 @@ async function run(pair, deps, opts, rep) {
   for (const r of j.parkedR) parkedRemote.set(r.id, r);
   for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id); // un-parked since cached: it joins as live (bj6.47)
   const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
-  const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched")), (l) => keyOf(l.task));
+  const pairedL = new Set(j.pairs.map((p) => p.l.guid)); // a parked line its marker partner took in join (bj6.108)
+  const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched") && !pairedL.has(l.guid)), (l) => keyOf(l.task));
   /** @type {Array<{ l: LocalTask, kind: ReservedKind }>} */ const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
   /** @type {Array<{ r: RemoteTask, kind: ReservedKind }>} */ const parkRemote = [];
 
@@ -673,6 +678,8 @@ async function run(pair, deps, opts, rep) {
     /** @type {ConflictEntry[]} */ const history = [];
     /** @type {ConflictEntry[]} */ const fresh = [];
     /** @type {typeof conflictRows} */ const drop = [];
+    /** @param {string} f @param {unknown} v */
+    const logged = (f, v) => (f === "description" ? normalize({ description: /** @type {string} */ (v) }).description : v);
     const rows = new Map((rowsByGuid.get(l.guid) ?? []).map((row) => [row.entry.field, row]));
     for (const [f, row] of rows) if (!m.conflicts.includes(f)) drop.push(row);
     for (const f of m.conflicts) {
@@ -684,7 +691,7 @@ async function run(pair, deps, opts, rep) {
         put(nb, f, winner);
         history.push(entry);
         if (row) drop.push(row);
-      } else if (row && same(row.entry.local, entry.local) && same(row.entry.remote, entry.remote)) {
+      } else if (row && same(logged(f, row.entry.local), entry.local) && same(logged(f, row.entry.remote), entry.remote)) { // a 0.1.0 entry holds the raw description (bj6.125)
         if (row.picked === "local" || row.picked === "remote") {
           const winner = row.picked === "local" ? Lv[f] : Rv[f];
           put(row.picked === "local" ? toRemote : toLocal, f, winner);
@@ -841,7 +848,19 @@ async function run(pair, deps, opts, rep) {
       const pg = t.parent === null ? null : (idToGuid.get(t.parent) ?? null);
       return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
     };
-    /** @type {() => Promise<void>} */ let body;
+    /** Both sides are gone: a fresh task and a fresh line from the survivor. */
+    const recreate = async () => {
+      const { pg, t } = nest(sv);
+      const id = await remote.create(pair.projectId, t, null);
+      const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
+      idToGuid.set(id, guid);
+      guidToId.set(guid, id);
+      const res = await remote.update(id, {}, t, guid);
+      if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+      else counts.stale++;
+      counts.restored++;
+    };
+    /** @type {() => Promise<void>} */ let body = recreate;
     let side = /** @type {"thymer" | "vikunja"} */ ("thymer");
     let op = /** @type {PlannedWrite["op"]} */ ("restore");
     if (e.side === "thymer") {
@@ -870,18 +889,6 @@ async function run(pair, deps, opts, rep) {
           else counts.stale++;
           counts.restored++;
         };
-      } else {
-        body = async () => {
-          const { pg, t } = nest(sv);
-          const id = await remote.create(pair.projectId, t, null);
-          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
-          idToGuid.set(id, guid);
-          guidToId.set(guid, id);
-          const res = await remote.update(id, {}, t, guid);
-          if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-          else counts.stale++;
-          counts.restored++;
-        };
       }
     } else {
       side = "vikunja";
@@ -900,20 +907,7 @@ async function run(pair, deps, opts, rep) {
           if (l.reserved.length) await store.park(l.guid, null);
           counts.restored++;
         };
-      } else {
-        side = "thymer";
-        body = async () => {
-          const { pg, t } = nest(sv);
-          const id = await remote.create(pair.projectId, t, null);
-          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
-          idToGuid.set(id, guid);
-          guidToId.set(guid, id);
-          const res = await remote.update(id, {}, t, guid);
-          if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-          else counts.stale++;
-          counts.restored++;
-        };
-      }
+      } else side = "thymer";
     }
     steps.push({
       stage: op === "resolve" ? 80 : 30 + dt(row),

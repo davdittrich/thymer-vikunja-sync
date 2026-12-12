@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { audit, BREAKER, configProblem, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
+import { audit, BREAKER, configProblem, newCache, normalize, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
 import { createRemote } from "../src/vikunja.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 import { remoteContract, storeContract } from "./contract.js";
@@ -571,6 +571,39 @@ describe("engine", () => {
       eq(r.halted, "plan-changed");
       assert.ok(r.plan && r.plan.length === (dry.plan?.length ?? 0) + 1);
       eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("bj6.108: a park fault after the marker write; the next run links and unparks", async () => {
+      const w = await world();
+      const t = task({ title: "Same", due: "2026-03-01" });
+      const l = w.store.seed(w.target, t, { reserved: ["unmatched"] });
+      const id = w.remote.seed(1, t);
+      w.store.fault({ op: "park", error: "server" });
+      let r = await run(w);
+      eq(r.halted, "error");
+      eq(w.remote.row(id)?.markerGuid, l); // the marker is written, the unpark failed
+      w.store.fault(null);
+      r = await run(w);
+      eq(r.halted, undefined);
+      deep({ linked: r.counts.linked, skipped: r.counts.skipped }, { linked: 1, skipped: 0 });
+      deep(w.store.line(l)?.reserved, []);
+      eq(w.store.line(l)?.meta?.vikunjaId, id);
+      await settle(w);
+    });
+
+    it("bj6.108: a second new remote with the same title and due cannot pair the line its marker partner takes", async () => {
+      const w = await world();
+      const t = task({ title: "Same", due: "2026-03-01" });
+      const l = w.store.seed(w.target, t, { reserved: ["unmatched"] });
+      const id = w.remote.seed(1, t, { markerGuid: l });
+      const other = w.remote.seed(1, t);
+      const r = await run(w);
+      eq(r.halted, undefined);
+      deep({ linked: r.counts.linked, created: r.counts.created }, { linked: 1, created: 1 });
+      eq(w.store.line(l)?.meta?.vikunjaId, id);
+      deep(w.store.line(l)?.reserved, []);
+      assert.notEqual(w.remote.row(other)?.markerGuid, l);
+      await settle(w);
     });
   });
 
@@ -1289,6 +1322,23 @@ describe("engine", () => {
       eq(w.remote.tasks(1).length, 2);
       eq(w.store.tasks(w.pair).length, 2);
     });
+
+    it("bj6.125: a pick ticked on a description conflict logged raw (trailing blank) is still applied", async () => {
+      const w = await world();
+      const a = link(w, { title: "T", description: "d" });
+      w.store.edit(a.guid, { description: "a\nb" }); // the adapter returns the normalized form
+      w.remote.edit(a.id, { description: "c" });
+      await run(w);
+      const [logged] = w.store.entries(w.pair, "conflict");
+      assert.ok(logged);
+      // the 0.1.0 shape: the same conflict, stored with the raw local value
+      await w.store.dropLog(w.pair, "conflict", logged.id);
+      await w.store.log(w.pair, "conflict", { ...logged.entry, local: "a \nb" });
+      w.store.tick(w.pair, "conflict", "local");
+      await run(w);
+      eq(rt(w, a.id).description, "a\nb");
+      eq(w.store.entries(w.pair, "conflict").length, 0);
+    });
   });
 
   // ------------------------------------------------------------------ 27-28
@@ -1574,6 +1624,55 @@ describe("engine", () => {
     assert.ok(w.store.entries(w.pair, "tombstone").every((t) => t.entry.guid === lineGuid), "a tombstone for a line other than the deleted one");
     deep(final.reserved, ["deleted"]);
     eq(final.markerGuid, null);
+  });
+
+  // ------------------------------------------------------------------ bj6.109
+  it("bj6.109: a note with a trailing blank or a whitespace-only line is stable after one round trip: run 2 writes nothing", async () => {
+    const w = await world();
+    // The fake store returns what it holds; the Thymer adapter normalizes each line it reads, so the seed is normalized.
+    const a = w.store.seed(w.target, normalize(task({ title: "A", description: "a \nb" })));
+    const x = w.store.seed(w.target, normalize(task({ title: "X", description: "x\n \ny" })));
+    // The real adapter over a minimal Vikunja that keeps tasks in memory.
+    /** @type {Map<number, any>} */ const tasks = new Map();
+    let remoteWrites = 0;
+    const json = (/** @type {unknown} */ b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "x-pagination-total-pages": "1" } });
+    /** @type {typeof fetch} */
+    const fetchImpl = async (input, init = {}) => {
+      const u = new URL(String(input));
+      const path = u.pathname.replace(/^.*\/api\/v1/, "");
+      const method = init.method ?? "GET";
+      const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+      const one = /^\/tasks\/(\d+)$/.exec(path);
+      if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [...tasks.values()] : []);
+      if (method === "PUT" && path === "/projects/1/tasks") {
+        remoteWrites++;
+        const t = { ...body, id: tasks.size + 1, project_id: 1, labels: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
+        tasks.set(t.id, t);
+        return json(t, 201);
+      }
+      if (one && tasks.has(Number(one[1]))) {
+        if (method === "GET") return json(tasks.get(Number(one[1])));
+        if (method === "POST") {
+          remoteWrites++;
+          tasks.set(Number(one[1]), body);
+          return json(body);
+        }
+      }
+      return json({ message: "not found" }, 404);
+    };
+    const remote = createRemote({ baseUrl: "http://localhost:3456", token: "t", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
+    const go = () => sync(w.pair, { ...w.deps, remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    let r = await go();
+    eq(r.halted, undefined);
+    eq(r.counts.created, 2);
+    w.store.resetCounters();
+    remoteWrites = 0;
+    r = await go();
+    eq(r.halted, undefined);
+    eq(w.store.writes, 0, `store writes in run 2: ${w.store.calls.join(",")}`);
+    eq(remoteWrites, 0);
+    eq(lt(w, a).description, "a\nb");
+    eq(lt(w, x).description, "x\n\ny");
   });
 
   // ------------------------------------------------------------------ 35
