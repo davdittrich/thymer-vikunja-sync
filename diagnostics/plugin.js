@@ -47,11 +47,13 @@ const CLEANERS = {
 		exists: async (ctx, o) => {
 			for (let page = 1; page <= 10; page++) {
 				const r = await ctx.vk("GET", "/api/v1/labels?per_page=50&page=" + page);
-				if (!r.ok || !Array.isArray(r.json) || !r.json.length) return false;
+				if (!r.ok) throw new Error("label lookup -> HTTP " + r.status);
+				if (!Array.isArray(r.json)) throw new Error("label lookup -> body is no list");
+				if (!r.json.length) return false;
 				if (r.json.some((l) => l.id === o.id)) return true;
 				if (r.json.length < 50) return false;
 			}
-			return false;
+			throw new Error("label lookup -> not found in 10 pages; the label stays tracked");
 		},
 	},
 	"thymer-record": {
@@ -512,11 +514,11 @@ function readMeta(obj, key) {
 
 const freshLine = (ctx, guid) => ctx.plugin.data.getLineItem(guid);
 
-function aggregate(ctx, q, upTo, observed) {
+function aggregate(ctx, q, upTo, ok, observed) {
 	const res = ctx.state().results;
 	const bad = [];
 	for (let i = 1; i < upTo; i++) if (res[q + "." + i] === "fail") bad.push(q + "." + i);
-	return { outcome: bad.length ? "fail" : "pass", observed: observed + (bad.length ? "; failed steps: " + bad.join(",") : "; earlier steps all recorded without failure") };
+	return { outcome: ok && !bad.length ? "pass" : "fail", observed: observed + (bad.length ? "; failed steps: " + bad.join(",") : "; earlier steps all recorded without failure") };
 }
 
 async function readAnswer(ctx, tag) {
@@ -612,7 +614,7 @@ PROBES.Q2 = {
 				if (n.dev === deviceId()) return { outcome: "untested", observed: "this is the same device as step 3 (device " + n.dev + "): no second device was used, so sync and delay are not measured" };
 				const v = readMeta(await freshLine(ctx, n.line), META_KEY);
 				const secs = Math.round((Date.now() - n.t1) / 1000);
-				return aggregate(ctx, "Q2", 4, "second device: meta = " + v.value + " (expected v2), upper bound for sync delay " + secs + " s since it was set; read path " + n.via + (v.value === "v2" ? "" : " - meta did not arrive"));
+				return aggregate(ctx, "Q2", 4, v.value === "v2", "second device: meta = " + v.value + " (expected v2), upper bound for sync delay " + secs + " s since it was set; read path " + n.via + (v.value === "v2" ? "" : " - meta did not arrive"));
 			},
 		},
 	],
@@ -649,7 +651,7 @@ PROBES.Q3 = {
 				if (!(await readAnswer(ctx, "Q3"))) return { outcome: "untested", observed: "delete and undo were not performed (no \"Q3 answer:\" line)" };
 				const n = ctx.state().notes.Q3;
 				const b = await freshLine(ctx, n.b);
-				return aggregate(ctx, "Q3", 2, "after undone delete, line b found under its old guid: " + !!b);
+				return aggregate(ctx, "Q3", 2, !!b, "after undone delete, line b found under its old guid: " + !!b);
 			},
 		},
 	],
@@ -1058,6 +1060,7 @@ class Plugin extends AppPlugin {
 	// written to VS-Diag, because rate limiting is itself a finding for the budget.
 	async vk(method, path, body) {
 		const { baseUrl, token } = this.inputs();
+		if (!this.validAddress(baseUrl)) throw new Error("Address refused: use https://, or http:// on a loopback host.");
 		for (let attempt = 0; ; attempt++) {
 			checkRequestCap(this._reqs = (this._reqs || 0) + 1, this.inputs().maxRequests);
 			const gap = 300 - (Date.now() - (this._lastReq || 0)); // pacing: at most ~3 requests per second

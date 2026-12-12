@@ -5,7 +5,7 @@ const src = fs.readFileSync(new URL("../diagnostics/plugin.js", import.meta.url)
 let fetchCalls = 0;
 let lastInit;
 const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch",
-  src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS };")(
+  src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS, aggregate };")(
   class AppPlugin {}, { userAgent: "test" }, { origin: "test" }, { getItem: () => null, setItem() {} },
   async (_url, init) => { fetchCalls++; lastInit = init; return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; });
 const L = load();
@@ -55,6 +55,65 @@ assert.ok(vk.every((q) => L.BUDGET[q] > 0), "every Vikunja probe has a budget");
   p.vk = async (method, path) => ({ status: method === "GET" && path.endsWith("/12") ? 200 : method === "GET" ? 404 : 204, ok: true, json: null });
   await p.cleanUp();
   assert.deepEqual(saved.objects.map((o) => o.id), [12]);
+}
+// 5d. vk refuses a non-loopback http address before any request (bj6.93): the token must not leave in clear text.
+// Uses the real vk with a mocked fetch. cleanUp must keep the object and not report "cleaned".
+{
+  const bad = plugin({ baseUrl: "http://not-loopback.example", token: "SECRET", maxRequests: 10 });
+  fetchCalls = 0;
+  await assert.rejects(() => bad.vk("GET", "/x"), /Address refused/);
+  assert.equal(fetchCalls, 0);
+  let saved;
+  bad.readStateFromRecord = async () => ({ phase: "x", step: 0, results: {}, notes: {}, objects: [{ kind: "vikunja-task", id: 1 }] });
+  bad.saveState = async (st) => { saved = st; };
+  await bad.cleanUp();
+  assert.equal(fetchCalls, 0);
+  assert.deepEqual(saved.objects.map((o) => o.id), [1]);
+  assert.notEqual(saved.phase, "cleaned");
+  for (const baseUrl of ["http://127.0.0.1", "https://example.org"]) await plugin({ baseUrl, token: "SECRET", maxRequests: 10 }).vk("GET", "/x");
+}
+// 5e. a failed label lookup (401) keeps the tracked label; an empty 200 list drops it; a list with the id keeps it (bj6.97)
+{
+  const run = async (lookup) => {
+    const p = plugin({ baseUrl: "https://example.org", token: "SECRET", maxRequests: 10 });
+    let saved;
+    p.readStateFromRecord = async () => ({ phase: "x", step: 0, results: {}, notes: {}, objects: [{ kind: "vikunja-label", id: 7 }] });
+    p.saveState = async (st) => { saved = st; };
+    p.vk = async (method, path) => (method === "DELETE" ? { status: 200, ok: true, json: null } : lookup);
+    await p.cleanUp();
+    return saved;
+  };
+  const denied = await run({ status: 401, ok: false, json: { message: "no" } });
+  assert.deepEqual(denied.objects, [{ kind: "vikunja-label", id: 7 }]);
+  assert.notEqual(denied.phase, "cleaned");
+  const empty = await run({ status: 200, ok: true, json: [] });
+  assert.deepEqual(empty.objects, []);
+  assert.equal(empty.phase, "cleaned");
+  const found = await run({ status: 200, ok: true, json: [{ id: 7 }] });
+  assert.deepEqual(found.objects.map((o) => o.id), [7]);
+  // bj6.104: unknown is not absent. Ten full pages (over 500 labels, id 7 unseen) and a 200 body that is no array keep the label.
+  const capped = await run({ status: 200, ok: true, json: Array.from({ length: 50 }, (_, i) => ({ id: 1000 + i })) });
+  assert.deepEqual(capped.objects, [{ kind: "vikunja-label", id: 7 }]);
+  assert.notEqual(capped.phase, "cleaned");
+  const odd = await run({ status: 200, ok: true, json: { message: "not a list" } });
+  assert.deepEqual(odd.objects, [{ kind: "vikunja-label", id: 7 }]);
+  assert.notEqual(odd.phase, "cleaned");
+}
+// 5f. the last aggregate step fails when its own observation is bad, not only when an earlier step failed (bj6.96)
+// Q2.3 "untested when no pasted copy is found" stays non-blocking by design: only a 'fail' earlier step blocks.
+{
+  const ctx = (results, notes, line) => ({ state: () => ({ results, notes }), plugin: { data: { getLineItem: () => line } } });
+  const q2 = L.PROBES.Q2.steps[L.PROBES.Q2.steps.length - 1].check;
+  const q3 = L.PROBES.Q3.steps[1].check;
+  const n2 = { line: "g", dev: "other-device", t1: Date.now(), via: "x" };
+  assert.equal((await q2(ctx({}, { Q2: n2 }, { props: {} }))).outcome, "fail"); // meta missing
+  assert.equal((await q2(ctx({}, { Q2: n2 }, { props: { "davdittrich.vikunja-sync.diag-test": "v2" } }))).outcome, "pass");
+  assert.equal((await q2(ctx({ "Q2.1": "fail" }, { Q2: n2 }, { props: { "davdittrich.vikunja-sync.diag-test": "v2" } }))).outcome, "fail");
+  assert.equal((await q2(ctx({ "Q2.1": "untested" }, { Q2: n2 }, { props: { "davdittrich.vikunja-sync.diag-test": "v2" } }))).outcome, "pass");
+  const rec = { getLineItems: async () => [{ segments: [{ text: "Q3 answer: undone" }] }] };
+  const q3ctx = (line) => Object.assign(ctx({}, { Q3: { b: "b" } }, line), { diagRecord: async () => rec });
+  assert.equal((await q3(q3ctx(null))).outcome, "fail"); // line b gone
+  assert.equal((await q3(q3ctx({ guid: "b" }))).outcome, "pass");
 }
 // 6. the bulk call stays off unless approved
 assert.match(src, /BULK_APPROVED = ctx\.inputs\.allowBulk === true/);
