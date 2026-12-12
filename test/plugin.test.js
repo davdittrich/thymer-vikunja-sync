@@ -123,6 +123,92 @@ describe("Activate names the new target record (bj6.25)", () => {
     assert.deepEqual(created, [{ adoptTarget: "g1" }]);
     assert.equal(requests.length, 0);
   });
+
+  // bj6.94: an active pair whose target record was deleted must be recoverable
+  for (const arg of ["a", undefined]) {
+    test(`an active pair without a target is activated again (${arg ? "pairId" : "no argument"})`, async () => {
+      const p = make([pair("a")]);
+      /** @type {any[]} */ const created = [];
+      wire(p, [], created);
+      await p.activate(arg);
+      assert.deepEqual(created, [{ createTarget: "Vikunja: project 7" }]);
+      assert.deepEqual(toasts, []);
+    });
+
+    test(`an active pair with a target keeps the toast and creates nothing (${arg ? "pairId" : "no argument"})`, async () => {
+      const p = make([pair("a")]);
+      /** @type {any[]} */ const created = [];
+      wire(p, [], created);
+      p.store.roles = async () => ({ target: ["t1"] });
+      await p.activate(arg);
+      assert.deepEqual(created, []);
+      assert.match(toasts[0].message, /Every pair is already active/);
+    });
+  }
+
+  test("a re-activated active pair is not saved again (a save reloads the plugin)", async () => {
+    const p = make([pair("a")]);
+    wire(p, [], []);
+    p.runCommand = async () => ({ kind: "full", mode: "apply", errors: [] });
+    let saves = 0;
+    p.saveConfig = async () => void saves++;
+    await p.activate("a");
+    assert.equal(saves, 0);
+  });
+
+  test("an inactive pair is still saved as active", async () => {
+    const p = make([{ ...pair("a"), active: false }]);
+    wire(p, [], []);
+    p.runCommand = async () => ({ kind: "full", mode: "apply", errors: [] });
+    /** @type {any[]} */ const saved = [];
+    p.saveConfig = async (/** @type {any} */ c) => void saved.push(c);
+    await p.activate("a");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].pairs[0].active, true);
+  });
+});
+
+describe("Activate scans roles once (bj6.105)", () => {
+  test("an active pair that lost its target is scanned once", async () => {
+    const p = make([pair("a")]);
+    let scans = 0;
+    p.store = { roles: async () => (scans++, { target: [] }), ensureRecords: async () => {} };
+    p.ui.getActivePanel = () => null;
+    p.ui.getPanels = () => [];
+    p.ask = async () => true;
+    p.runCommand = async () => null;
+    await p.activate("a");
+    assert.equal(scans, 1);
+  });
+
+  test("a roles scan error shows a toast and does not throw", async () => {
+    const p = make([pair("a")]);
+    p.store = { roles: async () => { throw new Error("scan boom"); } };
+    await p.activate("a");
+    assert.match(toasts[0].message, /scan boom/);
+  });
+});
+
+describe("openLog (bj6.106)", () => {
+  /** @param {any} roles */
+  const open = async (roles) => {
+    const p = make([pair("a")]);
+    p.ui.getActivePanel = () => null;
+    p.store = { roles: async () => roles };
+    await p.openLog("conflicts");
+    return toasts[0].message;
+  };
+
+  test("a target without log records points to Sync now", async () => {
+    const msg = await open({ target: ["r"], conflicts: [], tombstones: [] });
+    assert.match(msg, /Sync now/);
+    assert.doesNotMatch(msg, /Activate pair/);
+  });
+
+  test("a missing target still points to Activate pair", async () => {
+    const msg = await open({ target: [], conflicts: [], tombstones: [] });
+    assert.match(msg, /Activate pair/);
+  });
 });
 
 describe("status text (bj6.28)", () => {

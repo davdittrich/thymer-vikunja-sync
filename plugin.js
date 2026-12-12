@@ -6,7 +6,7 @@
 
 import { audit, configProblem, newCache, same, sync } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
-import { adoptable, createTaskStore, findRole } from "./src/thymer.js";
+import { adoptable, createTaskStore } from "./src/thymer.js";
 import { createRemote } from "./src/vikunja.js";
 
 /**
@@ -374,11 +374,31 @@ export class Plugin extends AppPlugin {
     return null;
   }
 
-  /** @param {string} [pairId] The pair of the settings button; the command takes the first inactive pair of the open collection. */
+  /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
   async activate(pairId) {
-    const pair = pairId ? this.cfg.pairs.find((p) => p.id === pairId && !p.active) : this.pairsFor().find((p) => !p.active);
-    if (!pair) return this.show("Every pair is already active.");
-    if (!(await this.store.roles(pair)).target.length) {
+    /** @type {Pair | undefined} */ let pair;
+    /** @type {{ target: string[] } | undefined} */ let roles;
+    try {
+      // Pairs run in order and the scan stops at the first candidate, so no healthy pair after it is scanned.
+      for (const p of pairId ? this.cfg.pairs.filter((x) => x.id === pairId) : this.pairsFor()) {
+        if (!p.active) {
+          pair = p;
+          break;
+        }
+        roles = await this.store.roles(p);
+        if (!roles.target.length) {
+          pair = p;
+          break;
+        }
+      }
+      if (pair && !pair.active) roles = await this.store.roles(pair);
+    } catch (e) {
+      this.setStatus(describe(e));
+      return this.show(describe(e));
+    }
+    if (!pair || !roles) return this.show("Every pair is already active.");
+    const wasActive = pair.active;
+    if (!roles.target.length) {
       // The record open in the active panel can become the target; otherwise a new one is created.
       const open = await this.openFreeRecord(pair);
       if (open && (await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it"))) {
@@ -397,7 +417,7 @@ export class Plugin extends AppPlugin {
       if (!(await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.`, "Confirm"))) return;
       r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
     }
-    if (!r || r.errors.length || r.halted) return;
+    if (!r || r.errors.length || r.halted || wasActive) return; // a save reloads the plugin; an active pair has nothing to save
     await this.saveConfig({ ...this.cfg, pairs: this.cfg.pairs.map((p) => (p.id === pair.id ? { ...p, active: true } : p)) });
   }
 
@@ -422,8 +442,9 @@ export class Plugin extends AppPlugin {
   async openLog(kind) {
     const pair = this.pairsFor()[0];
     if (!pair) return;
-    const guid = await findRole(this.data, pair, kind);
-    if (!guid) return this.show("The record does not exist yet. Run Activate pair first.");
+    const roles = await this.store.roles(pair);
+    const guid = roles[kind][0];
+    if (!guid) return this.show(roles.target.length ? "The record does not exist yet. Run Sync now: an applied sync creates it." : "The record does not exist yet. Run Activate pair first.");
     const panel = await withTimeout(this.ui.createPanel(), "createPanel"); // Q13: verified
     if (!panel) return this.show("Thymer made no panel.");
     await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo"); // Q13: verified
