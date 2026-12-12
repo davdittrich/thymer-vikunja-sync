@@ -384,6 +384,57 @@ describe("Thymer adapter: lines the SDK lists but cannot look up, and blank line
   });
 });
 
+describe("Thymer adapter: titled links (bj6.53)", () => {
+  it("a linkobj segment is part of the title, and a linkobj-only line is listed", async () => {
+    const w = await world();
+    const mixed = w.t.addLine(w.target, { segments: [tx("See "), seg("linkobj", { link: "https://x.io", title: "docs" })] });
+    const only = w.t.addLine(w.target, { segments: [seg("linkobj", { link: "https://x.io", title: "docs" })] });
+    const rows = await w.store.list(w.pair);
+    assert.equal(rows.find((r) => r.guid === mixed)?.task.title, "See docs");
+    assert.equal(rows.find((r) => r.guid === only)?.task.title, "docs");
+  });
+});
+
+describe("Thymer adapter: lookups of lines the SDK misses scan once per run (bj6.59)", () => {
+  /** 5 collections x 10 records (plus the 3 role records of C1). */
+  async function wide() {
+    const w = await world();
+    for (const c of ["C3", "C4", "C5"]) w.t.addCollection(c);
+    for (const c of ["C1", "C2", "C3", "C4", "C5"]) for (let i = 0; i < 10; i++) w.t.addLine(w.t.addRecord(c));
+    return w;
+  }
+
+  it("10 misses read the workspace once: getAllRecords <= 5, getLineItems <= 53", async () => {
+    const w = await wide();
+    w.t.reads.getAllRecords = 0;
+    w.t.reads.getLineItems = 0;
+    for (let i = 0; i < 10; i++) assert.equal(await w.store.locate(w.pair, `nope${i}`), "gone");
+    assert.ok(w.t.reads.getAllRecords <= 5, `getAllRecords ${w.t.reads.getAllRecords}`);
+    assert.ok(w.t.reads.getLineItems <= 53, `getLineItems ${w.t.reads.getLineItems}`);
+  });
+
+  it("the scan covers every collection: a hidden line of another collection is elsewhere, of this one in-scope", async () => {
+    const w = await wide();
+    const other = w.t.addLine(w.t.addRecord("C4"));
+    const mine = w.t.addLine(w.target);
+    w.t.hide(other);
+    w.t.hide(mine);
+    assert.equal(await w.store.locate(w.pair, other), "elsewhere");
+    assert.equal(await w.store.locate(w.pair, mine), "in-scope");
+  });
+
+  it("a second list() rebuilds the map: a line deleted since is gone, not read from stale data", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    w.t.hide(g);
+    assert.equal(await w.store.locate(w.pair, g), "in-scope");
+    const view = (await w.t.data.getRecord(w.target).getLineItems(false)).find((/** @type {any} */ l) => l.guid === g);
+    assert.equal(await view.delete(), true);
+    await w.store.list(w.pair);
+    assert.equal(await w.store.locate(w.pair, g), "gone");
+  });
+});
+
 describe("Thymer adapter: update", () => {
   it("a title change rewrites only the title segments; dates, hashtags and reserved tags stay", async () => {
     const w = await world();

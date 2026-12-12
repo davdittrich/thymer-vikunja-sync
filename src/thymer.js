@@ -10,7 +10,7 @@
 //  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
 //    `getLineItems(false)` and `parent_guid`.
 
-import { normalize, sameTask } from "./engine.js";
+import { groupBy, normalize, same, sameTask } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").Task} Task
@@ -35,7 +35,7 @@ const LEASE_KEY = `${META_KEY}.lease`;
 const ENTRY_KEY = `${META_KEY}.entry`;
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
 const RESERVED = /** @type {const} */ (["deleted", "moved", "duplicate", "unmatched"]);
-const TITLE_TYPES = new Set(["text", "bold", "italic", "code", "link", "ref"]);
+const TITLE_TYPES = new Set(["text", "bold", "italic", "code", "link", "linkobj", "ref"]);
 
 /** @param {string} op @param {string} message @returns {StoreError} */
 const storeError = (op, message) => ({ class: "store", op, message });
@@ -252,6 +252,12 @@ async function collectionOf(data, pair) {
   if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
   return col;
 }
+/** Every line of every record of every collection, read live (the one owner of the workspace scan). @param {DataAPI} data @returns {AsyncGenerator<PluginLineItem>} */
+async function* workspaceLines(data) {
+  for (const c of await data.getAllCollections()) {
+    for (const r of await c.getAllRecords()) yield* await r.getLineItems(false);
+  }
+}
 /**
  * data.getLineItem misses a line that an undo restored while its record still lists it (live run, bj6.16),
  * so a miss falls back to the records. Rare: the scan runs only for a line that may be gone.
@@ -260,12 +266,7 @@ async function collectionOf(data, pair) {
 async function lineOf(data, guid) {
   const line = await data.getLineItem(guid);
   if (line) return line;
-  for (const c of await data.getAllCollections()) {
-    for (const r of await c.getAllRecords()) {
-      const found = (await r.getLineItems(false)).find((l) => l.guid === guid);
-      if (found) return found;
-    }
-  }
+  for await (const l of workspaceLines(data)) if (l.guid === guid) return l;
   return null;
 }
 /** Every record of the pair's collection with its fresh line items. @param {DataAPI} data @param {Pair} pair @returns {Promise<Scanned[]>} */
@@ -305,6 +306,20 @@ export function createTaskStore(sdk) {
   /** @param {PluginLineItem[]} lines @param {string | null} parent @param {string} [except] */
   const lastChild = (lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null;
 
+  /** The workspace's lines by guid, built on the first `locate` miss of a run so N misses cost one scan (bj6.59). `list` drops it, so no run reads stale data: a present task read as gone would be deleted remotely in delete mode. @type {Map<string, PluginLineItem> | null} */
+  let workspace = null;
+  /** @param {string} guid @returns {Promise<PluginLineItem | null>} */
+  async function located(guid) {
+    const line = await data.getLineItem(guid);
+    if (line) return line;
+    if (!workspace) {
+      const built = new Map(); // assigned only when whole: a failed scan must not leave a partial map
+      for await (const l of workspaceLines(data)) built.set(l.guid, l);
+      workspace = built;
+    }
+    return workspace.get(guid) ?? null;
+  }
+
   /** Role record GUIDs per pair from the last scan; `roles` starts every run, so they live one run (bj6.41). @type {Map<string, Roles>} */
   const known = new Map();
   /** @param {Pair} pair @param {Scanned[]} all */
@@ -335,13 +350,13 @@ export function createTaskStore(sdk) {
 
   const store = /** @satisfies {TaskStore} */ ({
     async list(pair) {
+      workspace = null;
       /** @type {LocalTask[]} */ const out = [];
       for (const s of await scanPair(pair)) {
         if (!inScope(s)) continue;
         const parents = parentSet(s.lines);
         const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
-        /** @type {Map<string | null, PluginLineItem[]>} */ const kids = new Map();
-        for (const l of s.lines) kids.set(l.parent_guid, [...(kids.get(l.parent_guid) ?? []), l]);
+        const kids = groupBy(s.lines, (l) => l.parent_guid);
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
           const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
@@ -354,7 +369,7 @@ export function createTaskStore(sdk) {
     },
 
     async locate(pair, guid) {
-      const line = await lineOf(data, guid);
+      const line = await located(guid);
       if (!line) return "gone";
       const rec = line.getRecord();
       if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
@@ -417,7 +432,7 @@ export function createTaskStore(sdk) {
       if (changed.start !== undefined || changed.due !== undefined) segments = setDates(segments, changed.start !== undefined ? changed.start : now.start, changed.due !== undefined ? changed.due : now.due, sdk.DateTime);
       if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
       /** @type {Promise<unknown>[]} */ const jobs = [];
-      if (JSON.stringify(segments) !== JSON.stringify(line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
+      if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
       const status = line.getTaskStatus();
       const finished = status === "done" || status === "canceled";
       if (changed.done === true && !finished) jobs.push(line.setTaskStatus("done"));
@@ -454,7 +469,7 @@ export function createTaskStore(sdk) {
         ? without(segments, (s) => s.type === "hashtag" && reservedKind(tagName(s)) !== null)
         : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
       const jobs = [];
-      if (JSON.stringify(next) !== JSON.stringify(segments)) jobs.push(line.setSegments(/** @type {any} */ (next)));
+      if (!same(next, segments)) jobs.push(line.setSegments(/** @type {any} */ (next)));
       if (kind !== null) jobs.push(line.setMetaProperty(META_KEY, null));
       ok("park", await Promise.all(jobs));
     },
