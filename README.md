@@ -39,7 +39,7 @@ token permissions. Use the permission table under "The API token".
 ## Install
 
 1. Build the plugin: `npm install`, then `npm run build`. This writes
-   `dist/plugin.js`. Node 20 or newer is required.
+   `dist/plugin.js`. Node 20.19 or newer is required.
 2. In Thymer, open **Plugins** and create a global plugin.
 3. Paste `dist/plugin.js` into **Custom Code**.
 4. Paste `plugin.json` into **Configuration**.
@@ -108,14 +108,19 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
    <ID>` when the project list cannot load). It also creates
    two log records: "Vikunja sync: conflicts" and "Vikunja sync: tombstones".
 4. The plugin runs a dry run and shows its plan, for example "3 create in
-   Vikunja, 2 create in Thymer". It writes nothing before you choose
-   **Confirm**.
+   Vikunja, 2 create in Thymer". Below that it lists the writes by task title
+   (20 at most, then "and N more"). A line that parks a duplicate or an
+   unmatched task says which, for example "park (unmatched) in Thymer". It
+   writes nothing before you choose **Confirm**.
 5. After the run succeeds, the pair becomes active.
 
 ## Commands
 
 All commands are in the command palette. A command acts on the pair of the
-open collection. If no pair matches, it acts on every pair.
+open collection. If no pair matches, Sync now, Dry run and Audit act on every
+pair. Open conflict log and Restore deleted task open the record of the first
+pair only. Activate pair takes the first pair that is inactive or has lost its
+target record.
 
 | Command | What it does |
 | --- | --- |
@@ -213,7 +218,7 @@ loses its Vikunja-only fields. The newest 500 tombstones per pair are kept.
 
 Thymer calls your Vikunja server from its own origin. The server must allow
 that origin. If it does not, **Test connection** says "Network or CORS
-problem" and names the origin. The origin Thymer sends is not yet recorded
+problem", names the origin and lists the headers a proxy must send. The origin Thymer sends is not yet recorded
 for any platform (Q1). Use the one the message shows.
 
 **Fix 1: Vikunja setting (preferred).** Set this environment variable on the
@@ -295,7 +300,8 @@ syncs to your other devices and workspace members. You enter the token once on
 each device. A message that reaches the status bar or a notice has the token
 removed. If you change the server address, the plugin asks you to confirm
 before it sends the token there. If the server rejects the token, syncing
-stops until you enter a new one. To delete the stored token from a device,
+stops for all pairs until you enter a new one. At plugin load this costs one
+rejected request. To delete the stored token from a device,
 choose **Clear token** in the settings. An empty token field on **Save** keeps
 the stored token.
 
@@ -311,24 +317,29 @@ The build uses the Thymer plugin SDK files from commit
 
 ## Known limits
 
-* **Not live-tested.** Several SDK calls are marked "unverified SDK call" in
-  `plugin.js`. See the Milestone 0 results in the
-  [design](docs/designs/vikunja-sync.md).
+* **Not run live.** Nothing ran on iOS or Android. Some SDK calls are still
+  marked "unverified SDK call" in `plugin.js`. See the Milestone 0 results in
+  the [design](docs/designs/vikunja-sync.md).
 * **Stale-write window.** Vikunja accepts an update that carries an outdated
   `updated` value (Q11 failed). An edit made on one side between the plugin's
   read and its write can be overwritten.
-* **Two devices.** Syncing meta to a second device, and the lock delay between
-  two devices, were not tested.
-* **Delete and undo** of a Thymer line were not tested. GUIDs stay the same
-  after a move and an indent.
+* **Two devices.** Syncing meta to a second device, the lock delay between two
+  devices, and a lock shared between two browser tabs were not tested.
+* **Two devices, lease.** The lease that keeps two devices apart is best
+  effort. The plugin renews it only between steps. A step that takes longer
+  than about 60 seconds, for example after repeated "slow down" answers, can
+  outlast it. Then a second device can write the same pair.
 * **Records take no meta.** Roles and the lease use a reserved first line in
   the record. Do not edit it.
 * **Duplicates** can exist for a short time if two devices create a task at
   once. The next full run resolves them.
 * **Dates.** A date without a time is stored in Vikunja at 12:00 UTC. In time
-  zones UTC+12 to UTC+14, Vikunja shows the next day.
-* **Large ties.** Many tasks with the same `updated` second were tested only
-  with four tasks. The plugin reads such ties in full.
+  zones UTC+12 to UTC+14, Vikunja shows the next day. A time of exactly 12:00
+  UTC, set in either app, counts as a date without a time.
+* **Large ties.** The plugin pages tasks that share one `updated` second with
+  a filter on (`updated`, `id`). That filter was tested with only four such
+  tasks. If the server rejects it (400), the plugin reads all tasks instead
+  when the ties fill more than a page.
 * **Speed.** The per-run scan measured 3.5 ms for 1,000 lines on one desktop
   device. The slowest supported device was not tested.
 * **Server load.** An earlier diagnostic run of about 550 requests in a few

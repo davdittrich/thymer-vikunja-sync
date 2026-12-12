@@ -1,7 +1,6 @@
 /**
- * This script is used to build the plugin.js file and the plugin.json file ('npm run build'). When using 'npm run dev',
- * it will watch for changes in the plugin.js file and the plugin.json file, and push them to Thymer over a Chrome
- * debugger connection to use hot-reload.
+ * 'npm run build' bundles plugin.js into dist/plugin.js. 'npm run dev' also watches dist/plugin.js and plugin.json
+ * and pushes both to Thymer over a Chrome debugger connection to use hot-reload. plugin.json is only read, never written.
  */
 import esbuild from 'esbuild';
 import chokidar from 'chokidar';
@@ -32,12 +31,11 @@ if (once) { await buildCtx.rebuild(); process.exit(0); }
 await buildCtx.watch();
 console.log('🛠  Watching for changes...');
 
-const chrome = await CDP();
-const tab    = chrome;
-console.log('🪄 Connected to Chrome DevTools (9222)');
-
 // Phase 1: Check if we can access Chrome debugger at all
+let tab;
 try {
+	tab = await CDP();
+	console.log('🪄 Connected to Chrome DevTools (9222)');
 	await tab.Runtime.evaluate({ expression: '1+1' });
 	console.log('✅ Chrome debugger connection verified');
 } catch (error) {

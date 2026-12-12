@@ -13,3 +13,6 @@ tasks/
 coverage/
 .env
 .rumdl_cache/
+.serena/
+AGENTS.md
+LEAN-CTX.md

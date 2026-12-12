@@ -151,7 +151,9 @@ the goal fails. The goal's test must rule out its false pass.
     Thymer docs)*), never in logs. It is bound to the server address it was
     entered for: if the shared configuration names another address, nothing
     is sent until the user confirms the new address on that device. The
-    plugin stops at the first rejected token, so it never repeats failed
+    plugin stops at the first rejected token (at plugin load it checks the
+    connection before the first run, so one rejected request halts every
+    pair), so it never repeats failed
     logins *(Vikunja's failed-login limit: verified, vikunja.io/help/caldav,
     for CalDAV; unverified for REST)*. The token travels only over HTTPS, or
     over plain HTTP to the device itself (loopback). Boundary: other plugins
@@ -342,9 +344,10 @@ form, so a value that converts the same way on both sides never looks changed.
 **Dates.** A date without a time is stored in Vikunja at 12:00 UTC, which
 falls on the same calendar day from UTC−12 to UTC+11, so Vikunja's UI shows
 the intended day there (Q12). Users in UTC+12 to UTC+14 see the next day in
-Vikunja (a Non-Goal). A Vikunja time of exactly 12:00:00 UTC reads back as a
-date without time: Thymer shows the date only, and Vikunja keeps its time,
-because the plugin writes the date back only when the Thymer date changes.
+Vikunja (a Non-Goal). A time of exactly 12:00:00 UTC, on either side, reads
+as a date without time. Both adapters do this, so the two sides agree and no
+run writes a date over the time: each side keeps what it shows until the date
+changes.
 
 **Reserved tags and labels** carry state, never content: `vikunja-deleted`,
 `vikunja-moved`, `vikunja-duplicate` and `vikunja-unmatched`
@@ -369,7 +372,7 @@ run finish an interrupted create instead of repeating it:
 | Creating | First write | Then | A crash in between leaves | The next run |
 | --- | --- | --- | --- | --- |
 | Vikunja task from a Thymer line | the task, with the marker | the line's meta, with the full base | a marked task; its line has no meta | adopts it |
-| Thymer line from a Vikunja task | the line with its meta in one call (Q4); the base's description left empty | the note lines, the marker, then the full base | a line whose meta names an unmarked task; at most part of the description | adopts it; any written note text counts as a Thymer change |
+| Thymer line from a Vikunja task | the line with its meta in one call (Q4); the base's `done` false and description empty | the done status, the note lines, the marker, then the full base | a line whose meta names an unmarked task; the done status may be missing, and at most part of the description | adopts it; a missing done status takes the Vikunja value; any written note text counts as a Thymer change |
 
 Writing the full base last means a crash can never make an empty local
 description look like a deliberate deletion of the Vikunja description.
@@ -406,7 +409,13 @@ The join gives each task the first state that matches:
 5.  **Adopt-remote**: a meta names a Vikunja task without a marker.
 6.  **Moved**: the partner exists outside the pair's scope.
 7.  **Deleted**: the partner no longer exists, or the Thymer line lost its
-    task status.
+    task status. One case waits first: a marked Vikunja task whose line this
+    device does not hold, and has not linked since load, is left alone while
+    its `updated` is less than 10 minutes old (`ORPHAN_GRACE_MS`), and is
+    judged again at the next full run. The line may still be on its way from
+    another device. The age is measured with the device clock, so a clock
+    more than 10 minutes ahead turns the grace off. A line that sync delivers
+    later than the grace counts as deleted.
 8.  **New**: no link.
 
 Every park (moved, deleted, duplicate, unmatched) removes the task's link
@@ -435,10 +444,11 @@ than one, it is new.
     cursor moves to the last task's `updated` and the request repeats until a
     page is short. Tasks seen twice are deduplicated by ID. A task changed
     during the listing moves to a later page, so none is skipped. The cursor
-    is the pair (`updated`, `id`): if Q7 shows the filter accepts
+    is the pair (`updated`, `id`): the plugin filters
     `updated > T || (updated = T && id > I)` sorted by `updated` then `id`,
-    tied tasks are paged exactly. Otherwise, more tied tasks than a page holds
-    make the run a full run.
+    which pages tied tasks exactly. If the server rejects this filter (400),
+    it pages by `updated >= T`, and more tied tasks than a page holds make the
+    run a full run.
 *   **Watermark.** The largest `updated` value in the listing, kept per pair on
     the device. It comes from the server, never from the device clock, and
     moves only after a run without errors. It never moves past a tie: while
@@ -521,10 +531,15 @@ tombstone is only marked as resolved. Otherwise a flag-mode restore recreates
 the deleted side (a Thymer line goes back to the record it was deleted from
 if that record still exists, otherwise to the target record) and un-parks
 the survivor, and a delete-mode restore
-recreates every missing side. A restore recreates the task only: its former
+recreates every missing side. When both sides are gone, the restore creates
+the Thymer line first, with no meta, drops the tombstone, then creates the
+Vikunja task with the marker. A retry after a failure finds the line as a new
+task and adopts by the marker. A tombstone whose line already exists is only
+resolved. A restore recreates the task only: its former
 child tasks stay where they were moved, and nesting them again by hand syncs
-as a parent change. At the end of each full run, tombstones beyond
-the newest 500 per pair are removed.
+as a parent change. At the end of each full run that holds the pair lease,
+tombstones beyond the newest 500 per pair are removed. A run with no planned
+writes holds no lease and removes nothing.
 
 ### Conflicts
 
@@ -553,8 +568,9 @@ asks for the target record: an existing record of the collection, or a new
 one named "Vikunja: <project title>". It creates the two log records
 ("Vikunja sync: conflicts" and "Vikunja sync: tombstones") and stores each
 record's role. Then it shows a dry run. Confirming authorizes exactly that
-plan, breaker included: the apply run recomputes the plan, and if it differs
-from the one shown, it stops and shows the new plan for a new confirmation.
+plan, breaker included. The confirmation lists the writes by task title, 20 at
+most; a park of a duplicate or unmatched task says which. The apply run
+recomputes the plan, and if it differs from the one shown (titles included), it stops and shows the new plan for a new confirmation.
 Only after the apply succeeds is the pair marked active in the shared
 configuration.
 
@@ -568,8 +584,11 @@ matches are parked `unmatched` on both sides (see
 ### Concurrency
 
 *   **One device:** each run holds a browser lock (Web Locks API) for its pair
-    (Q15; fallback: a flag inside the window). A trigger that arrives during a
-    run leaves one pending run, never a queue.
+    (Q15; without Web Locks the run goes ahead, since the runs of one window
+    are chained). A trigger that arrives during a run of the same window leaves
+    one pending run, never a queue. A trigger that finds another window holding
+    the lock is dropped: the status bar says "Another window runs this pair",
+    and a later trigger runs it.
 *   **Several devices:** a best-effort lease in a meta property of the target
     record. A run with planned writes claims it (expiry in 2 minutes), waits
     for the meta sync delay that Q2 measures (2 seconds until then), and
@@ -579,7 +598,10 @@ matches are parked `unmatched` on both sides (see
     instance; a run that finds it lost stops at once. A run that finds
     another instance's valid lease stops with "lease held". A lease more than
     4 minutes in the future counts as expired, which bounds clock skew. The
-    lease is never written in a dry run.
+    lease is never written in a dry run. It is best effort in time as well: the
+    run renews it only between steps, so one step longer than about 60 seconds
+    (repeated 429 waits or timeouts) can outlast it, and another device can
+    then claim the pair.
 *   **Full-run cadence** is kept per device: each device runs its own hourly
     full run. That costs each open device about ⌈tasks ÷ page size⌉ reads per
     hour and needs no synced write and no clock agreement.
@@ -592,13 +614,19 @@ matches are parked `unmatched` on both sides (see
     address is normalized once (no trailing slash). Only `https://`, or
     `http://` to loopback (`localhost`, `127.0.0.0/8`, `[::1]`), is accepted:
     any other address is refused when saved and at the start of every run,
-    before any request.
-*   Errors have one typed form: network (a possible network or CORS problem),
-    auth (401 or 403: syncing stops until the token changes), rate (429),
-    server (5xx), missing (404).
-*   Retries: reads, updates and deletions retry rate and server errors up to 3
-    times with exponential backoff and full jitter, or as `Retry-After` says
-    (capped at 60 seconds). Creates retry only rate errors.
+    before any request. Request starts are at least 334 ms apart
+    (`MIN_GAP_MS`), about 3 per second.
+*   Errors have one typed form: network (a `fetch` TypeError, or an answer
+    from another origin), auth (401 or 403: syncing stops until the token
+    changes), rate (429), missing (404), server (every other status, such as
+    400, 409, 422 or 5xx; a timeout; an answer of the wrong shape). One
+    exception: a 403 on a per-task read (get, locate, update, park) means the
+    task is not visible to this token, so it counts as moved. A 403 on
+    `/projects` or `/info` is auth.
+*   Retries: reads, updates and deletions retry rate errors, and server errors
+    with no status or a 5xx status, up to 3 times with exponential backoff and
+    full jitter, or as `Retry-After` says (capped at 60 seconds). Creates retry
+    only rate errors. A DELETE answered 404 counts as done.
 *   `/api/v1/info` (no token needed) is read only by "Test connection" and at
     plugin load; a version older than the tested one adds a warning.
 
@@ -635,7 +663,7 @@ device, copy and paste, undo, or mobile run was possible.
 | Q1 | web: pass; desktop: pass; iOS: untested; Android: untested | Node (headless, no CORS test): pass (`/info` 200, authenticated list 200). Live run 2026-12-12: the web app first showed a CORS error naming the origin `https://davdittrich.thymer.com`; after the server allowed that origin, Test connection said "Connection ok (Vikunja v2.8.0)" in the web app and in the desktop app (user report, bj6.7). Nothing was run on iOS or on Android | iOS and Android stay untested until run there |
 | Q5 | pass (behavior recorded) | A title-only update reset `priority`, `description` and `due_date` | Always send the full task |
 | Q6 | pass | Last-line token survived the web editor; the hidden comment did not | Marker form: last-line token (then label) |
-| Q7 | pass, one gap | List with `GET /api/v1/tasks?filter=project = <id>`: 58 of 58 tasks, 50 per page. The view listing hid the 10 done tasks. `/tasks/all` returned 400. No field differences from `GET`. Sort by `updated`, `updated >=` and the composite tie filter worked. The tie group had only 4 tasks (bulk call skipped), so the same-second case with many ties is untested. `updated` has second precision and a UTC offset. A moved task `GET`s as `elsewhere`; a deleted task answers 404 | Use the `/tasks?filter` endpoint, page size 50; read ties in full until the large tie group is tested |
+| Q7 | pass, one gap | List with `GET /api/v1/tasks?filter=project = <id>`: 58 of 58 tasks, 50 per page. The view listing hid the 10 done tasks. `/tasks/all` returned 400. No field differences from `GET`. Sort by `updated`, `updated >=` and the composite tie filter worked. The tie group had only 4 tasks (bulk call skipped), so the same-second case with many ties is untested. `updated` has second precision and a UTC offset. A moved task `GET`s as `elsewhere`; a deleted task answers 404 | Use the `/tasks?filter` endpoint, page size 50; page ties with the composite filter (tested on 4 ties only); on a 400, page by `updated >=` and run full when the ties fill more than a page |
 | Q8 | pass | Rich HTML was stable over two round trips; entities are stored escaped (`&amp;`). The editor itself was not driven | Narrowest converter that keeps the fixtures stable |
 | Q10 | pass | Title, description, done, priority, due date, label and relation each moved `updated`; a plain `GET` did not | Incremental runs as designed |
 | Q11 | fail | An update carrying an outdated `updated` was accepted (status 200, title changed) | No conditional update: keep the stated stale-write window |
@@ -672,9 +700,10 @@ investigated.
 | Subtasks deleted with a parent | [children moved up first](#deletion) | No unrecorded deletion | G3 |
 | Mass deletion | [breaker before the lease](#one-sync-run) | No mass deletion unconfirmed | G3 |
 | Stale conflict pick | [pick checked against logged values](#conflicts) | No intervening edit erased | G4 |
-| Clock skew | [server watermark; lease cap; per-device cadence](#concurrency) | At most one extra run | G8 |
+| Clock skew | [server watermark; lease cap; per-device cadence](#concurrency) | At most one extra run (the orphan grace also uses the device clock, see below) | G8 |
+| Line not yet synced to a device, or its clock ahead | [10-minute orphan grace](#task-states) | A young task is left alone; a line later than the grace counts as deleted | G3 |
 | Page shift | [keyset paging](#full-and-incremental-runs); lookup before deletion | No change skipped, no false deletion | G1, G3 |
-| Date shown on wrong day | [12:00 UTC encoding](#the-neutral-task) (Q12) | Correct day from UTC−11 to UTC+11 | G5 |
+| Date shown on wrong day | [12:00 UTC encoding](#the-neutral-task) (Q12) | Correct day from UTC−12 to UTC+11 | G5 |
 | Large pairs (1,000+ tasks) | [incremental Vikunja reads; local Thymer reads](#full-and-incremental-runs) | Requests follow changes | G10 |
 
 ## Alternatives Considered
@@ -802,9 +831,11 @@ decisions are in the header's reports.
 
 ### O. Parallel paging and write pools
 
-*   **Pros**: Shorter wall time for full runs: at an assumed 100–200 ms per
-    request *(unmeasured; the live run records it)*, four parallel requests
-    would save about 1.5–3 s of the 2–4 s an hourly 1,000-task full run takes.
+*   **Pros**: Shorter wall time for full runs only if the pacing went too.
+    Request starts are 334 ms apart, so an hourly 1,000-task full run (20
+    requests) takes at least about 6.3 s; at an assumed 100–200 ms per request
+    *(unmeasured; the live run records it)*, parallel requests under the same
+    pacing would save little.
 *   **Cons**: The same number of requests; needs a page-count header exposed
     through CORS; competes with rate-limit backoff; more code.
 *   **Reason for Rejection**: Rejected by author (review 2): an hourly full run
@@ -838,7 +869,7 @@ the rows of the assumptions register, which step 1 settles.
 | Meta set in the creating call | Q4 | Thymer create | as designed | none needed | pass (`properties {key}`); task status not set by the call |
 | Updates reset omitted fields | Q5 | Vikunja update | full-task update | full-task update (harmless) | confirmed: priority, description, due_date reset; send the full task |
 | Hidden comment survives the editor | Q6 | marker | comment | last-line token, then label | fail; last-line token survived |
-| Listing endpoint, paging, `updated` filter, composite tie filter, `GET` lookups | Q7 | file 9 endpoints, keyset paging | as recorded | full listings; ties read in full | pass on `/tasks?filter`; tie filter checked on 4 ties only |
+| Listing endpoint, paging, `updated` filter, composite tie filter, `GET` lookups | Q7 | file 9 endpoints, keyset paging | as recorded | full listings; ties read in full | pass on `/tasks?filter`; tie filter checked on 4 ties only; the plugin uses it and falls back on a 400 |
 | HTML subset of the editor | Q8 | description conversion | smallest converter that passes the fixtures | narrow the description rule | pass for the converter sample; editor not driven |
 | Every synced change raises `updated` | Q10 | incremental runs | as designed | that field waits for full runs | pass |
 | Conditional update | Q11 | stale-write window | conditional update | window as stated | fail: outdated `updated` accepted; keep the window as stated |
@@ -906,7 +937,8 @@ custom = {
 }
 ```
 
-Validation uses the ranges above. Constants, all in `src/engine.js`:
+Validation uses the ranges above. Constants, in `src/engine.js` unless the name
+says otherwise:
 
 | Name | Value | Unit | Used by |
 | --- | --- | --- | --- |
@@ -917,6 +949,9 @@ Validation uses the ranges above. Constants, all in `src/engine.js`:
 | `LEASE_RENEW_MS` | 60 000 | ms | lease renewal |
 | `LEASE_CONFIRM_MS` | the meta sync delay Q2 measures; 2 000 until then | ms | wait before re-reading a claim |
 | `LEASE_FUTURE_CAP_MS` | 240 000 | ms | skew bound |
+| `ORPHAN_GRACE_MS` | 600 000 | ms | age before an unknown line's task counts as deleted |
+| `MIN_GAP_MS` (`src/vikunja.js`) | 334 | ms | pause between request starts |
+| `PAGE` (`src/vikunja.js`) | 50 | tasks | page size of task listings |
 | `TIMEOUT_MS` | 20 000 | ms | every request |
 | `RETRY_MAX_MS` | 1 000, 4 000, 16 000 | ms | backoff ceilings |
 | `RETRY_AFTER_CAP_MS` | 60 000 | ms | `Retry-After` |
@@ -962,7 +997,7 @@ StoreError = { class: "store", op: string, message: string }
 PlannedWrite = { op: "create" | "update" | "park" | "unpark" | "delete" |
                  "link" | "restore" | "resolve", side: "thymer" | "vikunja",
                  ref: string | number, changed?: Partial<Task>, expect?: Expect,
-                 title?: string }   // parks and deletions: the breaker prompt names the task
+                 title: string, why?: ReservedKind }  // prompts name the task; why: a duplicate or unmatched park
 Lease      = { instance: string, until: number }
 Roles      = { target: string[], conflicts: string[], tombstones: string[] }
                                        // record GUIDs per role, lowest first
@@ -970,7 +1005,7 @@ Roles      = { target: string[], conflicts: string[], tombstones: string[] }
 TaskStore (src/thymer.js; fake in test/fakes.js)
   list(pair)                    → LocalTask[]       scope minus log records
   locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
-  create(pair, task, meta, parentGuid | null, recordGuid?: string | null) → guid
+  create(pair, task, meta | null, parentGuid | null, recordGuid?: string | null) → guid
                                                      restores pass the original record
   update(guid, changed: Partial<Task>, expect: Task, parentGuid?) → "done" | "stale"
   setMeta(guid, meta | null)
@@ -1078,7 +1113,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         starts with a full run. The tick is `setInterval(intervalMinutes ×
         60_000)`.
     *   Each run holds `navigator.locks.request("davdittrich.vikunja-sync:" +
-        pair.id, …)` (fallback: an in-window flag) and builds a new remote.
+        pair.id, …)` (without Web Locks the run goes ahead) and builds a new
+        remote.
 
 #### 2. `./plugin.json` (Create)
 
@@ -1097,9 +1133,9 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 #### 4. `./package.json` (Create)
 
 *   **Type / Scope**: Build and test configuration.
-*   **Proposed Changes**: `type: module`; `"engines": { "node": ">=20" }`;
+*   **Proposed Changes**: `type: module`; `"engines": { "node": ">=20.19" }`;
     scripts `dev`, `build` (`node dev.js --once`), `test`
-    (`node --test test/`), `check` (`tsc -p jsconfig.json --noEmit`).
+    (`node --test test/ scripts/test-diagnostics-budget.mjs`), `check` (`tsc -p jsconfig.json --noEmit`).
     esbuild, chokidar, chrome-remote-interface, typescript and @types/node
     are added with `npm install --save-dev --save-exact`.
 
@@ -1151,7 +1187,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         rejected and reported as a warning (`rep.cycles`), not as an error;
         its tasks sync without the parent link. Restores run parents before
         children; a child whose parent cannot be restored goes to the top.
-    *   End of a full run: tombstones beyond `TOMBSTONE_KEEP` and history
+    *   End of a full run that holds the lease: tombstones beyond `TOMBSTONE_KEEP` and history
         beyond `HISTORY_KEEP` are dropped, oldest first.
     *   Records: `store.roles` runs first. A missing log record is recreated
         empty by `store.ensureRecords` in `apply` runs; a missing target
@@ -1181,7 +1217,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         | Port method | Request |
         | --- | --- |
         | `check` | `GET /api/v1/info` (no token), then `GET /api/v1/projects` |
-        | `list` | the Q7 listing endpoint with `sort_by=updated&order_by=asc`, maximum `per_page`, and `filter=updated >= '<since>'` when incremental |
+        | `list` (full) | `GET /api/v1/tasks?filter=project = <id>&per_page=50&sort_by=id&order_by=asc&page=<n>` |
+        | `list` (incremental) | `GET /api/v1/tasks?filter=project = <id> && updated >= '<since>'&sort_by=updated&sort_by=id&order_by=asc&order_by=asc&per_page=50`; the next pages filter `updated > <u>` or (`updated = <u>` and `id > <i>`), or `updated >= <u>` after a 400 |
         | `get`, `locate` | `GET /api/v1/tasks/{id}` |
         | `create` | `PUT /api/v1/projects/{id}/tasks` |
         | `update` | `GET /api/v1/tasks/{id}`, then `POST /api/v1/tasks/{id}` with the full task |
@@ -1197,7 +1234,10 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         zero date ↔ none; `htmlToText` / `textToHtml`: the smallest pure-JS
         converter that passes the Q8 fixtures, the same code in Node and the
         browser (for example a linear scan over `p`, `br`, lists, links,
-        emphasis and code, with entities decoded); the marker read, stripped and
+        emphasis and code, with entities decoded); `textToHtml` writes a tab as
+        `&#9;` and a line's first space as `&#32;`, and `htmlToText` collapses
+        raw white space before it decodes, so both round-trip (the normal form
+        still trims the description as a whole); the marker read, stripped and
         rewritten in the Q6 form; reserved labels moved to `reserved`.
 
     *   **Check.** `check()` reads `/api/v1/info` without the token; a
@@ -1481,7 +1521,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 
 *   **Commands** (the only list; the work order refers to it):
     *   Setup check, from a fresh clone: `npm ci && npm run check`.
-    *   Unit tests: `npm test` (files 12–14, 23, and the contract cases).
+    *   Unit tests: `npm test` (files 12–14, 23, the contract cases, and
+        `scripts/test-diagnostics-budget.mjs`).
     *   Build: `npm run build` produces `dist/plugin.js`.
     *   Type check: `npm run check` exits 0.
 *   **Red first**: each engine test's failing run is on record.

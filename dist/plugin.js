@@ -276,7 +276,8 @@ var plugins = (() => {
       if (isComplete) {
         const loc = await remote.locate(pair.projectId, vid);
         if (loc !== "in-scope") return { lost: loc === "gone" ? "gone" : "moved" };
-        return { r: await remote.get(vid) };
+        const r = await remote.get(vid);
+        return r.projectId === pair.projectId ? { r } : { lost: "moved" };
       }
       try {
         const r = await remote.get(vid);
@@ -380,6 +381,7 @@ var plugins = (() => {
           throw e;
         }
         if (r.projectId === pair.projectId && r.markerGuid === guid && !r.reserved.length) orphans.push(r);
+        else j.goneKnown.push(guid);
       }
     }
     for (const r of orphans) {
@@ -543,10 +545,11 @@ var plugins = (() => {
     const rpar = /* @__PURE__ */ __name((r) => badR.has(r.id) ? null : r.task.parent, "rpar");
     const guidToId = /* @__PURE__ */ new Map();
     const idToGuid = /* @__PURE__ */ new Map();
-    for (const p of j.pairs) {
-      guidToId.set(p.l.guid, p.r.id);
-      idToGuid.set(p.r.id, p.l.guid);
-    }
+    const link = /* @__PURE__ */ __name((guid, id) => {
+      guidToId.set(guid, id);
+      idToGuid.set(id, guid);
+    }, "link");
+    for (const p of j.pairs) link(p.l.guid, p.r.id);
     const newRemoteIds = new Set(newRemote.map((r) => r.id));
     const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
     const mergeOf = /* @__PURE__ */ __name((p) => {
@@ -578,7 +581,7 @@ var plugins = (() => {
       /** @type {string} */
       row.entry.guid
     ));
-    const tomb = /* @__PURE__ */ __name((survivor, base, guid, vid, side, recordGuid, reason) => ({ guid, vikunjaId: vid, side, recordGuid, at: deps.now(), reason, survivor, base, mode: pair.deleteMode }), "tomb");
+    const tomb = /* @__PURE__ */ __name((entry) => ({ ...entry, at: deps.now(), mode: pair.deleteMode }), "tomb");
     for (const p of j.pairs) {
       const { l, r } = p;
       const { Lv, Rv, m } = (
@@ -627,11 +630,12 @@ var plugins = (() => {
         []
       );
       const expect = { local: l.task, remote: r.task };
-      if (has(toRemote2)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote2, expect });
-      if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect });
-      if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid });
-      for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}` });
-      for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id });
+      const title = l.task.title;
+      if (has(toRemote2)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote2, expect, title });
+      if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
+      if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+      for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
+      for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
       if (!writes.length) continue;
       steps.push({
         stage: 50,
@@ -687,60 +691,68 @@ var plugins = (() => {
     }
     counts.conflicts = open.length;
     rep.conflicts = open;
+    const createTask = /* @__PURE__ */ __name(async (guid, t) => {
+      const id = await remote.create(pair.projectId, t, guid);
+      link(guid, id);
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+    }, "createTask");
+    const createLine = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
+      const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
+      link(guid, id);
+      if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
+      return guid;
+    }, "createLine");
+    const markLine = /* @__PURE__ */ __name(async (guid, id, t, expect) => {
+      const res = await remote.update(id, {}, expect, guid);
+      if (res === "stale") {
+        counts.stale++;
+        return false;
+      }
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+      return true;
+    }, "markLine");
     const depthL = /* @__PURE__ */ new Map();
-    const dl = /* @__PURE__ */ __name((guid, guard = 0) => {
+    const lineDepth = /* @__PURE__ */ __name((guid, guard = 0) => {
       const memo = depthL.get(guid);
       if (memo !== void 0) return memo;
       const l = localByGuid.get(guid);
       const pg = l ? lpar(l) : null;
-      const d = pg && newLocalGuids.has(pg) && guard < 1e3 ? 1 + dl(pg, guard + 1) : 0;
+      const d = pg && newLocalGuids.has(pg) && guard < 1e3 ? 1 + lineDepth(pg, guard + 1) : 0;
       depthL.set(guid, d);
       return d;
-    }, "dl");
+    }, "lineDepth");
     for (const { l, copy } of newLocal) {
       steps.push({
-        stage: 10 + dl(l.guid),
-        writes: [{ op: "create", side: "vikunja", ref: l.guid }],
+        stage: 10 + lineDepth(l.guid),
+        writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
         async run() {
           const pg = lpar(l);
-          const t = { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null };
-          const id = await remote.create(pair.projectId, t, l.guid);
-          guidToId.set(l.guid, id);
-          idToGuid.set(id, l.guid);
-          await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: id, base: t });
+          await createTask(l.guid, { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null });
           counts.created++;
           if (copy) counts.repaired++;
         }
       });
     }
     const depthR = /* @__PURE__ */ new Map();
-    const dr = /* @__PURE__ */ __name((id, guard = 0) => {
+    const remoteDepth = /* @__PURE__ */ __name((id, guard = 0) => {
       const memo = depthR.get(id);
       if (memo !== void 0) return memo;
       const r = remoteById.get(id);
       const pp = r ? rpar(r) : null;
-      const d = pp !== null && newRemoteIds.has(pp) && guard < 1e3 ? 1 + dr(pp, guard + 1) : 0;
+      const d = pp !== null && newRemoteIds.has(pp) && guard < 1e3 ? 1 + remoteDepth(pp, guard + 1) : 0;
       depthR.set(id, d);
       return d;
-    }, "dr");
+    }, "remoteDepth");
     for (const r of newRemote) {
       steps.push({
-        stage: 10 + dr(r.id),
-        writes: [{ op: "create", side: "thymer", ref: r.id }],
+        stage: 10 + remoteDepth(r.id),
+        writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
         async run() {
           const pp = rpar(r);
           const pg = pp === null ? null : idToGuid.get(pp) ?? null;
           const t = { ...r.task, parent: pg === null ? null : pp };
-          const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: r.id, base: { ...t, description: "" } }, pg, null);
-          idToGuid.set(r.id, guid);
-          guidToId.set(guid, r.id);
-          const res = await remote.update(r.id, {}, r.task, guid);
-          if (res === "stale") {
-            counts.stale++;
-            return;
-          }
-          await store.setMeta(guid, { v: META_VERSION, vikunjaId: r.id, base: t });
-          counts.created++;
+          const guid = await createLine(r.id, t, pg, null);
+          if (await markLine(guid, r.id, t, r.task)) counts.created++;
         }
       });
     }
@@ -750,14 +762,14 @@ var plugins = (() => {
       row.entry.vikunjaId,
       row
     ]));
-    const dt = /* @__PURE__ */ __name((row, guard = 0) => {
+    const restoreDepth = /* @__PURE__ */ __name((row, guard = 0) => {
       const par = (
         /** @type {TombstoneEntry} */
         row.entry.survivor.parent
       );
       const up = par === null ? void 0 : tickedByVid.get(par);
-      return up && up !== row && guard < 1e3 ? 1 + dt(up, guard + 1) : 0;
-    }, "dt");
+      return up && up !== row && guard < 1e3 ? 1 + restoreDepth(up, guard + 1) : 0;
+    }, "restoreDepth");
     for (const row of ticked) {
       const e = (
         /** @type {TombstoneEntry} */
@@ -768,15 +780,12 @@ var plugins = (() => {
         const pg = t.parent === null ? null : idToGuid.get(t.parent) ?? null;
         return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
       }, "nest");
+      const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", row.id), "drop");
       const recreate = /* @__PURE__ */ __name(async () => {
         const { pg, t } = nest(sv);
-        const id = await remote.create(pair.projectId, t, null);
-        const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
-        idToGuid.set(id, guid);
-        guidToId.set(guid, id);
-        const res = await remote.update(id, {}, t, guid);
-        if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-        else counts.stale++;
+        const guid = await store.create(pair, t, null, pg, e.recordGuid);
+        await drop();
+        await createTask(guid, t);
         counts.restored++;
       }, "recreate");
       let body = recreate;
@@ -788,7 +797,13 @@ var plugins = (() => {
         /** @type {PlannedWrite["op"]} */
         "restore"
       );
-      if (e.side === "thymer") {
+      if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
+        op = "resolve";
+        body = /* @__PURE__ */ __name(async () => {
+          if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null);
+          await drop();
+        }, "body");
+      } else if (e.side === "thymer") {
         let cur = remoteById.get(e.vikunjaId) ?? null;
         if (!cur) {
           try {
@@ -800,20 +815,16 @@ var plugins = (() => {
         }
         if (cur && cur.markerGuid !== null) {
           op = "resolve";
-          body = /* @__PURE__ */ __name(async () => {
-          }, "body");
+          body = drop;
         } else if (cur) {
           const c = cur;
           body = /* @__PURE__ */ __name(async () => {
             const { pg, t } = nest(c.task);
-            const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: c.id, base: { ...t, description: "" } }, pg, e.recordGuid);
-            idToGuid.set(c.id, guid);
-            guidToId.set(guid, c.id);
+            const guid = await createLine(c.id, t, pg, e.recordGuid);
             if (c.reserved.length) await remote.park(c.id, null);
-            const res = await remote.update(c.id, {}, c.task, guid);
-            if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: c.id, base: t });
-            else counts.stale++;
+            await markLine(guid, c.id, t, c.task);
             counts.restored++;
+            await drop();
           }, "body");
         }
       } else {
@@ -822,73 +833,57 @@ var plugins = (() => {
         if (l?.meta) {
           op = "resolve";
           body = /* @__PURE__ */ __name(async () => {
+            if (l.reserved.length) await store.park(l.guid, null);
+            await drop();
           }, "body");
         } else if (l) {
           body = /* @__PURE__ */ __name(async () => {
             const pg = lpar(l);
             const t = { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null };
-            const id = await remote.create(pair.projectId, t, l.guid);
-            guidToId.set(l.guid, id);
-            idToGuid.set(id, l.guid);
-            await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: id, base: t });
+            await createTask(l.guid, t);
             if (l.reserved.length) await store.park(l.guid, null);
             counts.restored++;
+            await drop();
           }, "body");
         } else side = "thymer";
       }
-      steps.push({
-        stage: op === "resolve" ? 80 : 30 + dt(row),
-        writes: [{ op, side, ref: e.guid }],
-        async run() {
-          await body();
-          await store.dropLog(pair, "tombstone", row.id);
-        }
-      });
+      steps.push({ stage: op === "resolve" ? 80 : 30 + restoreDepth(row), writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
-    for (const { l, kind } of j.lostRemote) {
-      const t = tomb({ ...l.task }, l.meta?.base ?? null, l.guid, l.meta?.vikunjaId ?? 0, "vikunja", l.recordGuid, pair.deleteMode === "delete" ? "delete-mode" : "deleted");
+    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
       steps.push({
         stage: 70,
-        writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid, title: l.task.title }],
+        writes: [{ ...write, op: del ? "delete" : "park" }],
         async run() {
           if (kind === "moved") {
-            await store.park(l.guid, "moved");
+            await park("moved");
             counts.parked++;
             return;
           }
-          await store.log(pair, "tombstone", { ...t, at: deps.now() });
+          await store.log(pair, "tombstone", tomb({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" }));
           if (del) {
-            await store.remove(l.guid);
+            await remove();
             counts.deleted++;
           } else {
-            await store.park(l.guid, "deleted");
+            await park("deleted");
             counts.parked++;
           }
         }
       });
+    }, "lose");
+    for (const { l, kind } of j.lostRemote) {
+      const lost = { guid: l.guid, vikunjaId: l.meta?.vikunjaId ?? 0, side: (
+        /** @type {const} */
+        "vikunja"
+      ), recordGuid: l.recordGuid, survivor: { ...l.task }, base: l.meta?.base ?? null };
+      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k), () => store.remove(l.guid));
     }
     for (const { r, guid, kind } of j.lostLocal) {
-      const del = kind === "gone" && pair.deleteMode === "delete";
-      steps.push({
-        stage: 70,
-        writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id, title: r.task.title }],
-        async run() {
-          if (kind === "moved") {
-            await remote.park(r.id, "moved");
-            counts.parked++;
-            return;
-          }
-          await store.log(pair, "tombstone", tomb(r.task, null, guid, r.id, "thymer", cache.knownRecords.get(guid) ?? null, pair.deleteMode === "delete" ? "delete-mode" : "deleted"));
-          if (del) {
-            await remote.remove(r.id);
-            counts.deleted++;
-          } else {
-            await remote.park(r.id, "deleted");
-            counts.parked++;
-          }
-        }
-      });
+      const lost = { guid, vikunjaId: r.id, side: (
+        /** @type {const} */
+        "thymer"
+      ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
+      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k), () => remote.remove(r.id));
     }
     for (const d of j.dupRemote) {
       if (!sameTask(d.winner.task, d.loser.task)) continue;
@@ -897,7 +892,7 @@ var plugins = (() => {
         stage: 70,
         writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
         async run() {
-          await store.log(pair, "tombstone", tomb(d.winner.task, line?.meta?.base ?? null, d.guid, d.loser.id, "vikunja", line?.recordGuid ?? null, "duplicate"));
+          await store.log(pair, "tombstone", tomb({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null }));
           await remote.remove(d.loser.id);
           counts.deleted++;
           counts.repaired++;
@@ -907,7 +902,7 @@ var plugins = (() => {
     for (const { l, kind } of parkLocal) {
       steps.push({
         stage: 70,
-        writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title }],
+        writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title, why: kind }],
         async run() {
           await store.park(l.guid, kind);
           counts.parked++;
@@ -918,7 +913,7 @@ var plugins = (() => {
     for (const { r, kind } of parkRemote) {
       steps.push({
         stage: 70,
-        writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title }],
+        writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
         async run() {
           await remote.park(r.id, kind);
           counts.parked++;
@@ -979,7 +974,7 @@ var plugins = (() => {
         }
         await s.run();
       }
-      if (opts.kind === "full") {
+      if (opts.kind === "full" && held) {
         const tombs = await store.readLog(pair, "tombstone");
         if (tombs.length > TOMBSTONE_KEEP) {
           const byAge = tombs.map((row, i) => ({ row, i })).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
@@ -1121,7 +1116,9 @@ var plugins = (() => {
     if (!p.year || p.month === void 0 || !p.day) return null;
     if (p.hours === void 0) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
     const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
-    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    if (Number.isNaN(d.getTime())) return null;
+    const iso = d.toISOString();
+    return iso.endsWith("T12:00:00.000Z") ? iso.slice(0, 10) : iso;
   }
   __name(dateOf, "dateOf");
   function readLine(sdk, line, notes) {
@@ -1303,7 +1300,7 @@ var plugins = (() => {
     const data = sdk.data;
     const collection = /* @__PURE__ */ __name((pair) => collectionOf(data, pair), "collection");
     const scanPair = /* @__PURE__ */ __name((pair) => scan(data, pair), "scanPair");
-    const put2 = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "put");
+    const createLine = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "createLine");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
@@ -1396,7 +1393,7 @@ var plugins = (() => {
           tails.set(rec.guid, tail);
           const lines = tail.lines;
           const after = lastChild(lines, parent ? parent.guid : null);
-          const line = await put2(rec, parent, after, "task", taskSegments(task, sdk.DateTime), { [META_KEY]: JSON.stringify(meta) });
+          const line = await createLine(rec, parent, after, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null);
           ok("create", [line]);
           const made = (
             /** @type {PluginLineItem} */
@@ -1406,7 +1403,7 @@ var plugins = (() => {
           if (task.done) ok("create", [await made.setTaskStatus("done")]);
           let prev = null;
           for (const text of noteTexts(task.description)) {
-            prev = await put2(rec, made, prev, "text", noteSegments(text), null);
+            prev = await createLine(rec, made, prev, "text", noteSegments(text), null);
             ok("create", [prev]);
             lines.push(
               /** @type {PluginLineItem} */
@@ -1469,7 +1466,7 @@ var plugins = (() => {
           ok("update", await Promise.all(jobs));
           let prev = kids.at(-1) ?? null;
           for (const text of more) {
-            prev = await put2(rec, line, prev, "text", noteSegments(text), null);
+            prev = await createLine(rec, line, prev, "text", noteSegments(text), null);
             ok("update", [prev]);
           }
           if (move) ok("update", [await line.move(move.np, move.after)]);
@@ -1531,16 +1528,16 @@ var plugins = (() => {
           const show = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "show");
           const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
           const rec = holder.rec;
-          const line = await put2(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+          const line = await createLine(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
           ok("log", [line]);
           const made = (
             /** @type {PluginLineItem} */
             line
           );
           if (kind === "conflict") {
-            const local = await put2(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
+            const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
             ok("log", [local]);
-            ok("log", [await put2(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
+            ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
           }
           return made.guid;
         },
@@ -1586,7 +1583,7 @@ var plugins = (() => {
               rec = guid ? data.getRecord(guid) : null;
               if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
             }
-            ok("ensureRecords", [await put2(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
+            ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
           }
           return remember(pair, await scanPair(pair));
         }
@@ -1665,9 +1662,11 @@ var plugins = (() => {
     let pre = false;
     let lead = false;
     const kept = /* @__PURE__ */ new Set();
+    let first = true;
     const push = /* @__PURE__ */ __name(() => {
       if (pre) kept.add(lines.length);
-      lines.push((pre ? cur : cur.replace(/[\t\r\n\f\v]+/g, " ")).trimEnd());
+      lines.push(cur.trimEnd());
+      if (pre || cur.trim()) first = false;
       cur = "";
     }, "push");
     const flush = /* @__PURE__ */ __name(() => cur.trim() ? push() : void (cur = ""), "flush");
@@ -1682,7 +1681,11 @@ var plugins = (() => {
         const text = lead ? tok.replace(/^\r?\n/, "") : tok;
         lead = false;
         if (pre && tok !== "<") text.split(/\r\n?|\n/).forEach((part, i) => (i && push(), cur += decode(part)));
-        else cur += tok === "<" ? "<" : decode(tok);
+        else if (tok === "<") cur += "<";
+        else {
+          const raw = tok.replace(/[\t\r\n]+/g, " ");
+          cur += decode(first && !cur ? raw.trimStart() : raw);
+        }
         continue;
       }
       const tag = name.toLowerCase();
@@ -1699,13 +1702,10 @@ var plugins = (() => {
     let b = lines.length;
     while (a < b && !kept.has(a) && !lines[a]) a++;
     while (b > a && !kept.has(b - 1) && !lines[b - 1]) b--;
-    const out = lines.slice(a, b);
-    if (out.length && !kept.has(a)) out[0] = /** @type {string} */
-    out[0].trimStart();
-    return out.join("\n");
+    return lines.slice(a, b).join("\n");
   }
   __name(htmlToText, "htmlToText");
-  var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "textToHtml");
+  var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l).replace(/\t/g, "&#9;").replace(/^ /, "&#32;")}</p>`).join(""), "textToHtml");
   var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
   var pairParents = /* @__PURE__ */ __name((t) => (t.related_tasks?.parenttask ?? []).filter((p) => p.project_id === void 0 || p.project_id === t.project_id).map((p) => p.id), "pairParents");
   function toRemote(t) {
@@ -1809,6 +1809,10 @@ var plugins = (() => {
           const r = await once(method, path, o);
           if (r.ok) return r;
           const e = r.err;
+          if (method === "DELETE" && e.class === "missing") return { ok: (
+            /** @type {const} */
+            true
+          ), body: null, headers: new Headers() };
           const retryable = o.rateOnly ? e.class === "rate" : e.class === "rate" || e.class === "server" && (e.status === void 0 || e.status >= 500);
           const ceiling = RETRY_MAX_MS[n];
           if (!retryable || ceiling === void 0) throw e;
@@ -1840,7 +1844,15 @@ var plugins = (() => {
       }
     }
     __name(paged, "paged");
-    const getRaw = /* @__PURE__ */ __name(async (id) => row(await request("GET", `/tasks/${id}`), `GET /tasks/${id}`, "task"), "getRaw");
+    const getRaw = /* @__PURE__ */ __name(async (id) => {
+      try {
+        return row(await request("GET", `/tasks/${id}`), `GET /tasks/${id}`, "task");
+      } catch (e) {
+        if (isTyped(e) && /** @type {RemoteError} */
+        e.status === 403) return null;
+        throw e;
+      }
+    }, "getRaw");
     async function labels() {
       if (labelIndex) return labelIndex;
       const index = /* @__PURE__ */ new Map();
@@ -1891,7 +1903,7 @@ var plugins = (() => {
             /** @type {RemoteError} */
             e
           );
-          const fix = re.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.` : FIX[re.class];
+          const fix = re.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Or, only when that setting is off, let the proxy in front of /api/ send Access-Control-Allow-Origin: ${origin}, Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS and Access-Control-Expose-Headers: X-Pagination-Total-Pages, Retry-After, and answer OPTIONS with 204. Snippets for nginx and Caddy: the README, CORS.` : FIX[re.class];
           return out(re.class, fix);
         }
       },
@@ -1943,11 +1955,12 @@ var plugins = (() => {
         return { tasks, maxUpdated, onePage: pages === 1, needsFull };
       },
       async get(id) {
-        return toRemote(await getRaw(id));
+        const raw = await getRaw(id);
+        return raw ? toRemote(raw) : { id, projectId: 0, updated: "", task: normalize({}), markerGuid: null, reserved: [] };
       },
       async locate(projectId, id) {
         try {
-          return (await getRaw(id)).project_id === projectId ? "in-scope" : "elsewhere";
+          return (await getRaw(id))?.project_id === projectId ? "in-scope" : "elsewhere";
         } catch (e) {
           if (isTyped(e) && e.class === "missing") return "gone";
           throw e;
@@ -1967,6 +1980,7 @@ var plugins = (() => {
       },
       async update(id, changed, expect, markerGuid) {
         const raw = await getRaw(id);
+        if (!raw) return "stale";
         const cur = toRemote(raw);
         if (!sameTask(cur.task, expect)) return "stale";
         const body = { ...raw };
@@ -2004,6 +2018,7 @@ var plugins = (() => {
       },
       async park(id, kind) {
         const raw = await getRaw(id);
+        if (!raw) return;
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []
@@ -2035,7 +2050,6 @@ var plugins = (() => {
   var ASK_MS = 12e4;
   var LOAD_DELAY_MS = 3e3;
   var BUSY = "Another window runs this pair";
-  var BUSY_HERE = "This window already runs this pair";
   var NO_TOKEN = "Set the server address and token in the settings first.";
   var ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
   var HALTS = (
@@ -2107,6 +2121,12 @@ var plugins = (() => {
     return plan.length ? [...n].map(([k, v]) => `${v} ${k}`).join(", ") : "nothing to write";
   }
   __name(planText, "planText");
+  function planLines(plan) {
+    const lines = plan.slice(0, 20).map((w) => `${w.op}${w.why ? ` (${w.why})` : ""} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.title}`);
+    if (plan.length > 20) lines.push(`and ${plan.length - 20} more`);
+    return lines.join("\n");
+  }
+  __name(planLines, "planLines");
   function describeReport(r) {
     const e = r.errors[0];
     if (e) return `Sync failed (${e.class}): ${e.message}`;
@@ -2140,8 +2160,6 @@ var plugins = (() => {
     pairs = /* @__PURE__ */ new Map();
     /** @type {Map<string, Cache>} */
     caches = /* @__PURE__ */ new Map();
-    /** @type {Set<string>} in-window run flags, the fallback when Web Locks are missing */
-    held = /* @__PURE__ */ new Set();
     /** Runs of all pairs go one after another. @type {Promise<unknown>} */
     chain = Promise.resolve();
     /** @type {Array<() => void>} */
@@ -2178,10 +2196,7 @@ var plugins = (() => {
       window.addEventListener("focus", onFocus);
       this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
       const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 6e4);
-      const load = setTimeout(() => {
-        void this.checkVersion();
-        this.all({ type: "load" });
-      }, LOAD_DELAY_MS);
+      const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => this.all({ type: "load" })), LOAD_DELAY_MS);
       this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
     }
     onUnload() {
@@ -2215,11 +2230,13 @@ var plugins = (() => {
       s.pending = d.pending;
       if (d.halt !== void 0) s.authHalt = d.halt === "auth";
       if (d.persist?.lastFull !== void 0) localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
-      if (d.halt === "auth") {
-        for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
-        this.setStatus("Token rejected: syncing stops until the token changes");
-      }
+      if (d.halt === "auth") this.haltAuth();
       return d;
+    }
+    /** One token serves every pair: halt them all, so runs already queued on the chain also stop. */
+    haltAuth() {
+      for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
+      this.setStatus("Token rejected: syncing stops until the token changes");
     }
     // ---- one run -------------------------------------------------------------------
     /**
@@ -2271,7 +2288,7 @@ var plugins = (() => {
       if (report && !own && (report.counts || report.errors.length)) this.show(describeReport(report));
       return report;
     }
-    /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. A held lock sets the status; a command (`loud`) also shows a toast. @template T @param {Pair} pair @param {boolean} loud @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
+    /** One lock per pair (Q15: navigator.locks ran); without Web Locks the run goes ahead (runs of one window are already chained). A held lock sets the status; a command (`loud`) also shows a toast. @template T @param {Pair} pair @param {boolean} loud @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
     async locked(pair, loud, fn) {
       const busy = /* @__PURE__ */ __name((text) => {
         this.setStatus(text);
@@ -2282,13 +2299,7 @@ var plugins = (() => {
         const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => lock ? fn() : "held");
         return r === "held" ? busy(BUSY) : r;
       }
-      if (this.held.has(pair.id)) return busy(BUSY_HERE);
-      this.held.add(pair.id);
-      try {
-        return await fn();
-      } finally {
-        this.held.delete(pair.id);
-      }
+      return fn();
     }
     /** @returns {{ remote: VikunjaRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
     makeRemote() {
@@ -2398,10 +2409,11 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         }
       }
       let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
-      const again = /* @__PURE__ */ __name((x) => !!x && !x.errors.length && (x.halted === "plan-changed" || x.mode === "dry" && !x.halted), "again");
-      while (r && again(r)) {
+      const needsConfirm = /* @__PURE__ */ __name((x) => !!x && !x.errors.length && (x.halted === "plan-changed" || x.mode === "dry" && !x.halted), "needsConfirm");
+      while (r && needsConfirm(r)) {
         const plan = r.plan ?? [];
-        if (!await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.`, "Confirm")) return;
+        if (!await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.
+${planLines(plan)}`, "Confirm")) return;
         r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
       }
       if (!r || r.errors.length || r.halted || wasActive) return;
@@ -2411,16 +2423,20 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       const made = this.makeRemote();
       if ("error" in made) return this.show(made.error);
       const c = await made.remote.check();
-      this.warning = c.warning ?? "";
-      this.setStatus(this.lastText);
+      this.noteCheck(c);
       this.show(c.result === "ok" ? `Connection ok (Vikunja ${c.version ?? "unknown"}). ${c.warning ?? ""}` : `${c.result === "network" ? "Network or CORS problem" : c.result}. Origin: ${c.origin}. ${c.fix ?? ""}`);
     }
     /** The version warning at plugin load. */
     async checkVersion() {
       const made = this.makeRemote();
       if ("error" in made) return;
-      this.warning = (await made.remote.check()).warning ?? "";
-      this.setStatus(this.lastText);
+      this.noteCheck(await made.remote.check());
+    }
+    /** The status after a connection check; a rejected token halts every pair. @param {{ result: string, warning?: string }} c */
+    noteCheck(c) {
+      this.warning = c.warning ?? "";
+      if (c.result === "auth") this.haltAuth();
+      else this.setStatus(this.lastText);
     }
     /** @param {"conflicts" | "tombstones"} kind */
     async openLog(kind) {
@@ -2455,10 +2471,10 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         el.oninput = () => on(el.value);
         return el;
       }, "input");
-      const select = /* @__PURE__ */ __name((options, value, on) => {
+      const select = /* @__PURE__ */ __name((options, value, on, label) => {
         const el = (
           /** @type {HTMLSelectElement} */
-          h("select", {}, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value })))
+          h("select", { ariaLabel: label }, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value })))
         );
         el.onchange = () => on(el.value);
         return el;
@@ -2487,7 +2503,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
           ], ...cols.map((c) => (
             /** @type {[string, string]} */
             [c.getGuid(), c.getName()]
-          ))], p.collectionGuid, (v) => p.collectionGuid = v),
+          ))], p.collectionGuid, (v) => p.collectionGuid = v, "Collection"),
           // The stored value stays the numeric ID; the names only help to pick it.
           projects.length ? select([...projects.some((x) => x.id === p.projectId) ? [] : [
             /** @type {[string, string]} */
@@ -2495,11 +2511,11 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
           ], ...projects.map((x) => (
             /** @type {[string, string]} */
             [String(x.id), x.title]
-          ))], String(p.projectId), (v) => p.projectId = Number(v)) : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => p.projectId = Number(v)),
+          ))], String(p.projectId), (v) => p.projectId = Number(v), "Vikunja project") : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID", ariaLabel: "Vikunja project" }, (v) => p.projectId = Number(v)),
           select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => p.deleteMode = /** @type {Pair["deleteMode"]} */
-          v),
+          v, "Delete mode"),
           select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => p.prefer = /** @type {Pair["prefer"]} */
-          v),
+          v, "Preferred side"),
           h("span", { textContent: p.active ? " active " : " inactive " }),
           // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
           h("button", { textContent: p.active ? "Re-activate" : "Activate", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
@@ -2528,8 +2544,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
           draw();
         }, "onclick") }),
         h("button", { textContent: "Save", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
-          await this.saveSettings(draft, token.value);
-          token.value = "";
+          if (await this.saveSettings(draft, token.value)) token.value = "";
         }), "onclick") }),
         h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") })
       );
@@ -2546,7 +2561,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         return [];
       }
     }
-    /** @param {Config} draft @param {string} typedToken */
+    /** @param {Config} draft @param {string} typedToken @returns {Promise<boolean>} false when nothing was saved */
     async saveSettings(draft, typedToken) {
       const next = { ...draft, baseUrl: draft.baseUrl.trim().replace(/\/+$/, "") };
       const token = typedToken.trim();
@@ -2554,16 +2569,24 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       try {
         createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch") });
       } catch (e) {
-        return this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
+        this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
+        return false;
       }
       const problem = configProblem(next, next.baseUrl);
-      if (problem) return this.show(`Not saved: ${problem}.`);
+      if (problem) {
+        this.show(`Not saved: ${problem}.`);
+        return false;
+      }
       const rebind = !auth || auth.baseUrl !== next.baseUrl;
-      if (rebind && !token) return this.show("Enter the token for this server address.");
-      if (rebind && auth && !await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm")) return;
+      if (rebind && !token) {
+        this.show("Enter the token for this server address.");
+        return false;
+      }
+      if (rebind && auth && !await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm")) return false;
       if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
       if (!same(next, this.cfg)) await this.saveConfig(next);
       else if (token) this.all({ type: "token" });
+      return true;
     }
     /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next */
     async saveConfig(next) {
