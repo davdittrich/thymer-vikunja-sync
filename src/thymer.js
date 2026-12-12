@@ -1,0 +1,504 @@
+// @ts-check
+// The Thymer task store (design file 10): the only Thymer data access.
+//
+// Recorded Thymer 1.0.20 facts it honours (design, Milestone 0):
+//  - line meta is read through `props` of a freshly fetched line only, so no line object
+//    outlives one port call;
+//  - records take no meta, so a role and the lease live on a reserved line of the record;
+//  - `delete()` of a line with children returns false, so children move up first and a
+//    line with children never gets `delete()`;
+//  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
+//    `getLineItems(false)` and `parent_guid`.
+
+import { normalize } from "./engine.js";
+
+/**
+ * @typedef {import("./engine.js").Task} Task
+ * @typedef {import("./engine.js").Pair} Pair
+ * @typedef {import("./engine.js").Meta} Meta
+ * @typedef {import("./engine.js").LocalTask} LocalTask
+ * @typedef {import("./engine.js").ReservedKind} ReservedKind
+ * @typedef {import("./engine.js").TaskStore} TaskStore
+ * @typedef {import("./engine.js").StoreError} StoreError
+ * @typedef {import("./engine.js").LogKind} LogKind
+ * @typedef {import("./engine.js").Roles} Roles
+ * @typedef {keyof Roles} Role
+ * @typedef {{ data: DataAPI, DateTime: typeof DateTime }} Sdk
+ * @typedef {{ role: Role, projectId: number, line: PluginLineItem }} Claim
+ * @typedef {{ rec: PluginRecord, lines: PluginLineItem[], claim: Claim | null }} Scanned
+ * @typedef {{ type: string, text: any }} Seg
+ */
+
+const META_KEY = "davdittrich.vikunja-sync";
+const ROLE_KEY = `${META_KEY}.role`;
+const LEASE_KEY = `${META_KEY}.lease`;
+const ENTRY_KEY = `${META_KEY}.entry`;
+const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
+const RESERVED = /** @type {const} */ (["deleted", "moved", "duplicate", "unmatched"]);
+const TITLE_TYPES = new Set(["text", "bold", "italic", "code", "link", "ref"]);
+
+/** @param {string} op @param {string} message @returns {StoreError} */
+const storeError = (op, message) => ({ class: "store", op, message });
+/** A null or false setter result is a failed write. @param {string} op @param {unknown[]} results */
+function ok(op, results) {
+  if (results.some((r) => r === null || r === false)) throw storeError(op, "the Thymer SDK refused a write");
+}
+/** Port methods reject only with a StoreError.
+ * @template {any[]} A, R
+ * @param {string} op @param {(...a: A) => Promise<R>} fn @returns {(...a: A) => Promise<R>} */
+const guarded = (op, fn) => async (...a) => {
+  try {
+    return await fn(...a);
+  } catch (e) {
+    throw typeof e === "object" && e !== null && /** @type {any} */ (e).class === "store" ? e : storeError(op, e instanceof Error ? e.message : String(e));
+  }
+};
+/** @param {string} a @param {string} b */
+const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+/** @param {unknown} v @returns {any} */
+function json(v) {
+  if (typeof v !== "string") return null;
+  try {
+    return JSON.parse(v);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- reading a line
+
+/** @param {Seg} s */
+const segText = (s) => (typeof s.text === "string" ? s.text : typeof s.text?.title === "string" ? s.text.title : "");
+/** @param {PluginLineItem} l */
+const plain = (l) => l.segments.map(segText).join("");
+/** @param {PluginLineItem} l @param {Set<string | null>} parents A plain leaf note line: no task status, a text line, no children. */
+const isNote = (l, parents) => l.type === "text" && l.getTaskStatus() === null && !parents.has(l.guid);
+/** @param {PluginLineItem[]} lines */
+const parentSet = (lines) => new Set(lines.map((l) => l.parent_guid));
+/** @param {Seg} s */
+const tagName = (s) => String(s.text).replace(/^#/, "").toLowerCase();
+/** @param {string} name @returns {ReservedKind | null} */
+const reservedKind = (name) => RESERVED.find((k) => name === `vikunja-${k}`) ?? null;
+/** @param {string} name */
+const special = (name) => reservedKind(name) !== null || /^vs-init-\d+$/.test(name);
+
+const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
+/** A date stays a date; a time is read as local time and becomes a UTC date-time. @param {DateTime} dt @returns {string | null} */
+function dateOf(dt) {
+  const p = dt.getParts();
+  if (!p.year || !p.month || !p.day) return null;
+  if (p.hours === undefined) return `${String(p.year).padStart(4, "0")}-${pad(p.month)}-${pad(p.day)}`;
+  const d = new Date(p.year, p.month - 1, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** @param {Sdk} sdk @param {PluginLineItem} line @param {PluginLineItem[]} notes the line's leaf note lines */
+function readLine(sdk, line, notes) {
+  const segments = /** @type {Seg[]} */ (line.segments);
+  /** @type {string[]} */ const labels = [];
+  /** @type {ReservedKind[]} */ const reserved = [];
+  /** @type {number | null} */ let initTag = null;
+  for (const s of segments) {
+    if (s.type !== "hashtag") continue;
+    const name = tagName(s);
+    const kind = reservedKind(name);
+    const init = /^vs-init-(\d+)$/.exec(name);
+    if (kind) reserved.push(kind);
+    else if (init) initTag = Number(init[1]);
+    else labels.push(name);
+  }
+  let start = null;
+  let due = null;
+  const when = segments.find((s) => s.type === "datetime");
+  if (when) {
+    const dt = new sdk.DateTime(when.text);
+    const end = dt.getRangeEnd();
+    if (end) start = dateOf(dt);
+    due = dateOf(end ?? dt);
+  }
+  const status = line.getTaskStatus();
+  const task = normalize({
+    title: segments.filter((s) => TITLE_TYPES.has(s.type)).map(segText).join(""),
+    done: status === "done" || status === "canceled",
+    due, start, labels,
+    description: notes.map(plain).join("\n"),
+  });
+  return { task, reserved, initTag };
+}
+
+/** @param {any} props @returns {Meta | null} */
+function readMeta(props) {
+  const m = json(props?.[META_KEY]);
+  if (!m || !Number.isInteger(m.v) || !Number.isInteger(m.vikunjaId) || typeof m.base !== "object" || m.base === null) return null;
+  return { v: m.v, vikunjaId: m.vikunjaId, base: normalize(m.base) };
+}
+
+/** @param {PluginLineItem[]} lines @returns {Claim | null} The first top-level line that claims a role. */
+function claimOf(lines) {
+  for (const line of lines) {
+    if (line.parent_guid !== null) continue;
+    const c = json(line.props?.[ROLE_KEY]);
+    if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, line };
+  }
+  return null;
+}
+
+/** @param {PluginLineItem} line @param {Map<string, PluginLineItem>} byGuid The nearest ancestor that is a task line. */
+function taskAncestor(line, byGuid) {
+  for (let p = line.parent_guid; p; ) {
+    const up = byGuid.get(p);
+    if (!up) return null;
+    if (up.getTaskStatus() !== null) return up.guid;
+    p = up.parent_guid;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- writing segments
+
+/** @param {string} text @returns {Seg} */
+const tx = (text) => ({ type: "text", text });
+/** @param {Seg} s */
+const isBlank = (s) => s.type === "text" && !/\S/.test(s.text);
+/** @param {Seg[]} segs */
+const endsWithSpace = (segs) => segs.length === 0 || (segs[segs.length - 1]?.type === "text" && /\s$/.test(segs[segs.length - 1]?.text));
+
+/** Drop the matching segments and the blank text before each, so no stray space stays. @param {Seg[]} segs @param {(s: Seg) => boolean} drop */
+function without(segs, drop) {
+  const dead = new Set();
+  segs.forEach((s, i) => {
+    if (!drop(s)) return;
+    dead.add(i);
+    const before = segs[i - 1];
+    if (before && isBlank(before)) dead.add(i - 1);
+  });
+  return segs.filter((_, i) => !dead.has(i));
+}
+/** @param {Seg[]} segs @param {string} name */
+const withTag = (segs, name) => [...segs, ...(endsWithSpace(segs) ? [] : [tx(" ")]), { type: "hashtag", text: `#${name}` }];
+
+/** Replace the run of title segments by one text segment; later title text goes, blanks stay. @param {Seg[]} segs @param {string} title */
+function setTitle(segs, title) {
+  const isTitle = (/** @type {Seg} */ s) => TITLE_TYPES.has(s.type);
+  const a = segs.findIndex(isTitle);
+  if (a < 0) return [tx(title + (segs.length ? " " : "")), ...segs];
+  let b = a;
+  while (b < segs.length && isTitle(/** @type {Seg} */ (segs[b]))) b++;
+  const first = /** @type {Seg} */ (segs[a]);
+  const last = /** @type {Seg} */ (segs[b - 1]);
+  const lead = first.type === "text" ? (/^\s*/.exec(first.text)?.[0] ?? "") : "";
+  const trail = last.type === "text" ? (/\s*$/.exec(last.text)?.[0] ?? "") : "";
+  const rest = segs.slice(b).filter((s) => !isTitle(s) || isBlank(s));
+  return [...segs.slice(0, a), tx(lead + title + trail), ...rest];
+}
+
+/** @param {Seg[]} segs @param {string[]} labels Labels are lower case; reserved and init tags stay. */
+function setLabels(segs, labels) {
+  const want = new Set(labels);
+  let out = without(segs, (s) => s.type === "hashtag" && !special(tagName(s)) && !want.has(tagName(s)));
+  const have = new Set(out.filter((s) => s.type === "hashtag").map(tagName));
+  for (const l of labels) if (!have.has(l)) out = withTag(out, l);
+  return out;
+}
+
+/** @param {Sdk["DateTime"]} DT @param {string} s */
+function stamp(DT, s) {
+  const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s);
+  if (m) return DT.dateOnly(Number(m[1]), Number(m[2]), Number(m[3]));
+  const d = new Date(s);
+  return DT.dateAndTime(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
+}
+/**
+ * The first datetime segment holds the dates. Thymer has no start without a due date:
+ * shortcut: a start alone is written as one date, which reads back as a due date.
+ * @param {Seg[]} segs @param {string | null} start @param {string | null} due @param {Sdk["DateTime"]} DT
+ */
+function setDates(segs, start, due, DT) {
+  const i = segs.findIndex((s) => s.type === "datetime");
+  const first = start ?? due;
+  const seg = first === null ? null : { type: "datetime", text: (start !== null && due !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, first)).value() };
+  if (i >= 0) return seg ? [...segs.slice(0, i), seg, ...segs.slice(i + 1)] : without(segs, (s) => s === segs[i]);
+  return seg ? [...segs, ...(endsWithSpace(segs) ? [] : [tx(" ")]), seg] : segs;
+}
+
+/** @param {Task} t @param {Sdk["DateTime"]} DT */
+const taskSegments = (t, DT) => setLabels(setDates([tx(t.title)], t.start, t.due, DT), t.labels);
+/** @param {string} text */
+const noteSegments = (text) => (text === "" ? [] : [tx(text)]);
+/** @param {string} d */
+const noteTexts = (d) => (d === "" ? [] : d.split("\n"));
+
+// ---------------------------------------------------------------- records
+
+/** @param {DataAPI} data @param {Pair} pair */
+async function collectionOf(data, pair) {
+  const col = (await data.getAllCollections()).find((c) => c.getGuid() === pair.collectionGuid);
+  if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
+  return col;
+}
+/** Every record of the pair's collection with its fresh line items. @param {DataAPI} data @param {Pair} pair @returns {Promise<Scanned[]>} */
+async function scan(data, pair) {
+  const recs = await (await collectionOf(data, pair)).getAllRecords();
+  return Promise.all(recs.map(async (rec) => {
+    const lines = await rec.getLineItems(false);
+    return { rec, lines, claim: claimOf(lines) };
+  }));
+}
+/** @param {Scanned[]} all @param {Pair} pair @param {Role} role Claims for this pair's project, lowest GUID first. */
+const claims = (all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid));
+/** @param {Scanned[]} all @param {Pair} pair @returns {Roles} */
+const rolesOf = (all, pair) => ({ target: claims(all, pair, "target").map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid) });
+/** A log record is out of scope for tasks, whoever claims it. @param {Scanned} s */
+const inScope = (s) => !s.claim || s.claim.role === "target";
+/** @param {Seg[]} s */
+const asSegs = (s) => /** @type {PluginLineItemSegment[]} */ (/** @type {unknown} */ (s));
+
+// ---------------------------------------------------------------- the store
+
+/** @param {Sdk} sdk @returns {TaskStore} */
+export function createTaskStore(sdk) {
+  const data = sdk.data;
+  const collection = (/** @type {Pair} */ pair) => collectionOf(data, pair);
+  const scanPair = (/** @type {Pair} */ pair) => scan(data, pair);
+  /** @param {PluginRecord} rec @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemType} type @param {Seg[]} segs @param {PluginLineItemProps | null} props */
+  const put = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
+  /** @param {string} op @param {string} guid */
+  async function fresh(op, guid) {
+    const line = await data.getLineItem(guid);
+    if (!line) throw storeError(op, `no line ${guid}`);
+    return line;
+  }
+  /** @param {PluginLineItem[]} lines @param {string | null} parent @param {string} [except] */
+  const lastChild = (lines, parent, except) => lines.filter((l) => l.parent_guid === parent && l.guid !== except).at(-1) ?? null;
+
+  /** @param {Pair} pair @param {LogKind} kind */
+  async function logHolder(pair, kind) {
+    const role = kind === "tombstone" ? "tombstones" : "conflicts";
+    const s = claims(await scanPair(pair), pair, role)[0];
+    return { role, holder: s };
+  }
+
+  const store = /** @satisfies {TaskStore} */ ({
+    async list(pair) {
+      /** @type {LocalTask[]} */ const out = [];
+      for (const s of await scanPair(pair)) {
+        if (!inScope(s)) continue;
+        const parents = parentSet(s.lines);
+        const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
+        /** @type {Map<string | null, PluginLineItem[]>} */ const kids = new Map();
+        for (const l of s.lines) kids.set(l.parent_guid, [...(kids.get(l.parent_guid) ?? []), l]);
+        for (const l of s.lines) {
+          if (l.getTaskStatus() === null) continue;
+          const { task, reserved, initTag } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
+          out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task, meta: readMeta(l.props), reserved, initTag });
+        }
+      }
+      return out;
+    },
+
+    async locate(pair, guid) {
+      const line = await data.getLineItem(guid);
+      if (!line) return "gone";
+      const rec = line.getRecord();
+      if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
+      const claim = claimOf(await rec.getLineItems(false));
+      return claim && claim.role !== "target" ? "elsewhere" : "in-scope";
+    },
+
+    async create(pair, task, meta, parentGuid, recordGuid) {
+      let parent = null;
+      let rec;
+      if (parentGuid) {
+        parent = await fresh("create", parentGuid);
+        rec = parent.getRecord();
+      } else {
+        const all = await scanPair(pair);
+        const home = all.find((s) => s.rec.guid === recordGuid && inScope(s)) ?? all.find((s) => s.rec.guid === rolesOf(all, pair).target[0]);
+        if (!home) throw storeError("create", "target record missing");
+        rec = home.rec;
+      }
+      const after = lastChild(await rec.getLineItems(false), parent ? parent.guid : null);
+      const line = await put(rec, parent, after, "task", taskSegments(task, sdk.DateTime), { [META_KEY]: JSON.stringify(meta) });
+      ok("create", [line]);
+      const made = /** @type {PluginLineItem} */ (line);
+      if (task.done) ok("create", [await made.setTaskStatus("done")]);
+      /** @type {PluginLineItem | null} */ let prev = null;
+      for (const text of noteTexts(task.description)) {
+        prev = await put(rec, made, prev, "text", noteSegments(text), null);
+        ok("create", [prev]);
+      }
+      return made.guid;
+    },
+
+    async update(guid, changed, expect, parentGuid) {
+      const line = await data.getLineItem(guid);
+      if (!line || line.getTaskStatus() === null) return "stale";
+      const rec = line.getRecord();
+      const lines = await rec.getLineItems(false);
+      const byGuid = new Map(lines.map((l) => [l.guid, l]));
+      const kids = lines.filter((l) => l.parent_guid === guid);
+      /** @type {{ np: PluginLineItem | PluginRecord, after: PluginLineItem | null } | null} */
+      let move = null;
+      if (parentGuid !== undefined && parentGuid !== taskAncestor(line, byGuid)) {
+        const np = parentGuid === null ? null : await data.getLineItem(parentGuid);
+        if (parentGuid !== null && !np) return "stale";
+        const room = np ? await np.getRecord().getLineItems(false) : lines;
+        move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
+      }
+
+      // Compare and start every setter in one synchronous run (the stale-write window).
+      const notes = kids.filter((k) => isNote(k, parentSet(lines)));
+      const { task: now } = readLine(sdk, line, notes);
+      const want = normalize(expect);
+      if (JSON.stringify([now.title, now.done, now.due, now.start, now.labels, now.description]) !== JSON.stringify([want.title, want.done, want.due, want.start, want.labels, want.description])) return "stale";
+      let segments = /** @type {Seg[]} */ (line.segments);
+      if (changed.title !== undefined) segments = setTitle(segments, changed.title);
+      if (changed.start !== undefined || changed.due !== undefined) segments = setDates(segments, changed.start !== undefined ? changed.start : now.start, changed.due !== undefined ? changed.due : now.due, sdk.DateTime);
+      if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
+      /** @type {Promise<unknown>[]} */ const jobs = [];
+      if (JSON.stringify(segments) !== JSON.stringify(line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
+      const status = line.getTaskStatus();
+      const finished = status === "done" || status === "canceled";
+      if (changed.done === true && !finished) jobs.push(line.setTaskStatus("done"));
+      if (changed.done === false && finished) jobs.push(line.setTaskStatus("none"));
+      /** @type {string[]} */ let more = [];
+      if (changed.description !== undefined) {
+        const texts = noteTexts(changed.description);
+        notes.forEach((n, i) => {
+          if (i >= texts.length) jobs.push(n.delete());
+          else if (plain(n) !== texts[i]) jobs.push(n.setSegments(/** @type {any} */ (noteSegments(/** @type {string} */ (texts[i])))));
+        });
+        more = texts.slice(notes.length);
+      }
+      ok("update", await Promise.all(jobs));
+
+      /** @type {PluginLineItem | null} */ let prev = kids.at(-1) ?? null;
+      for (const text of more) {
+        prev = await put(rec, line, prev, "text", noteSegments(text), null);
+        ok("update", [prev]);
+      }
+      if (move) ok("update", [await line.move(move.np, move.after)]);
+      return "done";
+    },
+
+    async setMeta(guid, meta) {
+      const line = await fresh("setMeta", guid);
+      const segments = /** @type {Seg[]} */ (line.segments);
+      const clean = without(segments, (s) => s.type === "hashtag" && /^vs-init-\d+$/.test(tagName(s)));
+      const jobs = [line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)];
+      if (clean.length !== segments.length) jobs.push(line.setSegments(/** @type {any} */ (clean)));
+      ok("setMeta", await Promise.all(jobs));
+    },
+
+    async park(guid, kind) {
+      const line = await fresh("park", guid);
+      const segments = /** @type {Seg[]} */ (line.segments);
+      const next = kind === null
+        ? without(segments, (s) => s.type === "hashtag" && special(tagName(s)))
+        : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
+      const jobs = [];
+      if (JSON.stringify(next) !== JSON.stringify(segments)) jobs.push(line.setSegments(/** @type {any} */ (next)));
+      if (kind !== null) jobs.push(line.setMetaProperty(META_KEY, null));
+      ok("park", await Promise.all(jobs));
+    },
+
+    async remove(guid) {
+      const line = await fresh("remove", guid);
+      const rec = line.getRecord();
+      const lines = await rec.getLineItems(false);
+      const parents = parentSet(lines);
+      const kids = lines.filter((l) => l.parent_guid === guid);
+      const up = line.parent_guid ? await fresh("remove", line.parent_guid) : rec;
+      // Everything but a leaf note line moves up one level; the note lines go with the task.
+      /** @type {PluginLineItem | null} */ let after = line;
+      for (const k of kids) {
+        if (isNote(k, parents)) continue;
+        after = await k.move(up, after);
+        ok("remove", [after]);
+      }
+      ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
+      // Last look: delete() is refused for a line with children, and must never be tried.
+      if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
+      ok("remove", [await line.delete()]);
+    },
+
+    async lease(pair) {
+      const target = claims(await scanPair(pair), pair, "target")[0];
+      const l = json(target?.claim?.line.props?.[LEASE_KEY]);
+      return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until } : null;
+    },
+
+    async setLease(pair, lease) {
+      const target = claims(await scanPair(pair), pair, "target")[0];
+      if (!target?.claim) throw storeError("setLease", "target record missing");
+      ok("setLease", [await target.claim.line.setMetaProperty(LEASE_KEY, lease ? JSON.stringify(lease) : null)]);
+    },
+
+    async log(pair, kind, entry) {
+      const { role, holder } = await logHolder(pair, kind);
+      if (!holder) throw storeError("log", `no ${role} record`);
+      const e = /** @type {any} */ (entry);
+      const show = (/** @type {unknown} */ v) => (typeof v === "string" ? v : JSON.stringify(v));
+      const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
+      const rec = holder.rec;
+      const line = await put(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+      ok("log", [line]);
+      const made = /** @type {PluginLineItem} */ (line);
+      if (kind === "conflict") {
+        const local = await put(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
+        ok("log", [local]);
+        ok("log", [await put(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
+      }
+      return made.guid;
+    },
+
+    async readLog(pair, kind) {
+      const { holder } = await logHolder(pair, kind);
+      if (!holder) return [];
+      const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
+      return holder.lines.flatMap((l) => {
+        const e = l.parent_guid === null ? json(l.props?.[ENTRY_KEY]) : null;
+        if (!e || e.kind !== kind) return [];
+        const [local, remote] = holder.lines.filter((k) => k.parent_guid === l.guid);
+        const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+        return [{ id: l.guid, entry: e.entry, picked }];
+      });
+    },
+
+    async dropLog(pair, kind, id) {
+      const { holder } = await logHolder(pair, kind);
+      const line = holder?.lines.find((l) => l.guid === id);
+      if (!holder || !line) return;
+      /** @param {string} g @returns {PluginLineItem[]} */
+      const below = (g) => holder.lines.filter((l) => l.parent_guid === g).flatMap((l) => [...below(l.guid), l]);
+      for (const l of [...below(id), line]) ok("dropLog", [await l.delete()]);
+    },
+
+    async roles(pair) {
+      return rolesOf(await scanPair(pair), pair);
+    },
+
+    async ensureRecords(pair, opts = {}) {
+      const col = await collection(pair);
+      const have = rolesOf(await scanPair(pair), pair);
+      for (const role of ROLES) {
+        if (have[role].length || (role === "target" && !opts.createTarget)) continue;
+        const guid = col.createRecord(role === "target" ? /** @type {string} */ (opts.createTarget) : `Vikunja sync: ${role}`);
+        const rec = guid ? data.getRecord(guid) : null;
+        if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
+        ok("ensureRecords", [await put(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
+      }
+      return rolesOf(await scanPair(pair), pair);
+    },
+  });
+
+  return /** @type {TaskStore} */ (Object.fromEntries(Object.entries(store).map(([op, fn]) => [op, guarded(op, /** @type {any} */ (fn))])));
+}
+
+/**
+ * The record that holds a role for the pair (lowest GUID wins), for `plugin.js`, which opens log records.
+ * @param {DataAPI} data @param {Pair} pair @param {Role} kind @returns {Promise<string | null>}
+ */
+export async function findRole(data, pair, kind) {
+  return rolesOf(await scan(data, pair), pair)[kind][0] ?? null;
+}

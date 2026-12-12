@@ -1,0 +1,827 @@
+// @ts-check
+// Adapter tests against a stand-in of the Thymer SDK objects the adapter calls
+// (design file 14). The stand-in models the recorded Thymer 1.0.20 facts: a fetched
+// line is a snapshot (its `props` never show a later write), `delete()` of a line
+// with children returns false, line GUIDs survive `move`, records expose `guid`.
+
+// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
+import { describe, it } from "node:test";
+// @ts-ignore same reason
+import assert from "node:assert/strict";
+import { createTaskStore, findRole } from "../src/thymer.js";
+import { storeContract } from "./contract.js";
+
+/**
+ * @typedef {import("../src/engine.js").Task} Task
+ * @typedef {import("../src/engine.js").Pair} Pair
+ * @typedef {Awaited<ReturnType<typeof world>>} World
+ */
+
+const META = "davdittrich.vikunja-sync";
+const ROLE = "davdittrich.vikunja-sync.role";
+const LEASE = "davdittrich.vikunja-sync.lease";
+
+// ---------------------------------------------------------------- the SDK stand-in
+
+class FakeDateTime {
+  /** @param {any} [v] */
+  constructor(v) { this.v = v ?? {}; }
+  /** @param {number} year @param {number} month @param {number} day */
+  static dateOnly(year, month, day) { return new FakeDateTime({ year, month, day }); }
+  /** @param {number} year @param {number} month @param {number} day @param {number} hours @param {number} minutes @param {number} seconds */
+  static dateAndTime(year, month, day, hours, minutes, seconds) { return new FakeDateTime({ year, month, day, hours, minutes, seconds }); }
+  value() { return this.v; }
+  getParts() { const { end, ...p } = this.v; return p; }
+  /** @param {FakeDateTime | null} e */
+  setRangeEnd(e) { this.v = { ...this.v, end: e ? e.value() : undefined }; return this; }
+  getRangeEnd() { return this.v.end ? new FakeDateTime(this.v.end) : null; }
+}
+
+/** @param {string} type @param {any} text */
+const seg = (type, text) => ({ type, text });
+/** @param {string} t */
+const tx = (t) => seg("text", t);
+/** @param {string} t */
+const tag = (t) => seg("hashtag", t);
+/** @param {number} y @param {number} m @param {number} d */
+const day = (y, m, d) => seg("datetime", FakeDateTime.dateOnly(y, m, d).value());
+
+/**
+ * @typedef {{ guid: string, rec: string, parent: string | null, type: string, segments: any[], props: Record<string, any>, status: string | null }} Raw
+ */
+
+function fakeSdk() {
+  let seq = 0;
+  const gid = (/** @type {string} */ p) => `${p}${String(++seq).padStart(4, "0")}`;
+  /** @type {Array<{ guid: string, name: string }>} */ const cols = [];
+  /** @type {Map<string, { guid: string, name: string, col: string, kids: Map<string | null, string[]> }>} */ const recs = new Map();
+  /** @type {Map<string, Raw>} */ const lines = new Map();
+  /** @type {Map<string, any>} */ const inject = new Map();
+  /** @type {Array<{ op: string, guid: string | null }>} */ const calls = [];
+  /** @type {Array<{ guid: string, hadChildren: boolean }>} */ const deletes = [];
+  /** @type {Array<{ type: string, parent: string | null, props: any, segments: any }>} */ const created = [];
+  /** @type {{ afterMove: null | ((raw: Raw) => void) }} */
+  const hooks = { afterMove: null };
+
+  /** @param {string} rec @param {string | null} parent */
+  const kidsOf = (rec, parent) => {
+    const m = /** @type {any} */ (recs.get(rec)).kids;
+    if (!m.has(parent)) m.set(parent, []);
+    return /** @type {string[]} */ (m.get(parent));
+  };
+  /** @param {string} rec @param {string | null} parent @returns {string[]} */
+  const flat = (rec, parent = null) => kidsOf(rec, parent).flatMap((g) => [g, ...flat(rec, g)]);
+  /** @param {string} op @param {string | null} guid @param {() => any} fn */
+  const write = (op, guid, fn) => {
+    calls.push({ op, guid });
+    const inj = inject.get(op);
+    if (inj instanceof Error) throw inj;
+    if (inj !== undefined) return inj;
+    return fn();
+  };
+  /** @param {Raw} raw @param {string | null} parent @param {string | null} after */
+  const place = (raw, parent, after) => {
+    const sibs = kidsOf(raw.rec, parent);
+    sibs.splice(after === null ? 0 : sibs.indexOf(after) + 1, 0, raw.guid);
+    raw.parent = parent;
+  };
+
+  /** @param {Raw} raw @returns {any} */
+  function view(raw) {
+    const snapshot = Object.keys(raw.props).length ? structuredClone(raw.props) : null;
+    const status = raw.status;
+    return {
+      guid: raw.guid, type: raw.type, parent_guid: raw.parent, props: snapshot, segments: structuredClone(raw.segments),
+      getTaskStatus: () => (raw.type === "task" ? status : null),
+      getRecord: () => recObj(raw.rec),
+      setSegments: async (/** @type {any[]} */ s) => write("setSegments", raw.guid, () => { raw.segments = structuredClone(s); return true; }),
+      setTaskStatus: async (/** @type {string} */ s) => write("setTaskStatus", raw.guid, () => { raw.status = s; return true; }),
+      setMetaProperty: async (/** @type {string} */ k, /** @type {any} */ v) => write("setMetaProperty", raw.guid, () => { if (v === null) delete raw.props[k]; else raw.props[k] = v; return true; }),
+      delete: async () => write("delete", raw.guid, () => {
+        const hadChildren = kidsOf(raw.rec, raw.guid).length > 0;
+        deletes.push({ guid: raw.guid, hadChildren });
+        if (hadChildren) return false;
+        kidsOf(raw.rec, raw.parent).splice(kidsOf(raw.rec, raw.parent).indexOf(raw.guid), 1);
+        lines.delete(raw.guid);
+        return true;
+      }),
+      move: async (/** @type {any} */ np, /** @type {any} */ after) => write("move", raw.guid, () => {
+        const parent = np === null ? raw.parent : np.type ? np.guid : null;
+        kidsOf(raw.rec, raw.parent).splice(kidsOf(raw.rec, raw.parent).indexOf(raw.guid), 1);
+        if (np && !np.type) raw.rec = np.guid;
+        place(raw, parent, after ? after.guid : null);
+        const h = hooks.afterMove;
+        hooks.afterMove = null;
+        h?.(raw);
+        return view(raw);
+      }),
+    };
+  }
+
+  /** A record object lives as long as the app does; its line objects are snapshots. @type {Map<string, any>} */
+  const recObjs = new Map();
+  /** @param {string} guid @returns {any} */
+  function recObj(guid) {
+    const r = /** @type {any} */ (recs.get(guid));
+    if (!recObjs.has(guid)) recObjs.set(guid, makeRec(guid, r));
+    return recObjs.get(guid);
+  }
+  /** @param {string} guid @param {any} r */
+  function makeRec(guid, r) {
+    return {
+      guid, getName: () => r.name,
+      getLineItems: async () => flat(guid).map((g) => view(/** @type {Raw} */ (lines.get(g)))),
+      createLineItem: async (/** @type {any} */ parent, /** @type {any} */ after, /** @type {string} */ type, /** @type {any} */ segments, /** @type {any} */ props) =>
+        write("createLineItem", null, () => {
+          created.push({ type, parent: parent ? parent.guid : null, props, segments });
+          /** @type {Raw} */
+          const raw = { guid: gid("g"), rec: guid, parent: null, type, segments: structuredClone(segments ?? []), props: structuredClone(props ?? {}), status: type === "task" ? "none" : null };
+          lines.set(raw.guid, raw);
+          place(raw, parent ? parent.guid : null, after ? after.guid : null);
+          return view(raw);
+        }),
+    };
+  }
+
+  const data = {
+    getAllCollections: async () => cols.map((c) => ({
+      getGuid: () => c.guid, getName: () => c.name,
+      getAllRecords: async () => [...recs.values()].filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
+      createRecord: (/** @type {string} */ name) => {
+        if (inject.get("createRecord") === null) return null;
+        const g = gid("r");
+        recs.set(g, { guid: g, name, col: c.guid, kids: new Map() });
+        return g;
+      },
+    })),
+    getRecord: (/** @type {string} */ g) => (recs.has(g) ? recObj(g) : null),
+    getLineItem: async (/** @type {string} */ g) => { const r = lines.get(g); return r ? view(r) : null; },
+  };
+
+  return {
+    sdk: { data, DateTime: FakeDateTime },
+    data, calls, deletes, created, hooks,
+    /** @param {string} op @param {any} v  false or null makes the setter fail; an Error makes it throw; undefined clears */
+    inject: (op, v) => (v === undefined ? inject.delete(op) : inject.set(op, v)),
+    reset: () => { calls.length = 0; deletes.length = 0; created.length = 0; },
+    /** @param {string} guid */ addCollection(guid) { cols.push({ guid, name: guid }); },
+    /** @param {string} col @param {string} [name] */ addRecord(col, name = "rec") { const g = gid("r"); recs.set(g, { guid: g, name, col, kids: new Map() }); return g; },
+    /** @param {string} rec @param {{ type?: string, segments?: any[], status?: string | null, parent?: string | null, props?: Record<string, any> }} [o] */
+    addLine(rec, o = {}) {
+      const type = o.type ?? "task";
+      /** @type {Raw} */
+      const raw = { guid: gid("g"), rec, parent: null, type, segments: structuredClone(o.segments ?? [tx("t")]), props: structuredClone(o.props ?? {}), status: type === "task" ? (o.status ?? "none") : null };
+      lines.set(raw.guid, raw);
+      const sibs = kidsOf(rec, o.parent ?? null);
+      place(raw, o.parent ?? null, sibs.at(-1) ?? null);
+      return raw.guid;
+    },
+    /** @param {string} guid */ raw: (guid) => /** @type {Raw} */ (lines.get(guid)),
+    /** @param {string} rec @param {string | null} [parent] */ kids: (rec, parent = null) => [...kidsOf(rec, parent)],
+    /** @param {string} rec @param {string} role @param {number} [projectId] */
+    claim(rec, role, projectId = 1) { return this.addLine(rec, { type: "text", props: { [ROLE]: JSON.stringify({ role, projectId }) } }); },
+  };
+}
+
+/** @param {{ noTarget?: boolean }} [o] */
+async function world(o = {}) {
+  const t = fakeSdk();
+  t.addCollection("C1");
+  t.addCollection("C2");
+  const store = createTaskStore(/** @type {any} */ (t.sdk));
+  /** @type {Pair} */
+  const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
+  await store.ensureRecords(pair, o.noTarget ? {} : { createTarget: "Vikunja: P" });
+  const roles = await store.roles(pair);
+  const target = /** @type {string} */ (roles.target[0]);
+  return { t, store, pair, target, top: () => t.kids(target).slice(1), conflicts: /** @type {string} */ (roles.conflicts[0]), tombstones: /** @type {string} */ (roles.tombstones[0]) };
+}
+
+/** @param {Partial<Task>} [over] @returns {Task} */
+const task = (over = {}) => ({ title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over });
+/** @param {World} w @param {string} guid */
+const row = async (w, guid) => /** @type {any} */ ((await w.store.list(w.pair)).find((l) => l.guid === guid));
+/** @param {World} w @param {string} guid */
+const cur = async (w, guid) => (await row(w, guid)).task;
+/** @param {any} e @param {string} cls */
+const isStore = (e, cls = "store") => typeof e === "object" && e !== null && e.class === cls && typeof e.op === "string" && typeof e.message === "string";
+/** @param {World} w @param {string} guid */
+const segs = (w, guid) => w.t.raw(guid).segments;
+/** @param {World} w @param {string} guid */
+const writesTo = (w, guid) => w.t.calls.filter((c) => c.guid === guid).map((c) => c.op);
+
+describe("Thymer adapter: reading", () => {
+  it("title joins text, bold, italic, code, link and ref segments; dates and hashtags are not title", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("Pay "), seg("bold", "the"), tx("  "), seg("italic", "rent"), tx(" "), seg("code", "now"), tx(" "), seg("link", "https://x.io"), tx(" "), seg("ref", { guid: "rr", title: "Flat" }), seg("mention", "u1"), day(2026, 3, 1), tag("#home")] });
+    const t = await cur(w, g);
+    assert.equal(t.title, "Pay the rent now https://x.io Flat");
+    assert.equal(t.due, "2026-03-01");
+    assert.deepEqual(t.labels, ["home"]);
+    assert.equal(t.parent, null);
+  });
+
+  it("the first datetime is due; later ones are ignored", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("a "), day(2026, 3, 1), tx(" "), day(2026, 4, 1)] });
+    const t = await cur(w, g);
+    assert.equal(t.due, "2026-03-01");
+    assert.equal(t.start, null);
+  });
+
+  it("a range gives start and due", async () => {
+    const w = await world();
+    const range = new FakeDateTime({ year: 2026, month: 3, day: 1 }).setRangeEnd(FakeDateTime.dateOnly(2026, 3, 5)).value();
+    const g = w.t.addLine(w.target, { segments: [tx("a "), seg("datetime", range)] });
+    const t = await cur(w, g);
+    assert.equal(t.start, "2026-03-01");
+    assert.equal(t.due, "2026-03-05");
+  });
+
+  it("a date with a time reads as a UTC date-time to the second", async () => {
+    const w = await world();
+    const v = FakeDateTime.dateAndTime(2026, 3, 1, 15, 30, 0).value();
+    const g = w.t.addLine(w.target, { segments: [tx("a "), seg("datetime", v)] });
+    assert.equal((await cur(w, g)).due, new Date(2026, 2, 1, 15, 30, 0).toISOString().replace(".000Z", "Z"));
+  });
+
+  it("hashtags are labels; reserved tags and the init tag are not", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("a "), tag("#Home"), tx(" "), tag("#vikunja-deleted"), tag("#vs-init-12"), tag("#a/b")] });
+    const l = await row(w, g);
+    assert.deepEqual(l.task.labels, ["a/b", "home"]);
+    assert.deepEqual(l.reserved, ["deleted"]);
+    assert.equal(l.initTag, 12);
+    assert.equal((await row(w, w.t.addLine(w.target))).initTag, null);
+  });
+
+  it("done and canceled read as done; other statuses as not done; lines without a task status are skipped", async () => {
+    const w = await world();
+    const gs = ["none", "done", "canceled", "started", "important"].map((status) => w.t.addLine(w.target, { status }));
+    w.t.addLine(w.target, { type: "text", segments: [tx("note")] });
+    w.t.addLine(w.target, { type: "heading", segments: [tx("h")] });
+    const l = (await w.store.list(w.pair)).filter((x) => gs.includes(x.guid));
+    assert.deepEqual(l.map((x) => x.task.done), [false, true, true, false, false]);
+    assert.equal((await w.store.list(w.pair)).length, 5);
+  });
+
+  it("description is the plain leaf note lines directly under the task", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("line "), seg("bold", "1")] });
+    w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("line 2")] });
+    w.t.addLine(w.target, { parent: g, segments: [tx("a sub task")] });
+    const group = w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("group")] });
+    w.t.addLine(w.target, { type: "text", parent: group, segments: [tx("deep")] });
+    w.t.addLine(w.target, { type: "image", parent: g, segments: [] });
+    assert.equal((await cur(w, g)).description, "line 1\nline 2");
+  });
+
+  it("parentGuid is the nearest ancestor task line", async () => {
+    const w = await world();
+    const a = w.t.addLine(w.target);
+    const group = w.t.addLine(w.target, { type: "text", parent: a });
+    const b = w.t.addLine(w.target, { parent: group });
+    const c = w.t.addLine(w.target, { parent: a });
+    const top = w.t.addLine(w.target);
+    const l = await w.store.list(w.pair);
+    const p = (/** @type {string} */ g) => l.find((x) => x.guid === g)?.parentGuid;
+    assert.equal(p(b), a);
+    assert.equal(p(c), a);
+    assert.equal(p(a), null);
+    assert.equal(p(top), null);
+    assert.equal(l.find((x) => x.guid === a)?.recordGuid, w.target);
+  });
+
+  it("meta is parsed from the line's property; broken meta reads as none", async () => {
+    const w = await world();
+    const base = task({ title: "b" });
+    const ok = w.t.addLine(w.target, { props: { [META]: JSON.stringify({ v: 1, vikunjaId: 9, base }) } });
+    const bad = w.t.addLine(w.target, { props: { [META]: "{nope" } });
+    const wrong = w.t.addLine(w.target, { props: { [META]: JSON.stringify({ v: "1", vikunjaId: 9, base }) } });
+    const noBase = w.t.addLine(w.target, { props: { [META]: JSON.stringify({ v: 1, vikunjaId: 9 }) } });
+    assert.deepEqual((await row(w, ok)).meta, { v: 1, vikunjaId: 9, base });
+    for (const g of [bad, wrong, noBase]) assert.equal((await row(w, g)).meta, null);
+  });
+
+  it("meta is read from freshly fetched lines: a later write shows, an earlier snapshot does not", async () => {
+    const w = await world();
+    const t = task();
+    const guid = await w.store.create(w.pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+    const snapshot = (await w.t.data.getLineItem(guid));
+    assert.equal((await row(w, guid)).meta.vikunjaId, 1);
+    await w.store.setMeta(guid, { v: 1, vikunjaId: 2, base: t });
+    assert.equal(JSON.parse(snapshot.props[META]).vikunjaId, 1, "the stand-in keeps the recorded stale-object behaviour");
+    assert.equal((await row(w, guid)).meta.vikunjaId, 2);
+    await w.store.setMeta(guid, { v: 1, vikunjaId: 3, base: t });
+    assert.equal((await row(w, guid)).meta.vikunjaId, 3);
+  });
+
+  it("scope: other collections, log records and the reserved lines are not listed; other records of the collection are", async () => {
+    const w = await world();
+    const mine = w.t.addLine(w.target);
+    const other = w.t.addRecord("C1");
+    const inOther = w.t.addLine(other);
+    const foreign = w.t.addLine(w.t.addRecord("C2"));
+    const inLog = w.t.addLine(w.conflicts);
+    const inTomb = w.t.addLine(w.tombstones);
+    const strayLog = w.t.addRecord("C1");
+    w.t.claim(strayLog, "tombstones", 99);
+    const inStray = w.t.addLine(strayLog);
+    const guids = (await w.store.list(w.pair)).map((l) => l.guid);
+    assert.deepEqual(guids.sort(), [mine, inOther].sort());
+    for (const g of [foreign, inLog, inTomb, inStray]) assert.ok(!guids.includes(g));
+  });
+});
+
+describe("Thymer adapter: update", () => {
+  it("a title change rewrites only the title segments; dates, hashtags and reserved tags stay", async () => {
+    const w = await world();
+    const when = day(2026, 3, 1);
+    const g = w.t.addLine(w.target, { segments: [tx("Pay "), seg("bold", "rent"), tx(" "), when, tx(" "), tag("#home"), tag("#vikunja-moved")] });
+    assert.equal(await w.store.update(g, { title: "Pay landlord" }, await cur(w, g)), "done");
+    assert.deepEqual(segs(w, g), [tx("Pay landlord "), when, tx(" "), tag("#home"), tag("#vikunja-moved")]);
+  });
+
+  it("a title change on a line with no title segment puts the title first", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tag("#x")] });
+    await w.store.update(g, { title: "A" }, await cur(w, g));
+    assert.deepEqual(segs(w, g), [tx("A "), tag("#x")]);
+  });
+
+  it("only changed fields are written: a description change leaves the line's segments and status alone", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A "), seg("bold", "b"), tag("#x")], status: "started" });
+    const before = structuredClone(segs(w, g));
+    w.t.reset();
+    assert.equal(await w.store.update(g, { description: "n" }, await cur(w, g)), "done");
+    assert.deepEqual(segs(w, g), before);
+    assert.deepEqual(writesTo(w, g), []);
+    assert.equal(w.t.raw(g).status, "started");
+  });
+
+  it("a due date replaces the datetime segment, is appended when none exists, and is removed on null", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A"), tag("#x")] });
+    await w.store.update(g, { due: "2026-04-02" }, await cur(w, g));
+    assert.deepEqual(segs(w, g), [tx("A"), tag("#x"), tx(" "), day(2026, 4, 2)]);
+    assert.equal((await cur(w, g)).due, "2026-04-02");
+    await w.store.update(g, { due: "2026-05-03" }, await cur(w, g));
+    assert.deepEqual(segs(w, g), [tx("A"), tag("#x"), tx(" "), day(2026, 5, 3)]);
+    await w.store.update(g, { due: null }, await cur(w, g));
+    assert.deepEqual(segs(w, g), [tx("A"), tag("#x")]);
+  });
+
+  it("start and due together are written as a range, with a time as local time", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    await w.store.update(g, { start: "2026-03-01", due: "2026-03-05" }, await cur(w, g));
+    const t = await cur(w, g);
+    assert.equal(t.start, "2026-03-01");
+    assert.equal(t.due, "2026-03-05");
+    const iso = new Date(2026, 5, 7, 8, 9, 10).toISOString().replace(".000Z", "Z");
+    await w.store.update(g, { start: null, due: iso }, t);
+    const u = await cur(w, g);
+    assert.equal(u.due, iso);
+    assert.equal(u.start, null);
+  });
+
+  it("labels: removed tags go, new tags are appended, reserved and init tags stay", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A"), tx(" "), tag("#old"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate"), tag("#vs-init-3")] });
+    await w.store.update(g, { labels: ["keep", "new"] }, await cur(w, g));
+    assert.deepEqual(segs(w, g), [tx("A"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate"), tag("#vs-init-3"), tx(" "), tag("#new")]);
+    const l = await row(w, g);
+    assert.deepEqual(l.task.labels, ["keep", "new"]);
+    assert.deepEqual(l.reserved, ["moved", "duplicate"]);
+    assert.equal(l.initTag, 3);
+  });
+
+  it("status: done sets done; not done sets none; another local status is kept", async () => {
+    const w = await world();
+    const a = w.t.addLine(w.target);
+    await w.store.update(a, { done: true }, await cur(w, a));
+    assert.equal(w.t.raw(a).status, "done");
+    await w.store.update(a, { done: false }, await cur(w, a));
+    assert.equal(w.t.raw(a).status, "none");
+    const b = w.t.addLine(w.target, { status: "canceled" });
+    await w.store.update(b, { done: false }, await cur(w, b));
+    assert.equal(w.t.raw(b).status, "none");
+    const c = w.t.addLine(w.target, { status: "started" });
+    w.t.reset();
+    assert.equal(await w.store.update(c, { done: false }, await cur(w, c)), "done");
+    assert.equal(w.t.raw(c).status, "started");
+    assert.ok(!writesTo(w, c).includes("setTaskStatus"));
+    const d = w.t.addLine(w.target, { status: "important" });
+    await w.store.update(d, { done: true }, await cur(w, d));
+    assert.equal(w.t.raw(d).status, "done");
+  });
+
+  it("description: changed lines are rewritten, new ones are appended, extra ones are deleted; other children stay", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    const n1 = w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("one")] });
+    const n2 = w.t.addLine(w.target, { type: "text", parent: g, segments: [seg("bold", "two")] });
+    const sub = w.t.addLine(w.target, { parent: g, segments: [tx("sub task")] });
+    const img = w.t.addLine(w.target, { type: "image", parent: g, segments: [] });
+    w.t.reset();
+    assert.equal(await w.store.update(g, { description: "one\nTWO\nthree" }, await cur(w, g)), "done");
+    assert.deepEqual(writesTo(w, n1), [], "an unchanged line is not written");
+    assert.deepEqual(segs(w, n2), [tx("TWO")]);
+    assert.equal((await cur(w, g)).description, "one\nTWO\nthree");
+    const kids = w.t.kids(w.target, g);
+    assert.ok(kids.includes(sub) && kids.includes(img));
+    assert.equal(kids.length, 5);
+    await w.store.update(g, { description: "one" }, await cur(w, g));
+    assert.equal((await cur(w, g)).description, "one");
+    await w.store.update(g, { description: "" }, await cur(w, g));
+    assert.equal((await cur(w, g)).description, "");
+    assert.deepEqual(w.t.kids(w.target, g), [sub, img]);
+    assert.deepEqual(w.t.deletes.filter((d) => d.hadChildren), []);
+  });
+
+  it("reparenting: under a task line, back to the top level; the GUID survives", async () => {
+    const w = await world();
+    const p = w.t.addLine(w.target);
+    const first = w.t.addLine(w.target, { parent: p });
+    const g = w.t.addLine(w.target);
+    const last = w.t.addLine(w.target);
+    assert.equal(await w.store.update(g, {}, await cur(w, g), p), "done");
+    assert.deepEqual(w.t.kids(w.target, p), [first, g]);
+    assert.equal((await row(w, g)).parentGuid, p);
+    assert.equal(await w.store.update(g, {}, await cur(w, g), null), "done");
+    assert.deepEqual(w.top(), [p, last, g]);
+    assert.equal((await row(w, g)).parentGuid, null);
+    w.t.reset();
+    await w.store.update(g, { title: "x" }, await cur(w, g));
+    assert.ok(!writesTo(w, g).includes("move"), "no parent argument, no move");
+  });
+
+  it("stale: a changed line, a missing line and a line that lost its task status", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const seen = await cur(w, g);
+    w.t.raw(g).segments = [tx("A edited")];
+    w.t.reset();
+    assert.equal(await w.store.update(g, { title: "B" }, seen), "stale");
+    assert.deepEqual(w.t.calls, []);
+    assert.equal(await w.store.update("nope", { title: "B" }, seen), "stale");
+    const plain = w.t.addLine(w.target, { type: "text" });
+    assert.equal(await w.store.update(plain, { title: "B" }, seen), "stale");
+    const d = w.t.addLine(w.target, { segments: [tx("D")], status: "done" });
+    const dSeen = await cur(w, d);
+    w.t.raw(d).status = "none";
+    assert.equal(await w.store.update(d, { title: "E" }, dSeen), "stale");
+  });
+
+  it("a null or false setter result is a StoreError", async () => {
+    const cases = /** @type {Array<[string, any, Partial<Task>, string | null | undefined]>} */ ([
+      ["setSegments", false, { title: "B" }, undefined],
+      ["setTaskStatus", null, { done: true }, undefined],
+      ["createLineItem", null, { description: "note\nmore" }, undefined],
+      ["delete", false, { description: "" }, undefined],
+      ["move", null, {}, null],
+    ]);
+    for (const [op, value, changed, parent] of cases) {
+      const w = await world();
+      const g = w.t.addLine(w.target, { segments: [tx("A")] });
+      const p = w.t.addLine(w.target);
+      w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("note")] });
+      const kid = w.t.addLine(w.target, { parent: p });
+      const line = op === "move" ? kid : g;
+      const seen = await cur(w, line);
+      w.t.inject(op, value);
+      await assert.rejects(w.store.update(line, changed, seen, parent), (/** @type {any} */ e) => isStore(e) && e.op === "update", op);
+    }
+  });
+
+  it("an exception from the SDK becomes a StoreError", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const seen = await cur(w, g);
+    w.t.inject("setSegments", new Error("boom"));
+    await assert.rejects(w.store.update(g, { title: "B" }, seen), (/** @type {any} */ e) => isStore(e) && /boom/.test(e.message));
+  });
+});
+
+describe("Thymer adapter: create", () => {
+  it("the meta is set in the creating call, not afterwards", async () => {
+    const w = await world();
+    const t = task({ title: "A" });
+    w.t.reset();
+    const guid = await w.store.create(w.pair, t, { v: 1, vikunjaId: 7, base: t }, null);
+    assert.equal(w.t.created.length, 1);
+    assert.equal(w.t.created[0]?.type, "task");
+    assert.deepEqual(JSON.parse(w.t.created[0]?.props[META]), { v: 1, vikunjaId: 7, base: t });
+    assert.ok(!w.t.calls.some((c) => c.op === "setMetaProperty"));
+    assert.equal(w.t.raw(guid).status, "none");
+  });
+
+  it("title, due, start, labels, done and the description round-trip through list", async () => {
+    const w = await world();
+    const t = task({ title: "Pay rent", start: "2026-03-01", due: "2026-03-05", labels: ["home", "a/b"], done: true, description: "x\ny" });
+    const guid = await w.store.create(w.pair, t, { v: 1, vikunjaId: 7, base: { ...t, description: "" } }, null);
+    const l = await row(w, guid);
+    assert.deepEqual(l.task, { ...t, labels: ["a/b", "home"] });
+    assert.equal(w.t.raw(guid).status, "done");
+    assert.equal(l.meta.vikunjaId, 7);
+    assert.equal(l.recordGuid, w.target);
+    assert.equal(w.t.kids(w.target, guid).length, 2);
+  });
+
+  it("the line goes last in the target record; under a parent it goes last under that parent in the parent's record", async () => {
+    const w = await world();
+    const t = task();
+    const first = w.t.addLine(w.target);
+    const g = await w.store.create(w.pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+    assert.deepEqual(w.top(), [first, g]);
+    const otherRec = w.t.addRecord("C1");
+    const p = w.t.addLine(otherRec);
+    const c1 = w.t.addLine(otherRec, { parent: p });
+    const c2 = await w.store.create(w.pair, t, { v: 1, vikunjaId: 2, base: t }, p);
+    assert.deepEqual(w.t.kids(otherRec, p), [c1, c2]);
+    assert.equal((await row(w, c2)).parentGuid, p);
+  });
+
+  it("a given record is used when it belongs to the collection and is no log record; otherwise the target", async () => {
+    const w = await world();
+    const t = task();
+    const meta = { v: 1, vikunjaId: 1, base: t };
+    const other = w.t.addRecord("C1");
+    assert.equal((await row(w, await w.store.create(w.pair, t, meta, null, other))).recordGuid, other);
+    for (const bad of [w.t.addRecord("C2"), w.conflicts, w.tombstones, "nope", null]) {
+      assert.equal((await row(w, await w.store.create(w.pair, t, meta, null, bad))).recordGuid, w.target);
+    }
+  });
+
+  it("no target record, a missing parent or a failed create call is a StoreError", async () => {
+    const t = task();
+    const meta = { v: 1, vikunjaId: 1, base: t };
+    const none = await world({ noTarget: true });
+    await assert.rejects(none.store.create(none.pair, t, meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+    const w = await world();
+    await assert.rejects(w.store.create(w.pair, t, meta, "missing"), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+    w.t.inject("createLineItem", null);
+    await assert.rejects(w.store.create(w.pair, t, meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+    w.t.inject("createLineItem", undefined);
+    w.t.inject("setTaskStatus", false);
+    await assert.rejects(w.store.create(w.pair, task({ done: true }), meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+  });
+});
+
+describe("Thymer adapter: setMeta and park", () => {
+  it("setMeta writes the JSON, null clears it, and the temporary init tag goes", async () => {
+    const w = await world();
+    const t = task();
+    const g = w.t.addLine(w.target, { segments: [tx("A "), tag("#vs-init-5"), tag("#x")] });
+    await w.store.setMeta(g, { v: 1, vikunjaId: 5, base: t });
+    assert.deepEqual(JSON.parse(w.t.raw(g).props[META]), { v: 1, vikunjaId: 5, base: t });
+    assert.deepEqual(segs(w, g), [tx("A "), tag("#x")]);
+    assert.equal((await row(w, g)).initTag, null);
+    await w.store.setMeta(g, null);
+    assert.equal(w.t.raw(g).props[META], undefined);
+    await assert.rejects(w.store.setMeta("missing", null), (/** @type {any} */ e) => isStore(e) && e.op === "setMeta");
+    w.t.inject("setMetaProperty", false);
+    await assert.rejects(w.store.setMeta(g, { v: 1, vikunjaId: 5, base: t }), (/** @type {any} */ e) => isStore(e));
+  });
+
+  it("park adds the reserved tag once and clears the meta; null removes reserved tags and keeps the rest", async () => {
+    const w = await world();
+    const t = task();
+    const g = w.t.addLine(w.target, { segments: [tx("A "), tag("#x")], props: { [META]: JSON.stringify({ v: 1, vikunjaId: 1, base: t }) } });
+    await w.store.park(g, "moved");
+    await w.store.park(g, "moved");
+    assert.deepEqual(segs(w, g), [tx("A "), tag("#x"), tx(" "), tag("#vikunja-moved")]);
+    assert.equal(w.t.raw(g).props[META], undefined);
+    await w.store.park(g, "deleted");
+    assert.deepEqual((await row(w, g)).reserved.sort(), ["deleted", "moved"]);
+    await w.store.park(g, null);
+    assert.deepEqual(segs(w, g), [tx("A "), tag("#x")]);
+    assert.deepEqual((await row(w, g)).reserved, []);
+    await assert.rejects(w.store.park("missing", "deleted"), (/** @type {any} */ e) => isStore(e) && e.op === "park");
+    w.t.inject("setSegments", false);
+    await assert.rejects(w.store.park(g, "duplicate"), (/** @type {any} */ e) => isStore(e));
+  });
+});
+
+describe("Thymer adapter: remove", () => {
+  it("child task lines move up one level in order, leaf note lines are deleted, then the line is deleted", async () => {
+    const w = await world();
+    const top = w.t.addLine(w.target);
+    const g = w.t.addLine(w.target, { parent: top });
+    const after = w.t.addLine(w.target, { parent: top });
+    const c1 = w.t.addLine(w.target, { parent: g });
+    const note = w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("note")] });
+    const c2 = w.t.addLine(w.target, { parent: g });
+    await w.store.remove(g);
+    assert.deepEqual(w.t.kids(w.target, top), [c1, c2, after]);
+    assert.equal(w.t.raw(c1).parent, top);
+    assert.equal(w.t.raw(note), undefined);
+    assert.equal(w.t.raw(g), undefined);
+    assert.deepEqual(w.t.deletes.map((d) => d.guid).sort(), [g, note].sort());
+    assert.equal(await w.store.locate(w.pair, g), "gone");
+  });
+
+  it("at the top level the children become top-level lines right after the removed line", async () => {
+    const w = await world();
+    const a = w.t.addLine(w.target);
+    const g = w.t.addLine(w.target);
+    const z = w.t.addLine(w.target);
+    const c = w.t.addLine(w.target, { parent: g });
+    await w.store.remove(g);
+    assert.deepEqual(w.top(), [a, c, z]);
+    assert.equal((await row(w, c)).parentGuid, null);
+  });
+
+  it("a non-task child with its own children, or a non-text leaf, is moved up, never deleted", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    const group = w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("group")] });
+    const deep = w.t.addLine(w.target, { type: "text", parent: group, segments: [tx("deep")] });
+    const img = w.t.addLine(w.target, { type: "image", parent: g, segments: [] });
+    await w.store.remove(g);
+    assert.deepEqual(w.top(), [group, img]);
+    assert.deepEqual(w.t.kids(w.target, group), [deep]);
+    assert.deepEqual(w.t.deletes.map((d) => d.guid), [g]);
+  });
+
+  it("a line never gets delete() while it has children, even when a child appears during the removal", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    const c = w.t.addLine(w.target, { parent: g });
+    w.t.hooks.afterMove = () => { w.t.addLine(w.target, { parent: g, segments: [tx("late")] }); };
+    await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
+    assert.deepEqual(w.t.deletes.filter((d) => d.hadChildren), []);
+    assert.ok(w.t.raw(g));
+    assert.equal(w.t.raw(c).parent, null);
+  });
+
+  it("a missing line, a failed move and a failed delete are StoreErrors", async () => {
+    const w = await world();
+    await assert.rejects(w.store.remove("missing"), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
+    const g = w.t.addLine(w.target);
+    w.t.addLine(w.target, { parent: g });
+    w.t.inject("move", null);
+    await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
+    assert.deepEqual(w.t.deletes, []);
+    w.t.inject("move", undefined);
+    w.t.inject("delete", false);
+    await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
+  });
+});
+
+describe("Thymer adapter: records, locate, lease", () => {
+  it("ensureRecords creates the missing log records, the target only on request, and nothing twice", async () => {
+    const w = await world({ noTarget: true });
+    assert.deepEqual((await w.store.roles(w.pair)).target, []);
+    assert.equal((await w.store.roles(w.pair)).conflicts.length, 1);
+    assert.equal((await w.store.roles(w.pair)).tombstones.length, 1);
+    const r = await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" });
+    assert.equal(r.target.length, 1);
+    const again = await w.store.ensureRecords(w.pair, { createTarget: "other" });
+    assert.deepEqual(again, r);
+    const names = await Promise.all([r.target[0], r.conflicts[0], r.tombstones[0]].map(async (g) => w.t.data.getRecord(/** @type {string} */ (g)).getName()));
+    assert.deepEqual(names, ["Vikunja: P", "Vikunja sync: conflicts", "Vikunja sync: tombstones"]);
+    const other = { ...w.pair, collectionGuid: "C2", projectId: 2 };
+    assert.deepEqual((await w.store.roles(other)).target, []);
+  });
+
+  it("roles lists every claim, lowest GUID first, for this project only; findRole returns the lowest", async () => {
+    const w = await world();
+    const extra = w.t.addRecord("C1");
+    w.t.claim(extra, "conflicts");
+    const foreign = w.t.addRecord("C1");
+    w.t.claim(foreign, "conflicts", 99);
+    const roles = await w.store.roles(w.pair);
+    assert.deepEqual(roles.conflicts, [w.conflicts, extra].sort());
+    const data = /** @type {any} */ (w.t.data);
+    assert.equal(await findRole(data, w.pair, "conflicts"), roles.conflicts[0]);
+    assert.equal(await findRole(data, w.pair, "target"), w.target);
+    assert.equal(await findRole(data, { ...w.pair, projectId: 5 }, "target"), null);
+  });
+
+  it("ensureRecords with a missing record or collection is a StoreError", async () => {
+    const w = await world({ noTarget: true });
+    const ghost = { ...w.pair, collectionGuid: "nope" };
+    await assert.rejects(w.store.ensureRecords(ghost, {}), (/** @type {any} */ e) => isStore(e));
+    await assert.rejects(w.store.list(ghost), (/** @type {any} */ e) => isStore(e));
+    const none = await world({ noTarget: true });
+    none.t.inject("createRecord", null);
+    await assert.rejects(none.store.ensureRecords(none.pair, { createTarget: "x" }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords");
+  });
+
+  it("locate: in-scope, elsewhere (other collection, log record) and gone", async () => {
+    const w = await world();
+    const mine = w.t.addLine(w.target);
+    const other = w.t.addLine(w.t.addRecord("C1"));
+    const foreign = w.t.addLine(w.t.addRecord("C2"));
+    const inLog = w.t.addLine(w.conflicts);
+    assert.equal(await w.store.locate(w.pair, mine), "in-scope");
+    assert.equal(await w.store.locate(w.pair, other), "in-scope");
+    assert.equal(await w.store.locate(w.pair, foreign), "elsewhere");
+    assert.equal(await w.store.locate(w.pair, inLog), "elsewhere");
+    assert.equal(await w.store.locate(w.pair, "nope"), "gone");
+  });
+
+  it("the lease lives on the target record's reserved line and is read fresh", async () => {
+    const w = await world();
+    assert.equal(await w.store.lease(w.pair), null);
+    await w.store.setLease(w.pair, { instance: "A", until: 5 });
+    assert.deepEqual(await w.store.lease(w.pair), { instance: "A", until: 5 });
+    const held = w.t.kids(w.target).map((g) => w.t.raw(g)).filter((r) => r.props[LEASE]);
+    assert.equal(held.length, 1);
+    assert.ok(held[0]?.props[ROLE]);
+    await w.store.setLease(w.pair, { instance: "B", until: 9 });
+    assert.deepEqual(await w.store.lease(w.pair), { instance: "B", until: 9 });
+    held[0].props[LEASE] = "{nope";
+    assert.equal(await w.store.lease(w.pair), null);
+    await w.store.setLease(w.pair, null);
+    assert.equal(await w.store.lease(w.pair), null);
+    assert.equal(held[0]?.props[LEASE], undefined);
+  });
+
+  it("without a target record: lease is null and setLease is a StoreError", async () => {
+    const w = await world({ noTarget: true });
+    assert.equal(await w.store.lease(w.pair), null);
+    await assert.rejects(w.store.setLease(w.pair, { instance: "A", until: 1 }), (/** @type {any} */ e) => isStore(e) && e.op === "setLease");
+  });
+});
+
+describe("Thymer adapter: logs", () => {
+  const conflict = { guid: "g1", vikunjaId: 3, field: /** @type {const} */ ("title"), local: "mine", remote: "theirs" };
+  const tomb = { guid: "g2", vikunjaId: 4, side: /** @type {const} */ ("thymer"), recordGuid: "r1", at: 7, reason: /** @type {const} */ ("deleted"), survivor: task({ title: "S" }), base: null, mode: /** @type {const} */ ("flag") };
+
+  it("a conflict is a line in the conflict record with the two values as task lines; ticks map to picked", async () => {
+    const w = await world();
+    const id = await w.store.log(w.pair, "conflict", conflict);
+    const [local, remote] = w.t.kids(w.conflicts, id);
+    assert.equal(w.t.kids(w.conflicts, id).length, 2);
+    assert.ok(w.t.raw(/** @type {string} */ (local)).type === "task");
+    const pick = async () => (await w.store.readLog(w.pair, "conflict"))[0];
+    assert.deepEqual(await pick(), { id, entry: conflict, picked: null });
+    w.t.raw(/** @type {string} */ (local)).status = "done";
+    assert.equal((await pick())?.picked, "local");
+    w.t.raw(/** @type {string} */ (remote)).status = "done";
+    assert.equal((await pick())?.picked, "both");
+    w.t.raw(/** @type {string} */ (local)).status = "none";
+    assert.equal((await pick())?.picked, "remote");
+    assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), []);
+  });
+
+  it("history lines share the conflict record and never read as conflicts; entries keep their order", async () => {
+    const w = await world();
+    const a = await w.store.log(w.pair, "history", conflict);
+    const b = await w.store.log(w.pair, "conflict", conflict);
+    const c = await w.store.log(w.pair, "history", { ...conflict, field: "due" });
+    assert.deepEqual((await w.store.readLog(w.pair, "history")).map((r) => r.id), [a, c]);
+    assert.deepEqual((await w.store.readLog(w.pair, "conflict")).map((r) => r.id), [b]);
+    assert.equal((await w.store.readLog(w.pair, "history"))[0]?.picked, null);
+    assert.deepEqual(w.t.kids(w.conflicts).filter((g) => w.t.raw(g).props["davdittrich.vikunja-sync.entry"]), [a, b, c]);
+  });
+
+  it("a tombstone is a task line in the tombstone record; its tick is picked", async () => {
+    const w = await world();
+    const id = await w.store.log(w.pair, "tombstone", tomb);
+    assert.equal(w.t.raw(id).rec, w.tombstones);
+    assert.deepEqual((await w.store.readLog(w.pair, "tombstone"))[0], { id, entry: tomb, picked: false });
+    w.t.raw(id).status = "done";
+    assert.equal((await w.store.readLog(w.pair, "tombstone"))[0]?.picked, true);
+  });
+
+  it("log entries are never listed as tasks", async () => {
+    const w = await world();
+    await w.store.log(w.pair, "conflict", conflict);
+    await w.store.log(w.pair, "tombstone", tomb);
+    assert.deepEqual(await w.store.list(w.pair), []);
+  });
+
+  it("dropLog deletes children first and never a line with children; an unknown id is ignored", async () => {
+    const w = await world();
+    const id = await w.store.log(w.pair, "conflict", conflict);
+    const kids = w.t.kids(w.conflicts, id);
+    await w.store.dropLog(w.pair, "conflict", "nope");
+    assert.equal(w.t.deletes.length, 0);
+    await w.store.dropLog(w.pair, "conflict", id);
+    assert.deepEqual(w.t.deletes.map((d) => d.guid).slice(0, -1).sort(), [...kids].sort());
+    assert.equal(w.t.deletes.at(-1)?.guid, id);
+    assert.deepEqual(w.t.deletes.filter((d) => d.hadChildren), []);
+    assert.deepEqual(await w.store.readLog(w.pair, "conflict"), []);
+  });
+
+  it("log without its record is a StoreError; readLog without it is empty", async () => {
+    const w = await world();
+    const bare = fakeSdk();
+    bare.addCollection("C1");
+    const store = createTaskStore(/** @type {any} */ (bare.sdk));
+    await assert.rejects(store.log(w.pair, "conflict", conflict), (/** @type {any} */ e) => isStore(e) && e.op === "log");
+    assert.deepEqual(await store.readLog(w.pair, "conflict"), []);
+    w.t.inject("createLineItem", null);
+    await assert.rejects(w.store.log(w.pair, "tombstone", tomb), (/** @type {any} */ e) => isStore(e) && e.op === "log");
+  });
+});
+
+storeContract("Thymer adapter over the SDK stand-in", async () => {
+  const w = await world();
+  return { store: w.store, pair: w.pair };
+});
