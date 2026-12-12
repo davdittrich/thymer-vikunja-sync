@@ -632,7 +632,7 @@ device, copy and paste, undo, or mobile run was possible.
 
 | Q | Result | Observed | Rule it fixes |
 | --- | --- | --- | --- |
-| Q1 | web: untested; desktop: untested; iOS: untested; Android: untested | Node (headless, no CORS test): pass (`/info` 200, authenticated list 200). The desktop run was Thymer-only, so no request left the app for Vikunja. Nothing was run in a browser, on iOS or on Android | Platform rows stay untested until run on web, desktop, iOS, Android |
+| Q1 | web: pass; desktop: pass; iOS: untested; Android: untested | Node (headless, no CORS test): pass (`/info` 200, authenticated list 200). Live run 2026-12-12: the web app first showed a CORS error naming the origin `https://davdittrich.thymer.com`; after the server allowed that origin, Test connection said "Connection ok (Vikunja v2.8.0)" in the web app and in the desktop app (user report, bj6.7). Nothing was run on iOS or on Android | iOS and Android stay untested until run there |
 | Q5 | pass (behavior recorded) | A title-only update reset `priority`, `description` and `due_date` | Always send the full task |
 | Q6 | pass | Last-line token survived the web editor; the hidden comment did not | Marker form: last-line token (then label) |
 | Q7 | pass, one gap | List with `GET /api/v1/tasks?filter=project = <id>`: 58 of 58 tasks, 50 per page. The view listing hid the 10 done tasks. `/tasks/all` returned 400. No field differences from `GET`. Sort by `updated`, `updated >=` and the composite tie filter worked. The tie group had only 4 tasks (bulk call skipped), so the same-second case with many ties is untested. `updated` has second precision and a UTC offset. A moved task `GET`s as `elsewhere`; a deleted task answers 404 | Use the `/tasks?filter` endpoint, page size 50; read ties in full until the large tie group is tested |
@@ -932,8 +932,8 @@ Validation uses the ranges above. Constants, all in `src/engine.js`:
 | `davdittrich.vikunja-sync.lastFull.<pairId>` | `localStorage` | epoch ms |
 | `davdittrich.vikunja-sync.diag` | `localStorage` | diagnostics temporary IDs |
 | `davdittrich.vikunja-sync` | line meta | `Meta` JSON |
-| `davdittrich.vikunja-sync.role` | record meta *(unverified: Q2)* | `{ role, projectId }`, role one of `target`, `conflicts`, `tombstones` |
-| `davdittrich.vikunja-sync.lease` | target record meta *(unverified: Q2)* | `{ instance, until }` |
+| `davdittrich.vikunja-sync.role` | meta of the reserved first line of the record (Q2: records take no meta) | `{ role, projectId }`, role one of `target`, `conflicts`, `tombstones` |
+| `davdittrich.vikunja-sync.lease` | meta of the reserved first line of the target record | `{ instance, until }` |
 | `davdittrich.vikunja-sync.entry` | log line meta | `ConflictEntry`, history entry or `TombstoneEntry` JSON |
 
 Fallback if records take no meta (Q2): a reserved first line in the record
@@ -952,28 +952,39 @@ RemoteTask = { id, projectId, updated: string, task: Task,
                markerGuid: string | null, reserved: ReservedKind[] }
 Meta       = { v: 1, vikunjaId: number, base: Task }
 Expect     = { local: Task, remote: Task }
-Cache      = { knownLinks: Map<string, number>, watermark: string | null,
+Cache      = { knownLinks: Map<string, number>,
+               knownRecords: Map<string, string>,   // guid → record GUID
+               watermark: string | null,
                onePage: boolean, parkedRemote: Map<number, RemoteTask> }
 RemoteError= { class: "network" | "auth" | "rate" | "server" | "missing",
                status?: number, message: string }
 StoreError = { class: "store", op: string, message: string }
 PlannedWrite = { op: "create" | "update" | "park" | "unpark" | "delete" |
                  "link" | "restore" | "resolve", side: "thymer" | "vikunja",
-                 ref: string | number, changed?: Partial<Task>, expect?: Expect }
+                 ref: string | number, changed?: Partial<Task>, expect?: Expect,
+                 title?: string }   // parks and deletions: the breaker prompt names the task
+Lease      = { instance: string, until: number }
+Roles      = { target: string[], conflicts: string[], tombstones: string[] }
+                                       // record GUIDs per role, lowest first
 
 TaskStore (src/thymer.js; fake in test/fakes.js)
   list(pair)                    → LocalTask[]       scope minus log records
   locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
-  create(pair, task, meta, parentGuid | null) → guid
+  create(pair, task, meta, parentGuid | null, recordGuid?: string | null) → guid
+                                                     restores pass the original record
   update(guid, changed: Partial<Task>, expect: Task, parentGuid?) → "done" | "stale"
   setMeta(guid, meta | null)
   park(guid, kind: ReservedKind | null)             null un-parks
   remove(guid)                                       children moved up first
-  lease(pair)                   → { instance, until } | null
+  lease(pair)                   → Lease | null      a property of the target record's reserved line
   setLease(pair, lease | null)
   log(pair, kind: "conflict" | "history" | "tombstone", entry) → entryId
   readLog(pair, kind)           → [{ id, entry, picked }]
   dropLog(pair, kind, id)                            children first
+  roles(pair)                   → Roles
+  ensureRecords(pair, { createTarget?: string, adoptTarget?: string }?) → Roles
+                                creates a missing log record; creates or adopts the target
+                                record only when asked
 
 TaskRemote (src/vikunja.js; fake in test/fakes.js)
   check()                       → { result: "ok" | RemoteError["class"] | "insecure",
@@ -993,19 +1004,25 @@ TaskRemote (src/vikunja.js; fake in test/fakes.js)
 engine.normalize(raw: Task) → Task
 engine.sync(pair, deps, opts) → Report
   deps = { store, remote, cache, instance: string, now: () => number,
-           config, authBaseUrl: string }
+           config, authBaseUrl: string,
+           sleep?: (ms) => Promise<void> }     // lease confirmation wait; default: a timer
   opts = { mode: "dry" | "apply", kind: "full" | "incremental",
            allowInitialMatch: boolean, confirmBreaker: boolean,
            confirmedPlan?: PlannedWrite[] }   // first run: must match the plan
 engine.audit(pair, deps) → AuditReport               list and join only
+engine.configProblem(config, authBaseUrl) → string | null
+                                    the validation rules below; the settings dialog
+                                    calls it too
 
 Report      = { kind, mode, durationMs, counts: { created, updated, linked,
                 adopted, parked, deleted, restored, repaired, conflicts,
                 skipped, stale }, plan?: PlannedWrite[],
                 breaker?: PlannedWrite[], conflicts: ConflictEntry[],
                 errors: (RemoteError | StoreError)[],
+                cycles: number,           // lines and tasks on a parent cycle: a warning
                 halted?: "config" | "lease" | "breaker" | "error" | "inactive" |
                          "target-missing" | "plan-changed",
+                reason?: string,          // short text of a "config" halt
                 watermark?: string }       // only after a run without errors
 AuditReport = { linkedPairs, localCount, remoteCount, doubleClaims: string[],
                 unlinked: string[], parked: { local: number, remote: number },
@@ -1046,7 +1063,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 
         | Command | `kind` | `mode` | Other |
         | --- | --- | --- | --- |
-        | Sync now | full | apply | `confirmBreaker` after the user confirms a breaker list |
+        | Sync now | full | apply | `confirmedPlan` (the plan of the breaker halt) after the user confirms the list; a plan that grew meanwhile halts as `plan-changed` |
         | Dry run | full | dry | — |
         | Activate pair | full | dry, then apply | asks for the target record, creates the log records; `allowInitialMatch: true` and `confirmedPlan`; sets `active` after success |
         | Audit | — | — | `engine.audit` |
@@ -1110,11 +1127,12 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 
 *   **Type / Scope**: The sync core; no SDK, no `fetch`.
 *   **Proposed Changes**:
-    *   Exports `normalize`, `sync`, `audit`, the types and the constants.
+    *   Exports `normalize`, `sync`, `audit`, `configProblem`, the types and the constants.
         `normalize`: trims; collapses inner whitespace in titles; `\r\n` →
         `\n`; dates to `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`; labels
         lower-cased, deduplicated, sorted by code point.
-    *   Validation before any request: unique `collectionGuid` and
+    *   Validation before any request (`configProblem(config, authBaseUrl)`;
+        a failure sets `halted: "config"` and `reason`): unique `collectionGuid` and
         `projectId`; values in range; `config.baseUrl` equal to
         `authBaseUrl`; any `Meta.v` above 1 → `halted: "config"`. Unparsable
         meta counts as lost. An inactive pair without `allowInitialMatch` →
@@ -1135,7 +1153,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         children; a child whose parent cannot be restored goes to the top.
     *   End of a full run: tombstones beyond `TOMBSTONE_KEEP` and history
         beyond `HISTORY_KEEP` are dropped, oldest first.
-    *   Records: a missing log record is recreated empty; a missing target
+    *   Records: `store.roles` runs first. A missing log record is recreated
+        empty by `store.ensureRecords` in `apply` runs; a missing target
         record returns `halted: "target-missing"`. A first run with
         `confirmedPlan` returns `halted: "plan-changed"` with the new plan if
         its recomputed plan differs. The lease claim waits
@@ -1146,8 +1165,9 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 
 *   **Type / Scope**: Task remote; the only `fetch` caller.
 *   **Proposed Changes**:
-    *   **Transport.** `createRemote({ baseUrl, token, fetch, origin })`,
-        built once per run; it throws `insecure` for an address that is
+    *   **Transport.** `createRemote({ baseUrl, token, fetch, origin, sleep?, now?, random?,
+        timeoutMs? })` (the last four are test hooks with defaults), built once
+        per run; it throws `insecure` for an address that is
         neither `https://` nor loopback `http://`, before any request.
         Authenticated requests carry `Authorization: Bearer`; all carry
         `redirect: "error"` and `signal: AbortSignal.timeout(TIMEOUT_MS)`;
@@ -1215,7 +1235,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     | `setMeta` | `setMetaProperty("davdittrich.vikunja-sync", json)` |
     | `park` | `setSegments` adding or removing the reserved hashtag; `setMetaProperty(key, null)` |
     | `remove` | `move` each child task line up one level; `delete()` each leaf note line; `delete()` the line |
-    | `lease`, `setLease` | target record meta *(unverified: Q2)* |
+    | `lease`, `setLease` | `setMetaProperty("davdittrich.vikunja-sync.lease", json)` on the reserved first line of the target record (Q2: records take no meta) |
+    | `roles`, `ensureRecords` | scan of the collection's records for the role property of each reserved line; `createRecord`, then `createLineItem` for the reserved line with `davdittrich.vikunja-sync.role` |
     | `log`, `readLog`, `dropLog` | `createLineItem` and `getTaskStatus` in the log records; `delete()` children first *(unverified: Q2 for entry meta)* |
 
 #### 11. `./test/fakes.js` (Create)

@@ -25,6 +25,10 @@ q1=$(grep "^| Q1 | web:" "$DESIGN" || true)
 for p in web desktop iOS Android; do
   echo "$q1" | grep -q "$p: \(pass\|fail\|untested\)" && ok "Q1 $p recorded" || bad "Q1 $p not recorded"
 done
+# the platforms the README names as supported must have passed, not merely be recorded
+for p in web desktop; do
+  echo "$q1" | grep -q "$p: pass" && ok "Q1 $p passed" || bad "Q1 $p not pass"
+done
 grep -q '`TESTED_VERSION` | v[0-9]' "$DESIGN" && ok "TESTED_VERSION set" || bad "TESTED_VERSION not set"
 
 # 3. all child tasks are closed

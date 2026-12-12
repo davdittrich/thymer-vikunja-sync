@@ -109,10 +109,13 @@ var plugins = (() => {
   var isLoopback = /* @__PURE__ */ __name((host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]", "isLoopback");
   var inRange = /* @__PURE__ */ __name((n, lo, hi) => typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi, "inRange");
   function validate(pair, deps) {
-    const c = deps.config;
+    if (!deps.config.pairs.includes(pair)) return "pair is not in the configuration";
+    return configProblem(deps.config, deps.authBaseUrl);
+  }
+  __name(validate, "validate");
+  function configProblem(c, authBaseUrl) {
     if (!inRange(c.intervalMinutes, 1, 60)) return "intervalMinutes out of range";
     if (!inRange(c.fullMinutes, 15, 1440)) return "fullMinutes out of range";
-    if (!c.pairs.includes(pair)) return "pair is not in the configuration";
     const cols = /* @__PURE__ */ new Set();
     const projects = /* @__PURE__ */ new Set();
     const ids = /* @__PURE__ */ new Set();
@@ -126,7 +129,7 @@ var plugins = (() => {
       projects.add(p.projectId);
       ids.add(p.id);
     }
-    if (c.baseUrl !== deps.authBaseUrl) return "server address differs from the one the token is bound to";
+    if (c.baseUrl !== authBaseUrl) return "server address differs from the one the token is bound to";
     let u;
     try {
       u = new URL(c.baseUrl);
@@ -136,7 +139,7 @@ var plugins = (() => {
     if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback(u.hostname))) return "server address must be https, or http to loopback";
     return null;
   }
-  __name(validate, "validate");
+  __name(configProblem, "configProblem");
   function cycles(parentOf2) {
     const bad = /* @__PURE__ */ new Set();
     const done = /* @__PURE__ */ new Set();
@@ -463,9 +466,7 @@ var plugins = (() => {
     let retry = false;
     const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
     for (const r of j.parkedR) parkedRemote.set(r.id, r);
-    if (isComplete) {
-      for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
-    }
+    for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
     const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
     const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched")), (l) => keyOf(l.task));
     const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
@@ -543,6 +544,29 @@ var plugins = (() => {
     }
     const newRemoteIds = new Set(newRemote.map((r) => r.id));
     const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
+    const mergeOf = /* @__PURE__ */ __name((p) => {
+      const { l, r } = p;
+      const lpg = lpar(l);
+      const lp = lpg === null ? null : guidToId.get(lpg);
+      const rp0 = rpar(r);
+      const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
+      const Rv = { ...r.task, parent: rp };
+      const Lv = { ...l.task, parent: lp === void 0 ? rp : lp };
+      return { Lv, Rv, m: mergeFields(Lv, Rv, p.base) };
+    }, "mergeOf");
+    const merged = new Map(j.pairs.map((p) => [p, mergeOf(p)]));
+    const mergedParent = new Map(newRemote.map((r) => [r.id, rpar(r)]));
+    for (const [p, { m }] of merged) mergedParent.set(p.r.id, m.nb.parent ?? null);
+    const badM = cycles(mergedParent);
+    for (const id of badM) {
+      const guid = idToGuid.get(id);
+      if (!badR.has(id) && !(guid !== void 0 && badL.has(guid))) rep.cycles++;
+      badR.add(id);
+      if (guid !== void 0) badL.add(guid);
+    }
+    if (badM.size) {
+      for (const p of j.pairs) if (badM.has(p.r.id)) merged.set(p, mergeOf(p));
+    }
     const steps = [];
     const open = [];
     const rowsByGuid = groupBy(conflictRows, (row) => (
@@ -552,13 +576,10 @@ var plugins = (() => {
     const tomb = /* @__PURE__ */ __name((survivor, base, guid, vid, side, recordGuid, reason) => ({ guid, vikunjaId: vid, side, recordGuid, at: deps.now(), reason, survivor, base, mode: pair.deleteMode }), "tomb");
     for (const p of j.pairs) {
       const { l, r } = p;
-      const lpg = lpar(l);
-      const lp = lpg === null ? null : guidToId.get(lpg);
-      const rp0 = rpar(r);
-      const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
-      const Rv = { ...r.task, parent: rp };
-      const Lv = { ...l.task, parent: lp === void 0 ? rp : lp };
-      const m = mergeFields(Lv, Rv, p.base);
+      const { Lv, Rv, m } = (
+        /** @type {ReturnType<typeof mergeOf>} */
+        merged.get(p)
+      );
       const { toLocal, toRemote: toRemote2, nb } = m;
       const history = [];
       const fresh = [];
@@ -607,7 +628,6 @@ var plugins = (() => {
         stage: 50,
         writes,
         async run() {
-          for (const e of history) await store.log(pair, "history", e);
           if (has(toRemote2) || p.needMarker) {
             let res;
             try {
@@ -640,6 +660,7 @@ var plugins = (() => {
           }
           if (p.unparkL) await store.park(l.guid, null);
           if (p.unparkR) await remote.park(r.id, null);
+          for (const e of history) await store.log(pair, "history", e);
           if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
@@ -748,6 +769,7 @@ var plugins = (() => {
           } catch (err) {
             if (!(isTyped(err) && err.class === "missing")) throw err;
           }
+          if (cur && cur.projectId !== pair.projectId) cur = null;
         }
         if (cur && cur.markerGuid !== null) {
           op = "resolve";
@@ -826,7 +848,7 @@ var plugins = (() => {
       const del = kind === "gone" && pair.deleteMode === "delete";
       steps.push({
         stage: 70,
-        writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid }],
+        writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid, title: l.task.title }],
         async run() {
           if (kind === "moved") {
             await store.park(l.guid, "moved");
@@ -848,7 +870,7 @@ var plugins = (() => {
       const del = kind === "gone" && pair.deleteMode === "delete";
       steps.push({
         stage: 70,
-        writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id }],
+        writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id, title: r.task.title }],
         async run() {
           if (kind === "moved") {
             await remote.park(r.id, "moved");
@@ -871,7 +893,7 @@ var plugins = (() => {
       const line = localByGuid.get(d.guid);
       steps.push({
         stage: 70,
-        writes: [{ op: "delete", side: "vikunja", ref: d.loser.id }],
+        writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
         async run() {
           await store.log(pair, "tombstone", tomb(d.winner.task, line?.meta?.base ?? null, d.guid, d.loser.id, "vikunja", line?.recordGuid ?? null, "duplicate"));
           await remote.remove(d.loser.id);
@@ -883,7 +905,7 @@ var plugins = (() => {
     for (const { l, kind } of parkLocal) {
       steps.push({
         stage: 70,
-        writes: [{ op: "park", side: "thymer", ref: l.guid }],
+        writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title }],
         async run() {
           await store.park(l.guid, kind);
           counts.parked++;
@@ -894,7 +916,7 @@ var plugins = (() => {
     for (const { r, kind } of parkRemote) {
       steps.push({
         stage: 70,
-        writes: [{ op: "park", side: "vikunja", ref: r.id }],
+        writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title }],
         async run() {
           await remote.park(r.id, kind);
           counts.parked++;
@@ -1060,7 +1082,7 @@ var plugins = (() => {
     /** @type {const} */
     ["deleted", "moved", "duplicate", "unmatched"]
   );
-  var TITLE_TYPES = /* @__PURE__ */ new Set(["text", "bold", "italic", "code", "link", "ref"]);
+  var TITLE_TYPES = /* @__PURE__ */ new Set(["text", "bold", "italic", "code", "link", "linkobj", "ref"]);
   var storeError = /* @__PURE__ */ __name((op, message) => ({ class: "store", op, message }), "storeError");
   function ok(op, results) {
     if (results.some((r) => r === null || r === false)) throw storeError(op, "the Thymer SDK refused a write");
@@ -1245,15 +1267,16 @@ var plugins = (() => {
     return col;
   }
   __name(collectionOf, "collectionOf");
+  async function* workspaceLines(data) {
+    for (const c of await data.getAllCollections()) {
+      for (const r of await c.getAllRecords()) yield* await r.getLineItems(false);
+    }
+  }
+  __name(workspaceLines, "workspaceLines");
   async function lineOf(data, guid) {
     const line = await data.getLineItem(guid);
     if (line) return line;
-    for (const c of await data.getAllCollections()) {
-      for (const r of await c.getAllRecords()) {
-        const found = (await r.getLineItems(false)).find((l) => l.guid === guid);
-        if (found) return found;
-      }
-    }
+    for await (const l of workspaceLines(data)) if (l.guid === guid) return l;
     return null;
   }
   __name(lineOf, "lineOf");
@@ -1286,6 +1309,18 @@ var plugins = (() => {
     }
     __name(fresh, "fresh");
     const lastChild = /* @__PURE__ */ __name((lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null, "lastChild");
+    let workspace = null;
+    async function located(guid) {
+      const line = await data.getLineItem(guid);
+      if (line) return line;
+      if (!workspace) {
+        const built = /* @__PURE__ */ new Map();
+        for await (const l of workspaceLines(data)) built.set(l.guid, l);
+        workspace = built;
+      }
+      return workspace.get(guid) ?? null;
+    }
+    __name(located, "located");
     const known = /* @__PURE__ */ new Map();
     const remember = /* @__PURE__ */ __name((pair, all) => {
       const r = rolesOf(all, pair);
@@ -1314,13 +1349,13 @@ var plugins = (() => {
       /** @satisfies {TaskStore} */
       {
         async list(pair) {
+          workspace = null;
           const out = [];
           for (const s of await scanPair(pair)) {
             if (!inScope(s)) continue;
             const parents = parentSet(s.lines);
             const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
-            const kids = /* @__PURE__ */ new Map();
-            for (const l of s.lines) kids.set(l.parent_guid, [...kids.get(l.parent_guid) ?? [], l]);
+            const kids = groupBy(s.lines, (l) => l.parent_guid);
             for (const l of s.lines) {
               if (l.getTaskStatus() === null) continue;
               const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
@@ -1332,7 +1367,7 @@ var plugins = (() => {
           return out;
         },
         async locate(pair, guid) {
-          const line = await lineOf(data, guid);
+          const line = await located(guid);
           if (!line) return "gone";
           const rec = line.getRecord();
           if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
@@ -1395,7 +1430,7 @@ var plugins = (() => {
           if (changed.start !== void 0 || changed.due !== void 0) segments = setDates(segments, changed.start !== void 0 ? changed.start : now.start, changed.due !== void 0 ? changed.due : now.due, sdk.DateTime);
           if (changed.labels !== void 0) segments = setLabels(segments, changed.labels);
           const jobs = [];
-          if (JSON.stringify(segments) !== JSON.stringify(line.segments)) jobs.push(line.setSegments(
+          if (!same(segments, line.segments)) jobs.push(line.setSegments(
             /** @type {any} */
             segments
           ));
@@ -1439,7 +1474,7 @@ var plugins = (() => {
           );
           const next = kind === null ? without(segments, (s) => s.type === "hashtag" && reservedKind(tagName(s)) !== null) : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
           const jobs = [];
-          if (JSON.stringify(next) !== JSON.stringify(segments)) jobs.push(line.setSegments(
+          if (!same(next, segments)) jobs.push(line.setSegments(
             /** @type {any} */
             next
           ));
@@ -1574,7 +1609,7 @@ var plugins = (() => {
   var FOREIGN = /^vikunja-(deleted|moved|duplicate|unmatched)$/i;
   var isLabel = /* @__PURE__ */ __name((title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLowerCase()) && !FOREIGN.test(title), "isLabel");
   var COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
-  var TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s[]+)\](?:\s*<\/p>)?\s*$/;
+  var TOKEN_TAIL = /(?:^|<p>\s*|<br\s*\/?>\s*)\[thymer:([^\]\s[]+)\](?:\s*<br\s*\/?>)?(?:\s*<\/p>)?(?:\s*(?:<p>\s*<\/p>|<br\s*\/?>))*\s*$/;
   var FIX = {
     auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete.",
     rate: "The server asked the plugin to slow down. Wait a minute, then try again.",
@@ -1612,7 +1647,7 @@ var plugins = (() => {
   );
   var chr = /* @__PURE__ */ __name((n) => Number.isInteger(n) && n >= 0 && n <= 1114111 ? String.fromCodePoint(n) : "", "chr");
   var decode = /* @__PURE__ */ __name((s) => s.replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (m, d, h2, n) => d ? chr(Number(d)) : h2 ? chr(parseInt(h2, 16)) : ENTITY[String(n).toLowerCase()] ?? m), "decode");
-  var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"), "escapeHtml");
+  var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, "&#91;thymer:"), "escapeHtml");
   function htmlToText(html) {
     if (!/<[a-z!/]/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
     const lines = [];
@@ -1648,6 +1683,7 @@ var plugins = (() => {
   __name(htmlToText, "htmlToText");
   var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "textToHtml");
   var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
+  var pairParents = /* @__PURE__ */ __name((t) => (t.related_tasks?.parenttask ?? []).filter((p) => p.project_id === void 0 || p.project_id === t.project_id).map((p) => p.id), "pairParents");
   function toRemote(t) {
     const labels = [];
     const reserved = [];
@@ -1666,15 +1702,14 @@ var plugins = (() => {
     let html = String(t.description ?? "");
     const comment = COMMENT.exec(html);
     html = html.replace(COMMENT, "");
-    const lines = htmlToText(html).split("\n");
-    const token = /^\[thymer:([^\]\s]+)\]$/.exec(lines[lines.length - 1] ?? "");
-    if (token) lines.pop();
-    const parents = (t.related_tasks?.parenttask ?? []).map((p) => p.id);
+    const token = TOKEN_TAIL.exec(html);
+    if (token) html = html.slice(0, token.index);
+    const parents = pairParents(t);
     return {
       id: t.id,
       projectId: t.project_id,
       updated: String(t.updated),
-      task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: lines.join("\n"), parent: parents.length ? Math.min(...parents) : null }),
+      task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
       markerGuid: comment?.[1] ?? token?.[1] ?? marker,
       reserved
     };
@@ -1686,6 +1721,17 @@ var plugins = (() => {
     const baseOrigin = new URL(base).origin;
     const redact2 = /* @__PURE__ */ __name((s) => String(s).split(token).join("***"), "redact");
     const fail = /* @__PURE__ */ __name((cls, status, message) => ({ class: cls, ...status === void 0 ? {} : { status }, message: redact2(message) }), "fail");
+    const wrong = /* @__PURE__ */ __name((what, kind) => fail("server", void 0, `${what}: the answer is not a ${kind}`), "wrong");
+    const arr = /* @__PURE__ */ __name((r, what) => {
+      if (r.body === null) return [];
+      if (Array.isArray(r.body)) return r.body;
+      throw wrong(what, "list");
+    }, "arr");
+    const row = /* @__PURE__ */ __name((r, what, kind) => {
+      const b = r.body;
+      if (b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number") return b;
+      throw wrong(what, kind);
+    }, "row");
     let lastStart = -Infinity;
     let tail = Promise.resolve();
     let compositeOk = true;
@@ -1753,27 +1799,24 @@ var plugins = (() => {
     __name(request, "request");
     function more(r, page, count) {
       const total = Number(r.headers.get("x-pagination-total-pages"));
-      return Number.isFinite(total) && total > 0 ? page < total : count >= PAGE;
+      return Number.isFinite(total) && total > 0 ? page < total : count > 0;
     }
     __name(more, "more");
     async function paged(path, query, add) {
       const seen = /* @__PURE__ */ new Set();
       for (let page = 1; ; page++) {
         const r = await request("GET", path, { query: [...query, ["page", String(page)]] });
-        const rows = (
-          /** @type {any[]} */
-          r.body ?? []
-        );
+        const rows = arr(r, `GET ${path}`);
         const before = seen.size;
-        for (const row of rows) if (!seen.has(row.id)) {
-          seen.add(row.id);
-          add(row);
+        for (const row2 of rows) if (!seen.has(row2.id)) {
+          seen.add(row2.id);
+          add(row2);
         }
         if (seen.size === before || !more(r, page, rows.length)) return page;
       }
     }
     __name(paged, "paged");
-    const getRaw = /* @__PURE__ */ __name(async (id) => (await request("GET", `/tasks/${id}`)).body, "getRaw");
+    const getRaw = /* @__PURE__ */ __name(async (id) => row(await request("GET", `/tasks/${id}`), `GET /tasks/${id}`, "task"), "getRaw");
     async function labels() {
       if (labelIndex) return labelIndex;
       const index = /* @__PURE__ */ new Map();
@@ -1785,17 +1828,10 @@ var plugins = (() => {
       const index = await labels();
       let l = index.get(title.toLowerCase());
       if (!l) {
-        l = (await request("PUT", "/labels", { body: { title }, rateOnly: true })).body;
-        index.set(
-          title.toLowerCase(),
-          /** @type {any} */
-          l
-        );
+        l = row(await request("PUT", "/labels", { body: { title }, rateOnly: true }), "PUT /labels", "label");
+        index.set(title.toLowerCase(), l);
       }
-      return (
-        /** @type {any} */
-        l.id
-      );
+      return l.id;
     }
     __name(labelId, "labelId");
     const setLabels2 = /* @__PURE__ */ __name((id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } }), "setLabels");
@@ -1844,6 +1880,7 @@ var plugins = (() => {
           pages = await paged("/tasks", [["filter", project], ["per_page", String(PAGE)], ["sort_by", "id"], ["order_by", "asc"]], (t) => void found.set(t.id, toRemote(t)));
         } else {
           let cur = null;
+          let prev = 0;
           for (; ; ) {
             const filter = cur === null ? `${project} && updated >= '${o.since}'` : compositeOk ? `${project} && (updated > '${cur.u}' || (updated = '${cur.u}' && id > ${cur.id}))` : `${project} && updated >= '${cur.u}'`;
             let r;
@@ -1858,17 +1895,14 @@ var plugins = (() => {
               throw e;
             }
             pages++;
-            const rows = (
-              /** @type {any[]} */
-              r.body ?? []
-            );
+            const rows = arr(r, "GET /tasks");
             if (rows.length && rows.every((t) => found.has(t.id))) {
-              needsFull = true;
+              needsFull = rows.length >= prev;
               break;
             }
+            prev = rows.length;
             for (const t of rows) found.set(t.id, toRemote(t));
-            const total = Number(r.headers.get("x-pagination-total-pages"));
-            if (!(Number.isFinite(total) && total > 0 ? total > 1 : rows.length >= PAGE)) break;
+            if (!more(r, 1, rows.length)) break;
             const last = (
               /** @type {any} */
               rows[rows.length - 1]
@@ -1898,7 +1932,7 @@ var plugins = (() => {
       async create(projectId, t, markerGuid) {
         const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
         const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start) };
-        const id = (await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true })).body.id;
+        const id = row(await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true }), `PUT /projects/${projectId}/tasks`, "task").id;
         if (t.labels.length) {
           const ids = [];
           for (const l of t.labels) ids.push(await labelId(l));
@@ -1938,8 +1972,9 @@ var plugins = (() => {
           await setLabels2(id, ids);
         }
         if (changed.parent !== void 0 && changed.parent !== cur.task.parent) {
-          if (cur.task.parent !== null) await request("DELETE", `/tasks/${id}/relations/parenttask/${cur.task.parent}`);
-          if (changed.parent !== null) await addParent(id, changed.parent);
+          const have = pairParents(raw);
+          for (const p of have) if (p !== changed.parent) await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
+          if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
         }
         return "done";
       },
@@ -1975,6 +2010,7 @@ var plugins = (() => {
   var UI_TIMEOUT_MS = 15e3;
   var ASK_MS = 12e4;
   var LOAD_DELAY_MS = 3e3;
+  var ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
   var HALTS = (
     /** @type {Record<string, string>} */
     {
@@ -2085,6 +2121,8 @@ var plugins = (() => {
     cleanup = [];
     /** @type {PluginStatusBarItem | null} */
     bar = null;
+    /** Set by onUnload: runs queued on the chain must not start in the old instance. */
+    unloaded = false;
     lastText = "not synced yet";
     warning = "";
     onLoad() {
@@ -2094,7 +2132,7 @@ var plugins = (() => {
       this.bar = this.ui.addStatusBarItem({ label: "Vikunja", icon: "refresh", tooltip: "Vikunja Sync", onClick: /* @__PURE__ */ __name(() => this.guard(() => this.openSettings()), "onClick") });
       this.ui.registerCustomPanelType(PANEL_ID, (panel) => void this.guard(() => this.renderSettings(panel)));
       const commands = [
-        ["Vikunja Sync: Sync now", "refresh", () => this.eachPair((p) => this.syncNow(p, false))],
+        ["Vikunja Sync: Sync now", "refresh", () => this.eachPair((p) => this.syncNow(p))],
         ["Vikunja Sync: Dry run", "eye", () => this.eachPair((p) => this.dryRun(p))],
         ["Vikunja Sync: Activate pair", "player-play", () => this.activate()],
         ["Vikunja Sync: Audit", "list-check", () => this.eachPair((p) => this.audit(p))],
@@ -2120,6 +2158,7 @@ var plugins = (() => {
       this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
     }
     onUnload() {
+      this.unloaded = true;
       for (const fn of this.cleanup.splice(0)) fn();
       this.bar?.remove();
       this.bar = null;
@@ -2168,7 +2207,7 @@ var plugins = (() => {
       const job = this.chain.then(async () => {
         let report = null;
         try {
-          report = s.authHalt && !loud ? null : await this.locked(pair, async () => {
+          report = s.authHalt && !loud || this.unloaded ? null : await this.locked(pair, async () => {
             const made = this.makeRemote();
             if ("error" in made) {
               this.setStatus(made.error);
@@ -2223,6 +2262,7 @@ var plugins = (() => {
     makeRemote() {
       const auth = readAuth();
       if (!auth) return { error: "Set the server address and token in the settings first." };
+      if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
       try {
         return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), origin: globalThis.location?.origin ?? "" }), auth };
       } catch (e) {
@@ -2248,13 +2288,13 @@ var plugins = (() => {
     async eachPair(fn) {
       for (const p of this.pairsFor()) await fn(p);
     }
-    /** @param {Pair} pair @param {boolean} confirmBreaker */
-    async syncNow(pair, confirmBreaker) {
-      const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker }));
-      if (r?.halted === "breaker" && !confirmBreaker) {
-        const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.ref}`).join("\n");
+    /** @param {Pair} pair @param {PlannedWrite[]} [confirmedPlan] The plan the user saw; the engine halts with plan-changed if the run plans anything else. */
+    async syncNow(pair, confirmedPlan) {
+      const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, confirmedPlan }));
+      if (r?.halted === "breaker" && !confirmedPlan) {
+        const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.title ?? w.ref}`).join("\n");
         if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:
-${list}`, "Confirm")) await this.syncNow(pair, true);
+${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       }
     }
     /** @param {Pair} pair */
@@ -2397,7 +2437,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
           h("span", { textContent: p.active ? " active " : " inactive " }),
           ...p.active ? [] : [h("button", { textContent: "Activate", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
             const saved = this.cfg.pairs.find((x) => x.id === p.id);
-            if (!saved || JSON.stringify(saved) !== JSON.stringify(p)) return this.show("Save the settings first, then activate the pair.");
+            if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
             await this.activate(p.id);
           }), "onclick") })],
           h("button", { textContent: "Remove", onclick: /* @__PURE__ */ __name(() => {
@@ -2409,7 +2449,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       draw();
       root.replaceChildren(
         h("h3", { textContent: "Vikunja Sync" }),
-        ...auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device." })] : [],
+        ...auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: ADDRESS_DIFFERS })] : [],
         field("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => draft.baseUrl = v)),
         field("API token", token),
         field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => draft.intervalMinutes = Number(v))),
@@ -2446,11 +2486,13 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       } catch (e) {
         return this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
       }
+      const problem = configProblem(next, next.baseUrl);
+      if (problem) return this.show(`Not saved: ${problem}.`);
       const rebind = !auth || auth.baseUrl !== next.baseUrl;
       if (rebind && !token) return this.show("Enter the token for this server address.");
       if (rebind && auth && !await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm")) return;
       if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
-      if (JSON.stringify(next) !== JSON.stringify(this.cfg)) await this.saveConfig(next);
+      if (!same(next, this.cfg)) await this.saveConfig(next);
       else if (token) this.all({ type: "token" });
     }
     /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next */
@@ -2478,12 +2520,12 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       return new Promise((resolve) => {
         let toaster;
         const end = /* @__PURE__ */ __name((v) => {
-          clearTimeout(timer2);
+          clearTimeout(giveUp);
           toaster?.destroy();
           resolve(v);
         }, "end");
-        const timer2 = setTimeout(() => end(false), ASK_MS);
-        toaster = this.ui.addToaster({ title, message: redact(message), dismissible: true, primaryLabel, cancelLabel: "Cancel", onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
+        const giveUp = setTimeout(() => end(false), ASK_MS);
+        toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel: "Cancel", onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
       });
     }
     /** @param {() => Promise<unknown>} fn */
