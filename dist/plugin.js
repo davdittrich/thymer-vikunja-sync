@@ -33,6 +33,7 @@ var plugins = (() => {
   var LEASE_RENEW_MS = 6e4;
   var LEASE_CONFIRM_MS = 2e3;
   var LEASE_FUTURE_CAP_MS = 24e4;
+  var ORPHAN_GRACE_MS = 10 * 6e4;
   var TIMEOUT_MS = 2e4;
   var RETRY_MAX_MS = [1e3, 4e3, 16e3];
   var RETRY_AFTER_CAP_MS = 6e4;
@@ -379,6 +380,7 @@ var plugins = (() => {
         /** @type {string} */
         r.markerGuid
       );
+      if (!cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
       const loc = await store.locate(pair, guid);
       j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
     }
@@ -407,7 +409,7 @@ var plugins = (() => {
   __name(audit, "audit");
   async function sync(pair, deps, opts) {
     const t0 = deps.now();
-    const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [] };
+    const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
     try {
       await run(pair, deps, opts, rep);
     } catch (e) {
@@ -530,8 +532,7 @@ var plugins = (() => {
     for (const d of j.dupRemote) if (!sameTask(d.winner.task, d.loser.task)) parkRemote.push({ r: d.loser, kind: "duplicate" });
     const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
     const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
-    for (const g of badL) rep.errors.push({ class: "store", op: "cycle", message: `parent cycle at line ${g}` });
-    for (const id of badR) rep.errors.push({ class: "store", op: "cycle", message: `parent cycle at task ${id}` });
+    rep.cycles = badL.size + badR.size;
     const lpar = /* @__PURE__ */ __name((l) => badL.has(l.guid) ? null : l.parentGuid, "lpar");
     const rpar = /* @__PURE__ */ __name((r) => badR.has(r.id) ? null : r.task.parent, "rpar");
     const guidToId = /* @__PURE__ */ new Map();
@@ -610,7 +611,8 @@ var plugins = (() => {
           if (has(toRemote2) || p.needMarker) {
             let res;
             try {
-              res = await remote.update(r.id, toRemote2, r.task, p.needMarker ? l.guid : void 0);
+              const expectRemote = p.assumed ? { ...r.task, parent: (await remote.get(r.id)).task.parent } : r.task;
+              res = await remote.update(r.id, toRemote2, expectRemote, p.needMarker ? l.guid : void 0);
             } catch (e) {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
@@ -1553,8 +1555,8 @@ var plugins = (() => {
   var RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
   var HASHTAG = /^[\p{L}\p{N}\/-]+$/u;
   var MARKER_LABEL = /^thymer-sync:(.+)$/i;
-  var COMMENT = /<!--\s*thymer-sync:(\S+?)\s*-->/;
-  var TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s]+)\](?:\s*<\/p>)?\s*$/;
+  var COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
+  var TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s[]+)\](?:\s*<\/p>)?\s*$/;
   var FIELDS2 = (
     /** @type {const} */
     ["title", "done", "due", "start", "labels", "description", "parent"]
@@ -1609,11 +1611,11 @@ var plugins = (() => {
     let cur = "";
     let bullet = false;
     const push = /* @__PURE__ */ __name(() => {
-      lines.push(cur.replace(/\s+/g, " ").trim());
+      lines.push(cur.replace(/[\t\r\n\f\v]+/g, " ").trimEnd());
       cur = "";
     }, "push");
     const flush = /* @__PURE__ */ __name(() => cur.trim() ? push() : void (cur = ""), "flush");
-    for (const m of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-z][a-z0-9]*)[^>]*>|[^<]+|</gi)) {
+    for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9]*)[^<>]*>|[^<]+|</gi)) {
       const [tok, close, name] = m;
       if (tok.startsWith("<!--")) continue;
       if (!name) {
@@ -1659,11 +1661,12 @@ var plugins = (() => {
     const lines = htmlToText(html).split("\n");
     const token = /^\[thymer:([^\]\s]+)\]$/.exec(lines[lines.length - 1] ?? "");
     if (token) lines.pop();
+    const parents = (t.related_tasks?.parenttask ?? []).map((p) => p.id);
     return {
       id: t.id,
       projectId: t.project_id,
       updated: String(t.updated),
-      task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: lines.join("\n"), parent: t.related_tasks?.parenttask?.[0]?.id ?? null }),
+      task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: lines.join("\n"), parent: parents.length ? Math.min(...parents) : null }),
       markerGuid: comment?.[1] ?? token?.[1] ?? marker,
       reserved
     };
@@ -1745,15 +1748,28 @@ var plugins = (() => {
       return Number.isFinite(total) && total > 0 ? page < total : count >= PAGE;
     }
     __name(more, "more");
+    async function paged(path, query, add) {
+      const seen = /* @__PURE__ */ new Set();
+      for (let page = 1; ; page++) {
+        const r = await request("GET", path, { query: [...query, ["page", String(page)]] });
+        const rows = (
+          /** @type {any[]} */
+          r.body ?? []
+        );
+        const before = seen.size;
+        for (const row of rows) if (!seen.has(row.id)) {
+          seen.add(row.id);
+          add(row);
+        }
+        if (seen.size === before || !more(r, page, rows.length)) return page;
+      }
+    }
+    __name(paged, "paged");
     const getRaw = /* @__PURE__ */ __name(async (id) => (await request("GET", `/tasks/${id}`)).body, "getRaw");
     async function labels() {
       if (labelIndex) return labelIndex;
       const index = /* @__PURE__ */ new Map();
-      for (let page = 1; ; page++) {
-        const r = await request("GET", "/labels", { query: [["s", ""], ["page", String(page)]] });
-        for (const l of r.body ?? []) if (!index.has(l.title.toLowerCase())) index.set(l.title.toLowerCase(), l);
-        if (!more(r, page, (r.body ?? []).length)) break;
-      }
+      await paged("/labels", [["s", ""]], (l) => void (index.has(l.title.toLowerCase()) || index.set(l.title.toLowerCase(), l)));
       return labelIndex = index;
     }
     __name(labels, "labels");
@@ -1780,11 +1796,7 @@ var plugins = (() => {
       /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
       async projects() {
         const out = [];
-        for (let page = 1; ; page++) {
-          const r = await request("GET", "/projects", { query: [["page", String(page)]] });
-          for (const p of r.body ?? []) if (p.id > 0 && !p.is_archived) out.push({ id: p.id, title: p.title });
-          if (!more(r, page, (r.body ?? []).length)) break;
-        }
+        await paged("/projects", [], (p) => void (p.id > 0 && !p.is_archived && out.push({ id: p.id, title: p.title })));
         return out.sort((a, b) => a.title.localeCompare(b.title));
       },
       async check() {
@@ -1807,7 +1819,7 @@ var plugins = (() => {
           return { ...out("ok"), ...typeof v === "string" ? { version: v } : {}, ...older ? { warning: `Vikunja ${v} is older than ${TESTED_VERSION}, the newest version this plugin was tested with.` } : {} };
         } catch (e) {
           if (!isRemoteError(e)) throw e;
-          const fix = e.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (cors.enable and cors.origins, or VIKUNJA_CORS_ENABLE and VIKUNJA_CORS_ORIGINS).` : FIX[e.class];
+          const fix = e.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.` : FIX[e.class];
           return out(e.class, fix);
         }
       },
@@ -1817,12 +1829,7 @@ var plugins = (() => {
         let needsFull = false;
         const project = `project = ${projectId}`;
         if (o.since === void 0) {
-          for (let page = 1; ; page++) {
-            const r = await request("GET", "/tasks", { query: [["filter", project], ["page", String(page)], ["per_page", String(PAGE)], ["sort_by", "id"], ["order_by", "asc"]] });
-            pages++;
-            for (const t of r.body ?? []) found.set(t.id, toRemote(t));
-            if (!more(r, page, (r.body ?? []).length)) break;
-          }
+          pages = await paged("/tasks", [["filter", project], ["per_page", String(PAGE)], ["sort_by", "id"], ["order_by", "asc"]], (t) => void found.set(t.id, toRemote(t)));
         } else {
           let cur = null;
           for (; ; ) {
@@ -1933,8 +1940,6 @@ var plugins = (() => {
         const keep = rawLabels.filter((l) => kind === null ? !RESERVED_LABEL.has(l.title.toLowerCase()) : !MARKER_LABEL.test(l.title));
         const ids = keep.map((l) => l.id);
         if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
-        else if (name !== null) ids.push(.../** @type {number[]} */
-        rawLabels.filter((l) => l.title.toLowerCase() === name).map((l) => l.id));
         if (kind !== null) {
           const description = withMarker(String(raw.description ?? ""), null);
           if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
