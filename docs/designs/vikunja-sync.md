@@ -1207,8 +1207,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 
 #### 10. `./src/thymer.js` (Create)
 
-*   **Type / Scope**: Task store; the only Thymer data access. It also exports
-    `findRole(pair, kind)` for `plugin.js`, which opens log records.
+*   **Type / Scope**: Task store; the only Thymer data access.
 *   **Proposed Changes**:
     *   Status: `getTaskStatus()` `null` = not a task; `done`, `canceled` →
         done; writing done sets `done`; writing not-done sets `none` unless

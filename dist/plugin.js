@@ -90,7 +90,8 @@ var plugins = (() => {
       due: normDate(raw.due),
       start: normDate(raw.start),
       labels: [...new Set((raw.labels ?? []).map((s) => String(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
-      description: String(raw.description ?? "").replace(/\r\n?/g, "\n").trim(),
+      description: String(raw.description ?? "").replace(/\r\n?/g, "\n").split("\n").map((s) => s.trimEnd()).join("\n").trim(),
+      // no adapter stores a trailing blank (bj6.109)
       parent: raw.parent ?? null
     };
   }
@@ -359,8 +360,11 @@ var plugins = (() => {
         j.newRemote.push(r);
         continue;
       }
-      if (!localByGuid.has(r.markerGuid)) orphans.push(r);
-      else j.skipped++;
+      const o = localByGuid.get(r.markerGuid);
+      if (!o) orphans.push(r);
+      else if (!o.meta && o.reserved.includes("unmatched")) {
+        j.pairs.push({ l: o, r, base: null, needMarker: false, mode: "match", unparkL: true });
+      } else j.skipped++;
     }
     if (!isComplete) {
       for (const [guid, vid] of cache.knownLinks) {
@@ -468,7 +472,8 @@ var plugins = (() => {
     for (const r of j.parkedR) parkedRemote.set(r.id, r);
     for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
     const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
-    const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched")), (l) => keyOf(l.task));
+    const pairedL = new Set(j.pairs.map((p) => p.l.guid));
+    const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched") && !pairedL.has(l.guid)), (l) => keyOf(l.task));
     const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
     const parkRemote = [];
     let newLocal = j.newLocal;
@@ -584,6 +589,10 @@ var plugins = (() => {
       const history = [];
       const fresh = [];
       const drop = [];
+      const logged = /* @__PURE__ */ __name((f, v) => f === "description" ? normalize({ description: (
+        /** @type {string} */
+        v
+      ) }).description : v, "logged");
       const rows = new Map((rowsByGuid.get(l.guid) ?? []).map((row) => [row.entry.field, row]));
       for (const [f, row] of rows) if (!m.conflicts.includes(f)) drop.push(row);
       for (const f of m.conflicts) {
@@ -598,7 +607,7 @@ var plugins = (() => {
           put(nb, f, winner);
           history.push(entry);
           if (row) drop.push(row);
-        } else if (row && same(row.entry.local, entry.local) && same(row.entry.remote, entry.remote)) {
+        } else if (row && same(logged(f, row.entry.local), entry.local) && same(logged(f, row.entry.remote), entry.remote)) {
           if (row.picked === "local" || row.picked === "remote") {
             const winner = row.picked === "local" ? Lv[f] : Rv[f];
             put(row.picked === "local" ? toRemote2 : toLocal, f, winner);
@@ -759,7 +768,18 @@ var plugins = (() => {
         const pg = t.parent === null ? null : idToGuid.get(t.parent) ?? null;
         return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
       }, "nest");
-      let body;
+      const recreate = /* @__PURE__ */ __name(async () => {
+        const { pg, t } = nest(sv);
+        const id = await remote.create(pair.projectId, t, null);
+        const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
+        idToGuid.set(id, guid);
+        guidToId.set(guid, id);
+        const res = await remote.update(id, {}, t, guid);
+        if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+        else counts.stale++;
+        counts.restored++;
+      }, "recreate");
+      let body = recreate;
       let side = (
         /** @type {"thymer" | "vikunja"} */
         "thymer"
@@ -795,18 +815,6 @@ var plugins = (() => {
             else counts.stale++;
             counts.restored++;
           }, "body");
-        } else {
-          body = /* @__PURE__ */ __name(async () => {
-            const { pg, t } = nest(sv);
-            const id = await remote.create(pair.projectId, t, null);
-            const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
-            idToGuid.set(id, guid);
-            guidToId.set(guid, id);
-            const res = await remote.update(id, {}, t, guid);
-            if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-            else counts.stale++;
-            counts.restored++;
-          }, "body");
         }
       } else {
         side = "vikunja";
@@ -826,20 +834,7 @@ var plugins = (() => {
             if (l.reserved.length) await store.park(l.guid, null);
             counts.restored++;
           }, "body");
-        } else {
-          side = "thymer";
-          body = /* @__PURE__ */ __name(async () => {
-            const { pg, t } = nest(sv);
-            const id = await remote.create(pair.projectId, t, null);
-            const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } }, pg, e.recordGuid);
-            idToGuid.set(id, guid);
-            guidToId.set(guid, id);
-            const res = await remote.update(id, {}, t, guid);
-            if (res === "done") await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-            else counts.stale++;
-            counts.restored++;
-          }, "body");
-        }
+        } else side = "thymer";
       }
       steps.push({
         stage: op === "resolve" ? 80 : 30 + dt(row),
@@ -1195,7 +1190,7 @@ var plugins = (() => {
   }
   __name(claimOf, "claimOf");
   function taskAncestor(line, byGuid) {
-    for (let p = line.parent_guid; p; ) {
+    for (let p = line.parent_guid, n = byGuid.size; p && n-- > 0; ) {
       const up = byGuid.get(p);
       if (!up) return null;
       if (up.getTaskStatus() !== null) return up.guid;
@@ -1430,7 +1425,7 @@ var plugins = (() => {
           let move = null;
           if (parentGuid !== void 0 && parentGuid !== taskAncestor(line, byGuid)) {
             const np = parentGuid === null ? null : await lineOf(data, parentGuid);
-            if (parentGuid !== null && !np) return "stale";
+            if (parentGuid !== null && (!np || np.getTaskStatus() === null)) return "stale";
             const room = np ? await np.getRecord().getLineItems(false) : lines;
             move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
           }
@@ -1553,10 +1548,11 @@ var plugins = (() => {
           const { holder } = await logHolder(pair, kind);
           if (!holder) return [];
           const ticked = /* @__PURE__ */ __name((l) => l?.getTaskStatus() === "done", "ticked");
+          const kids = groupBy(holder.lines, (l) => l.parent_guid);
           return holder.lines.flatMap((l) => {
             const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
             if (!e || e.kind !== kind) return [];
-            const [local, remote] = holder.lines.filter((k) => k.parent_guid === l.guid);
+            const [local, remote] = kids.get(l.guid) ?? [];
             const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
             return [{ id: l.guid, entry: e.entry, picked }];
           });
@@ -1747,7 +1743,7 @@ var plugins = (() => {
     const base = normalizeBase(baseUrl, origin);
     const api = `${base}/api/v1`;
     const baseOrigin = new URL(base).origin;
-    const redact2 = /* @__PURE__ */ __name((s) => String(s).split(token).join("***"), "redact");
+    const redact2 = /* @__PURE__ */ __name((s) => token ? String(s).split(token).join("***") : String(s), "redact");
     const fail = /* @__PURE__ */ __name((cls, status, message) => ({ class: cls, ...status === void 0 ? {} : { status }, message: redact2(message) }), "fail");
     const wrong = /* @__PURE__ */ __name((what, kind) => fail("server", void 0, `${what}: the answer is not a ${kind}`), "wrong");
     const arr = /* @__PURE__ */ __name((r, what) => {
@@ -1925,7 +1921,7 @@ var plugins = (() => {
             pages++;
             const rows = arr(r, "GET /tasks");
             if (rows.length && rows.every((t) => found.has(t.id))) {
-              needsFull = rows.length >= prev;
+              needsFull = rows.length > 1 && rows.length >= prev;
               break;
             }
             prev = rows.length;
@@ -2038,6 +2034,9 @@ var plugins = (() => {
   var UI_TIMEOUT_MS = 15e3;
   var ASK_MS = 12e4;
   var LOAD_DELAY_MS = 3e3;
+  var BUSY = "Another window runs this pair";
+  var BUSY_HERE = "This window already runs this pair";
+  var NO_TOKEN = "Set the server address and token in the settings first.";
   var ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
   var HALTS = (
     /** @type {Record<string, string>} */
@@ -2235,7 +2234,7 @@ var plugins = (() => {
       const job = this.chain.then(async () => {
         let report = null;
         try {
-          report = s.authHalt && !loud || this.unloaded ? null : await this.locked(pair, async () => {
+          report = s.authHalt && !loud || this.unloaded ? null : await this.locked(pair, loud, async () => {
             const made = this.makeRemote();
             if ("error" in made) {
               this.setStatus(made.error);
@@ -2268,17 +2267,22 @@ var plugins = (() => {
         return null;
       }
       const report = await this.exec(pair, d.run, body, true);
-      if (report && (report.counts || report.errors.length)) this.show(describeReport(report));
+      const own = report && (report.halted === "breaker" || report.mode === "dry" && !report.halted && !report.errors.length);
+      if (report && !own && (report.counts || report.errors.length)) this.show(describeReport(report));
       return report;
     }
-    /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. @template T @param {Pair} pair @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
-    async locked(pair, fn) {
+    /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. A held lock sets the status; a command (`loud`) also shows a toast. @template T @param {Pair} pair @param {boolean} loud @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
+    async locked(pair, loud, fn) {
+      const busy = /* @__PURE__ */ __name((text) => {
+        this.setStatus(text);
+        if (loud) this.show(text);
+        return null;
+      }, "busy");
       if (globalThis.navigator?.locks) {
         const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => lock ? fn() : "held");
-        if (r === "held") this.setStatus("Another window runs this pair");
-        return r === "held" ? null : r;
+        return r === "held" ? busy(BUSY) : r;
       }
-      if (this.held.has(pair.id)) return null;
+      if (this.held.has(pair.id)) return busy(BUSY_HERE);
       this.held.add(pair.id);
       try {
         return await fn();
@@ -2289,7 +2293,7 @@ var plugins = (() => {
     /** @returns {{ remote: VikunjaRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
     makeRemote() {
       const auth = readAuth();
-      if (!auth) return { error: "Set the server address and token in the settings first." };
+      if (!auth) return { error: NO_TOKEN };
       if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
       try {
         return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), origin: globalThis.location?.origin ?? "" }), auth };
@@ -2328,7 +2332,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
     /** @param {Pair} pair */
     async dryRun(pair) {
       const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }));
-      if (r?.plan && !r.halted) this.show(`Plan: ${planText(r.plan)}`);
+      if (r?.plan && !r.halted && !r.errors.length) this.show(`Plan: ${planText(r.plan)}`);
     }
     /** @param {Pair} pair */
     async audit(pair) {
@@ -2380,7 +2384,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         this.setStatus(describe(e));
         return this.show(describe(e));
       }
-      if (!pair || !roles) return this.show("Every pair is already active.");
+      if (!pair || !roles) return this.cfg.pairs.length ? this.show("Every pair is already active.") : void 0;
       const wasActive = pair.active;
       if (!roles.target.length) {
         const open = await this.openFreeRecord(pair);
@@ -2463,13 +2467,27 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         /** @type {HTMLInputElement} */
         h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" })
       );
-      const projects = await this.loadProjects();
+      const differs = auth && auth.baseUrl !== this.cfg.baseUrl ? h("p", { textContent: ADDRESS_DIFFERS }) : null;
+      let projects = [];
+      const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
+        localStorage.removeItem(AUTH_KEY);
+        clear.hidden = true;
+        if (differs) differs.hidden = true;
+        token.placeholder = "API token";
+        this.setStatus(NO_TOKEN);
+      }), "onclick") });
       const rows = h("div");
       const draw = /* @__PURE__ */ __name(() => {
         rows.replaceChildren(...draft.pairs.map((p) => h(
           "div",
           { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
-          select(cols.map((c) => [c.getGuid(), c.getName()]), p.collectionGuid, (v) => p.collectionGuid = v),
+          select([...cols.some((c) => c.getGuid() === p.collectionGuid) ? [] : [
+            /** @type {[string, string]} */
+            [p.collectionGuid, p.collectionGuid ? "Missing collection" : "Choose a collection"]
+          ], ...cols.map((c) => (
+            /** @type {[string, string]} */
+            [c.getGuid(), c.getName()]
+          ))], p.collectionGuid, (v) => p.collectionGuid = v),
           // The stored value stays the numeric ID; the names only help to pick it.
           projects.length ? select([...projects.some((x) => x.id === p.projectId) ? [] : [
             /** @type {[string, string]} */
@@ -2483,11 +2501,12 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
           select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => p.prefer = /** @type {Pair["prefer"]} */
           v),
           h("span", { textContent: p.active ? " active " : " inactive " }),
-          ...p.active ? [] : [h("button", { textContent: "Activate", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
+          // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
+          h("button", { textContent: p.active ? "Re-activate" : "Activate", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
             const saved = this.cfg.pairs.find((x) => x.id === p.id);
             if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
             await this.activate(p.id);
-          }), "onclick") })],
+          }), "onclick") }),
           h("button", { textContent: "Remove", onclick: /* @__PURE__ */ __name(() => {
             draft.pairs = draft.pairs.filter((x) => x !== p);
             draw();
@@ -2497,9 +2516,10 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       draw();
       root.replaceChildren(
         h("h3", { textContent: "Vikunja Sync" }),
-        ...auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: ADDRESS_DIFFERS })] : [],
+        ...differs ? [differs] : [],
         field("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => draft.baseUrl = v)),
         field("API token", token),
+        clear,
         field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => draft.intervalMinutes = Number(v))),
         field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => draft.fullMinutes = Number(v))),
         rows,
@@ -2513,6 +2533,8 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         }), "onclick") }),
         h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") })
       );
+      projects = await this.loadProjects();
+      if (!this.unloaded && root.isConnected) draw();
     }
     /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
     async loadProjects() {
