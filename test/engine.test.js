@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { audit, BREAKER, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
+import { audit, BREAKER, configProblem, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 import { remoteContract, storeContract } from "./contract.js";
 
@@ -844,6 +844,27 @@ describe("engine", () => {
     eq(w.remote.writes, 0); // the cycle's tasks sync without the parent link
   });
 
+  // bj6.48: the merge joins Thymer's parent edit of A with Vikunja's parent edit of B; neither side holds a cycle
+  // before the run, so the check runs on the merged parents. Known limits: a cycle formed through a conflict that
+  // `prefer` or a pick resolves, and a cycle through a task an incremental run neither lists nor holds a link for,
+  // stay undetected.
+  for (const kind of /** @type {const} */ (["full", "incremental"])) {
+    it(`bj6.48: a parent cycle formed by the merge is counted and written to neither side (${kind})`, async () => {
+      const w = await world({ remote: { pageSize: 2 } });
+      const a = link(w, { title: "A" });
+      const b = link(w, { title: "B" });
+      for (let i = 0; i < 4; i++) link(w, { title: `F${i}` }); // more than one page: incremental runs list with `since`
+      await run(w);
+      w.store.reparent(a.guid, b.guid); // Thymer: A under B
+      w.remote.edit(b.id, { parent: a.id }); // Vikunja: B under A
+      const r = await run(w, { kind });
+      eq(r.halted, undefined);
+      eq(rt(w, a.id).parent, null, "Vikunja: A not moved under B");
+      eq(w.store.line(b.guid)?.parentGuid, null, "Thymer: B not moved under A");
+      eq(r.cycles, 2);
+    });
+  }
+
   describe("bj6.34: boundary of the data-loss guards", () => {
     /** Ten linked tasks (so the limit is BREAKER(10) = 3), then `gone` of them are deleted in Vikunja. @param {number} gone */
     async function afterDeletions(gone) {
@@ -869,6 +890,7 @@ describe("engine", () => {
       const { w, r } = await afterDeletions(N + 1);
       eq(r.halted, "breaker");
       eq(r.breaker?.length, N + 1);
+      deep(r.breaker?.map((x) => x.title), ["t0", "t1", "t2", "t3"]); // bj6.46: the prompt names tasks, not GUIDs
       eq(w.store.writes + w.remote.writes, 0);
     });
 
@@ -1089,6 +1111,27 @@ describe("engine", () => {
     await settle(w2);
   });
 
+  it("bj6.49: tombstones: a restore whose survivor moved to another project creates a fresh task in the pair's project", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    await run(w); // the survivor is parked deleted in Vikunja
+    w.remote.moveTask(s.id, 99);
+    w.store.tick(w.pair, "tombstone", true);
+    const r = await run(w);
+    eq(r.counts.restored, 1);
+    eq(w.remote.tasks(99).length, 1);
+    eq(w.remote.row(s.id)?.markerGuid, null, "the moved survivor is untouched");
+    deep(w.remote.row(s.id)?.reserved, ["deleted"]);
+    const restored = w.store.tasks(w.pair);
+    eq(restored.length, 1);
+    const id = /** @type {number} */ (restored[0]?.meta?.vikunjaId);
+    assert.notEqual(id, s.id);
+    eq(w.remote.row(id)?.projectId, w.pair.projectId);
+    eq(w.remote.row(id)?.markerGuid, restored[0]?.guid);
+  });
+
   it("G3: tombstones: 520 deletions leave the newest 500", async () => {
     const w = await world({ pair: { deleteMode: "delete" } });
     w.deps.now = () => ++w.box.t; // distinct tombstone times
@@ -1159,6 +1202,24 @@ describe("engine", () => {
       await run(w, { kind: "incremental" });
       deep(w.store.entries(w.pair, "conflict").map((c) => c.entry.field).sort(), ["description", "title"]);
     });
+
+    for (const [prefer, side] of /** @type {const} */ ([["thymer", "remote"], ["vikunja", "store"]])) {
+      it(`bj6.55: a prefer-resolved conflict whose write is stale logs one history entry over the run and its retry (${side} stale)`, async () => {
+        const w = await world({ pair: { prefer } });
+        const a = link(w, { title: "T" });
+        w.store.edit(a.guid, { title: "L" });
+        w.remote.edit(a.id, { title: "V" });
+        const gate = w[side].barrier("update");
+        const p = run(w);
+        await gate.reached(1);
+        if (side === "remote") w.remote.edit(a.id, { title: "V2" });
+        else w.store.edit(a.guid, { title: "L2" });
+        gate.resolve();
+        eq((await p).counts.stale, 1);
+        eq((await run(w)).counts.stale, 0); // the resolved barrier lets the retry pass
+        eq(w.store.entries(w.pair, "history").length, 1);
+      });
+    }
 
     it("bj6.33: a conflict with no base stays open across full and incremental runs; nothing is written or duplicated", async () => {
       const w = await world({ remote: { pageSize: 1 } }); // more than one page: incremental runs list only changed tasks
@@ -1283,6 +1344,13 @@ describe("engine", () => {
         if (l?.meta) w.store.pokeMeta(l.guid, { ...l.meta, v: 2 });
       });
     });
+    it("bj6.54: configProblem checks a configuration without a pair, for the settings dialog", async () => {
+      const w = await world();
+      eq(configProblem(w.config, w.config.baseUrl), null);
+      eq(configProblem({ ...w.config, intervalMinutes: 0 }, w.config.baseUrl), "intervalMinutes out of range");
+      eq(configProblem({ ...w.config, pairs: [{ ...w.pair, projectId: 0 }] }, w.config.baseUrl), "projectId out of range");
+      eq(configProblem(w.config, "https://other.example"), "server address differs from the one the token is bound to");
+    });
   });
 
   // ------------------------------------------------------------------ 30
@@ -1362,6 +1430,21 @@ describe("engine", () => {
       for (const id of r) deep(w.remote.row(id)?.reserved, ["unmatched"]);
       eq(w.remote.tasks(1).filter((x) => x.markerGuid === l[0]).length, 1);
       await settle(w);
+    });
+
+    it("bj6.47: an incremental run drops a task un-parked in Vikunja from the cached tagged tasks; it links to one line only", async () => {
+      const w = await world({ remote: { pageSize: 2 } });
+      for (let i = 0; i < 4; i++) link(w, { title: `F${i}` }); // more than one page: incremental runs list with `since`
+      const key = { title: "T", due: "2026-03-01" };
+      const r1 = w.remote.seed(1, task(key), { reserved: ["unmatched"] });
+      const l2 = w.store.seed(w.target, task(key), { reserved: ["unmatched"] });
+      eq((await run(w)).halted, undefined); // the full run caches R1 as a tagged task
+      w.remote.setReserved(r1, []); // the user removes the tag in Vikunja
+      const l1 = w.store.seed(w.target, task(key)); // and adds a line with the same title and due date
+      eq((await run(w, { kind: "incremental" })).halted, undefined);
+      deep((await audit(w.pair, w.deps)).doubleClaims, []);
+      eq(w.store.line(l2)?.meta?.vikunjaId, r1); // the tagged line takes the un-parked task
+      assert.notEqual(w.store.line(l1)?.meta?.vikunjaId, r1); // the new line gets its own partner
     });
   });
 

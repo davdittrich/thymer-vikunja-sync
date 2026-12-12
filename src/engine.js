@@ -22,7 +22,8 @@
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "unpark" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
- *   expect?: Expect }} PlannedWrite
+ *   expect?: Expect, title?: string }} PlannedWrite
+ *   `title` (set on parks and deletions) is an addition: the breaker prompt names the task, not its ref.
  * @typedef {{ id: string, collectionGuid: string, projectId: number, deleteMode: "flag" | "delete",
  *   prefer: "none" | "thymer" | "vikunja", active: boolean }} Pair
  * @typedef {{ baseUrl: string, intervalMinutes: number, fullMinutes: number, pairs: Pair[] }} Config
@@ -119,7 +120,7 @@ export const timer = (ms) => new Promise((r) => setTimeout(r, ms));
 /** @param {Task} t */
 const keyOf = (t) => JSON.stringify([t.title, t.due]);
 /** @template K, V @param {V[]} xs @param {(x: V) => K} f */
-function groupBy(xs, f) {
+export function groupBy(xs, f) {
   /** @type {Map<K, V[]>} */
   const m = new Map();
   for (const x of xs) {
@@ -179,10 +180,14 @@ const inRange = (n, lo, hi) => typeof n === "number" && Number.isInteger(n) && n
 
 /** Validation before any request. @param {Pair} pair @param {Deps} deps @returns {string | null} */
 function validate(pair, deps) {
-  const c = deps.config;
+  if (!deps.config.pairs.includes(pair)) return "pair is not in the configuration";
+  return configProblem(deps.config, deps.authBaseUrl);
+}
+
+/** The configuration rules, shared with the settings dialog (bj6.54). @param {Config} c @param {string} authBaseUrl @returns {string | null} */
+export function configProblem(c, authBaseUrl) {
   if (!inRange(c.intervalMinutes, 1, 60)) return "intervalMinutes out of range";
   if (!inRange(c.fullMinutes, 15, 1440)) return "fullMinutes out of range";
-  if (!c.pairs.includes(pair)) return "pair is not in the configuration";
   const cols = new Set();
   const projects = new Set();
   const ids = new Set();
@@ -196,7 +201,7 @@ function validate(pair, deps) {
     projects.add(p.projectId);
     ids.add(p.id);
   }
-  if (c.baseUrl !== deps.authBaseUrl) return "server address differs from the one the token is bound to";
+  if (c.baseUrl !== authBaseUrl) return "server address differs from the one the token is bound to";
   let u;
   try {
     u = new URL(c.baseUrl);
@@ -558,7 +563,7 @@ async function run(pair, deps, opts, rep) {
   // Parked-unmatched tasks that an un-parked task may link to.
   const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
   for (const r of j.parkedR) parkedRemote.set(r.id, r);
-  if (isComplete) for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
+  for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id); // un-parked since cached: it joins as live (bj6.47)
   const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
   const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched")), (l) => keyOf(l.task));
   /** @type {Array<{ l: LocalTask, kind: ReservedKind }>} */ const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
@@ -628,6 +633,31 @@ async function run(pair, deps, opts, rep) {
   const newRemoteIds = new Set(newRemote.map((r) => r.id));
   const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
 
+  /** @param {PairItem} p */
+  const mergeOf = (p) => {
+    const { l, r } = p;
+    const lpg = lpar(l);
+    const lp = lpg === null ? null : guidToId.get(lpg); // undefined: the parent line is not linked yet
+    const rp0 = rpar(r);
+    const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
+    const Rv = { ...r.task, parent: rp };
+    const Lv = { ...l.task, parent: lp === undefined ? rp : lp };
+    return { Lv, Rv, m: mergeFields(Lv, Rv, p.base) };
+  };
+  const merged = new Map(j.pairs.map((p) => [p, mergeOf(p)]));
+  // The merge can join Thymer's parent edit of one task with Vikunja's of another into a cycle that neither side
+  // held (bj6.48): check the merged parents too and keep the parent link off both sides of each member.
+  /** @type {Map<number, number | null>} */ const mergedParent = new Map(newRemote.map((r) => [r.id, rpar(r)]));
+  for (const [p, { m }] of merged) mergedParent.set(p.r.id, m.nb.parent ?? null);
+  const badM = cycles(mergedParent);
+  for (const id of badM) {
+    const guid = idToGuid.get(id);
+    if (!badR.has(id) && !(guid !== undefined && badL.has(guid))) rep.cycles++;
+    badR.add(id);
+    if (guid !== undefined) badL.add(guid);
+  }
+  if (badM.size) for (const p of j.pairs) if (badM.has(p.r.id)) merged.set(p, mergeOf(p));
+
   /** @type {Step[]} */ const steps = [];
   /** @type {ConflictEntry[]} */ const open = [];
   const rowsByGuid = groupBy(conflictRows, (row) => /** @type {string} */ (row.entry.guid));
@@ -638,13 +668,7 @@ async function run(pair, deps, opts, rep) {
   // 3. Merge each linked pair against its base.
   for (const p of j.pairs) {
     const { l, r } = p;
-    const lpg = lpar(l);
-    const lp = lpg === null ? null : guidToId.get(lpg); // undefined: the parent line is not linked yet
-    const rp0 = rpar(r);
-    const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
-    const Rv = { ...r.task, parent: rp };
-    const Lv = { ...l.task, parent: lp === undefined ? rp : lp };
-    const m = mergeFields(Lv, Rv, p.base);
+    const { Lv, Rv, m } = /** @type {ReturnType<typeof mergeOf>} */ (merged.get(p));
     const { toLocal, toRemote, nb } = m;
     /** @type {ConflictEntry[]} */ const history = [];
     /** @type {ConflictEntry[]} */ const fresh = [];
@@ -687,7 +711,6 @@ async function run(pair, deps, opts, rep) {
       stage: 50,
       writes,
       async run() {
-        for (const e of history) await store.log(pair, "history", e);
         if (has(toRemote) || p.needMarker) {
           let res;
           try {
@@ -721,6 +744,7 @@ async function run(pair, deps, opts, rep) {
         }
         if (p.unparkL) await store.park(l.guid, null);
         if (p.unparkR) await remote.park(r.id, null);
+        for (const e of history) await store.log(pair, "history", e); // after both writes: a stale retry logs once (bj6.55)
         if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
         if (p.mode === "match") counts.linked++;
         else if (p.mode !== "linked") counts.adopted++;
@@ -821,6 +845,7 @@ async function run(pair, deps, opts, rep) {
         } catch (err) {
           if (!(isTyped(err) && err.class === "missing")) throw err;
         }
+        if (cur && cur.projectId !== pair.projectId) cur = null; // moved out of scope: restore a fresh task here (bj6.49)
       }
       if (cur && cur.markerGuid !== null) {
         op = "resolve";
@@ -899,7 +924,7 @@ async function run(pair, deps, opts, rep) {
     const del = kind === "gone" && pair.deleteMode === "delete";
     steps.push({
       stage: 70,
-      writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid }],
+      writes: [{ op: del ? "delete" : "park", side: "thymer", ref: l.guid, title: l.task.title }],
       async run() {
         if (kind === "moved") {
           await store.park(l.guid, "moved");
@@ -921,7 +946,7 @@ async function run(pair, deps, opts, rep) {
     const del = kind === "gone" && pair.deleteMode === "delete";
     steps.push({
       stage: 70,
-      writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id }],
+      writes: [{ op: del ? "delete" : "park", side: "vikunja", ref: r.id, title: r.task.title }],
       async run() {
         if (kind === "moved") {
           await remote.park(r.id, "moved");
@@ -944,7 +969,7 @@ async function run(pair, deps, opts, rep) {
     const line = localByGuid.get(d.guid);
     steps.push({
       stage: 70,
-      writes: [{ op: "delete", side: "vikunja", ref: d.loser.id }],
+      writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
       async run() {
         await store.log(pair, "tombstone", tomb(d.winner.task, line?.meta?.base ?? null, d.guid, d.loser.id, "vikunja", line?.recordGuid ?? null, "duplicate"));
         await remote.remove(d.loser.id);
@@ -956,7 +981,7 @@ async function run(pair, deps, opts, rep) {
   for (const { l, kind } of parkLocal) {
     steps.push({
       stage: 70,
-      writes: [{ op: "park", side: "thymer", ref: l.guid }],
+      writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title }],
       async run() {
         await store.park(l.guid, kind);
         counts.parked++;
@@ -967,7 +992,7 @@ async function run(pair, deps, opts, rep) {
   for (const { r, kind } of parkRemote) {
     steps.push({
       stage: 70,
-      writes: [{ op: "park", side: "vikunja", ref: r.id }],
+      writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title }],
       async run() {
         await remote.park(r.id, kind);
         counts.parked++;
