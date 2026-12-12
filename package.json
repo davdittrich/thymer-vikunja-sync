@@ -1,0 +1,23 @@
+{
+  "name": "thymer-vikunja-sync",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node dev.js",
+    "build": "node dev.js --once",
+    "test": "node --test test/",
+    "check": "tsc -p jsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "chokidar": "6.0.1",
+    "chrome-remote-interface": "0.34.0",
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

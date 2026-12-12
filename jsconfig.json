@@ -1,0 +1,28 @@
+{
+    "compilerOptions": {
+        "checkJs": true,
+        "allowJs": true,
+        "strict": true,
+        "declaration": true,
+        "target": "ES2022",
+        "module": "Node16",
+        "moduleResolution": "node16",
+        "esModuleInterop": true,
+        "allowSyntheticDefaultImports": true,
+        "resolveJsonModule": true,
+        "skipLibCheck": true,
+        "forceConsistentCasingInFileNames": true
+    },
+    "include": [
+        "types.d.ts",
+        "asset-types.d.ts",
+        "plugin.js",
+        "src/**/*.js",
+        "test/**/*.js"
+    ],
+    "exclude": [
+        "dist",
+        "diagnostics",
+        "node_modules"
+    ]
+}
