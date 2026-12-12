@@ -106,15 +106,33 @@ reaches Vikunja.
 2. Open the record "VS-Test tasks" in a panel.
 3. Run `Vikunja Sync: Activate pair`. Choose **Use it** when the plugin offers
    the open record. (This checks the adopt option.)
-4. The dry run appears. **Pass criterion:** it says 30 to link, 10 create in
-   Vikunja, 5 create in Thymer, and lists ambiguous matches if any. Claude
-   confirms through the MCP and one Vikunja request that nothing was written
-   so far.
+4. The dry run appears. **Pass criterion:** it says 40 create in Vikunja and
+   35 create in Thymer (the two sides share no titles, so nothing links).
+   Claude confirms through the MCP and one Vikunja request that nothing was
+   written so far.
 5. Choose **Confirm**.
-6. Run `Vikunja Sync: Audit`. **Pass:** 45 linked, 0 double claims, 0 unlinked.
+6. Run `Vikunja Sync: Audit`. **Pass:** 75 linked, 0 double claims, 0 unlinked.
 7. Run `Vikunja Sync: Sync now`. **Pass:** nothing written. Claude compares a
    snapshot of the Thymer record and of the Vikunja tasks (`updated` stamps)
    from before and after.
+
+## Step 4b: first-sync matching (Claude)
+
+The VS-Test fixtures share no titles, so they cannot show matching. Claude
+makes a second, small pair: a collection `VS-Match` with the record "VS-Match
+tasks" (11 lines) and a Vikunja project "VS-Match" (9 tasks), about 12
+requests.
+
+| Side | Content |
+| --- | --- |
+| Thymer | `match A` to `match E` with the due dates 1 to 5 March; `twin` three times, due 10 April; `only in Thymer 1` to `3` |
+| Vikunja | `match A` to `match E` with the same due dates; `twin` twice, due 10 April; `only in Vikunja 1` and `2` |
+
+**Pass (seen live on 2026-12-12):** the dry run says "3 create in Vikunja, 2
+create in Thymer, 5 link in Vikunja, 3 park in Thymer, 2 park in Vikunja".
+After **Confirm**, the audit says 10 linked, 0 double claims, 0 unlinked, parked
+3/2. The five `match` tasks keep their due dates. The `twin` tasks carry the
+label `thymer-unmatched` in Vikunja and the tag `#vikunja-unmatched` in Thymer.
 
 ## Step 5: CUJ 2 (a Thymer task reaches Vikunja)
 
