@@ -34,7 +34,6 @@ const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stal
 const ASK_MS = 120_000;
 const LOAD_DELAY_MS = 3_000; // diagnostics/plugin.js:929 started its autorun 3 s after onLoad
 const BUSY = "Another window runs this pair";
-const BUSY_HERE = "This window already runs this pair";
 const NO_TOKEN = "Set the server address and token in the settings first.";
 const ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
 const HALTS = /** @type {Record<string, string>} */ ({
@@ -117,6 +116,13 @@ function planText(plan) {
   return plan.length ? [...n].map(([k, v]) => `${v} ${k}`).join(", ") : "nothing to write";
 }
 
+/** The writes of a plan by name, at most 20 lines and then the number of the rest. @param {PlannedWrite[]} plan */
+function planLines(plan) {
+  const lines = plan.slice(0, 20).map((w) => `${w.op}${w.why ? ` (${w.why})` : ""} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.title}`);
+  if (plan.length > 20) lines.push(`and ${plan.length - 20} more`);
+  return lines.join("\n");
+}
+
 /** @param {RunReport} r @returns {string} */
 function describeReport(r) {
   const e = r.errors[0];
@@ -128,7 +134,12 @@ function describeReport(r) {
   return `${r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
 }
 
-/** @param {string} tag @param {Record<string, any>} [props] @param {...(Node | string)} kids */
+/**
+ * @typedef {{ type?: string, value?: string, textContent?: string, placeholder?: string, style?: string, ariaLabel?: string,
+ *   autocomplete?: string, hidden?: boolean, selected?: boolean, onclick?: () => void }} Props
+ */
+
+/** @param {string} tag @param {Props} [props] @param {...(Node | string)} kids */
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
   Object.assign(el, props);
@@ -142,7 +153,6 @@ export class Plugin extends AppPlugin {
   store = /** @type {TaskStore} */ (/** @type {unknown} */ (null));
   /** @type {Map<string, PairState>} */ pairs = new Map();
   /** @type {Map<string, Cache>} */ caches = new Map();
-  /** @type {Set<string>} in-window run flags, the fallback when Web Locks are missing */ held = new Set();
   /** Runs of all pairs go one after another. @type {Promise<unknown>} */ chain = Promise.resolve();
   /** @type {Array<() => void>} */ cleanup = [];
   /** @type {PluginStatusBarItem | null} */ bar = null;
@@ -179,10 +189,8 @@ export class Plugin extends AppPlugin {
     window.addEventListener("focus", onFocus);
     this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
     const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 60_000);
-    const load = setTimeout(() => {
-      void this.checkVersion();
-      this.all({ type: "load" });
-    }, LOAD_DELAY_MS);
+    // The check first: a rejected token halts the pairs before the load run would send it again.
+    const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => this.all({ type: "load" })), LOAD_DELAY_MS);
     this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
   }
 
@@ -222,12 +230,14 @@ export class Plugin extends AppPlugin {
     s.pending = d.pending;
     if (d.halt !== undefined) s.authHalt = d.halt === "auth";
     if (d.persist?.lastFull !== undefined) localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
-    if (d.halt === "auth") {
-      // One token serves every pair: halt them all, so runs already queued on the chain also stop.
-      for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
-      this.setStatus("Token rejected: syncing stops until the token changes");
-    }
+    if (d.halt === "auth") this.haltAuth();
     return d;
+  }
+
+  /** One token serves every pair: halt them all, so runs already queued on the chain also stop. */
+  haltAuth() {
+    for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
+    this.setStatus("Token rejected: syncing stops until the token changes");
   }
 
   // ---- one run -------------------------------------------------------------------
@@ -285,7 +295,7 @@ export class Plugin extends AppPlugin {
     return report;
   }
 
-  /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. A held lock sets the status; a command (`loud`) also shows a toast. @template T @param {Pair} pair @param {boolean} loud @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
+  /** One lock per pair (Q15: navigator.locks ran); without Web Locks the run goes ahead (runs of one window are already chained). A held lock sets the status; a command (`loud`) also shows a toast. @template T @param {Pair} pair @param {boolean} loud @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
   async locked(pair, loud, fn) {
     /** @param {string} text */
     const busy = (text) => {
@@ -298,13 +308,7 @@ export class Plugin extends AppPlugin {
       const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => (lock ? fn() : "held"));
       return r === "held" ? busy(BUSY) : r;
     }
-    if (this.held.has(pair.id)) return busy(BUSY_HERE);
-    this.held.add(pair.id);
-    try {
-      return await fn();
-    } finally {
-      this.held.delete(pair.id);
-    }
+    return fn();
   }
 
   /** @returns {{ remote: VikunjaRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
@@ -421,10 +425,10 @@ export class Plugin extends AppPlugin {
       }
     }
     let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
-    const again = (/** @type {Report | null} */ x) => !!x && !x.errors.length && (x.halted === "plan-changed" || (x.mode === "dry" && !x.halted));
-    while (r && again(r)) {
+    const needsConfirm = (/** @type {Report | null} */ x) => !!x && !x.errors.length && (x.halted === "plan-changed" || (x.mode === "dry" && !x.halted));
+    while (r && needsConfirm(r)) {
       const plan = r.plan ?? [];
-      if (!(await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.`, "Confirm"))) return;
+      if (!(await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.\n${planLines(plan)}`, "Confirm"))) return;
       r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
     }
     if (!r || r.errors.length || r.halted || wasActive) return; // a save reloads the plugin; an active pair has nothing to save
@@ -435,8 +439,7 @@ export class Plugin extends AppPlugin {
     const made = this.makeRemote();
     if ("error" in made) return this.show(made.error);
     const c = await made.remote.check();
-    this.warning = c.warning ?? "";
-    this.setStatus(this.lastText);
+    this.noteCheck(c);
     this.show(c.result === "ok" ? `Connection ok (Vikunja ${c.version ?? "unknown"}). ${c.warning ?? ""}` : `${c.result === "network" ? "Network or CORS problem" : c.result}. Origin: ${c.origin}. ${c.fix ?? ""}`);
   }
 
@@ -444,8 +447,14 @@ export class Plugin extends AppPlugin {
   async checkVersion() {
     const made = this.makeRemote();
     if ("error" in made) return;
-    this.warning = (await made.remote.check()).warning ?? "";
-    this.setStatus(this.lastText);
+    this.noteCheck(await made.remote.check());
+  }
+
+  /** The status after a connection check; a rejected token halts every pair. @param {{ result: string, warning?: string }} c */
+  noteCheck(c) {
+    this.warning = c.warning ?? "";
+    if (c.result === "auth") this.haltAuth();
+    else this.setStatus(this.lastText);
   }
 
   /** @param {"conflicts" | "tombstones"} kind */
@@ -477,13 +486,13 @@ export class Plugin extends AppPlugin {
     const draft = JSON.parse(JSON.stringify(this.cfg));
     const auth = readAuth();
     const field = (/** @type {string} */ label, /** @type {HTMLElement} */ input) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input);
-    const input = (/** @type {Record<string, any>} */ props, /** @type {(v: string) => void} */ on) => {
+    const input = (/** @type {Props} */ props, /** @type {(v: string) => void} */ on) => {
       const el = /** @type {HTMLInputElement} */ (h("input", props));
       el.oninput = () => on(el.value);
       return el;
     };
-    const select = (/** @type {Array<[string, string]>} */ options, /** @type {string} */ value, /** @type {(v: string) => void} */ on) => {
-      const el = /** @type {HTMLSelectElement} */ (h("select", {}, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value }))));
+    const select = (/** @type {Array<[string, string]>} */ options, /** @type {string} */ value, /** @type {(v: string) => void} */ on, /** @type {string} */ label) => {
+      const el = /** @type {HTMLSelectElement} */ (h("select", { ariaLabel: label }, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value }))));
       el.onchange = () => on(el.value);
       return el;
     };
@@ -501,13 +510,13 @@ export class Plugin extends AppPlugin {
     const rows = h("div");
     const draw = () => {
       rows.replaceChildren(...draft.pairs.map((p) => h("div", { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
-        select([...(cols.some((c) => c.getGuid() === p.collectionGuid) ? [] : [/** @type {[string, string]} */ ([p.collectionGuid, p.collectionGuid ? "Missing collection" : "Choose a collection"])]), ...cols.map((c) => /** @type {[string, string]} */ ([c.getGuid(), c.getName()]))], p.collectionGuid, (v) => (p.collectionGuid = v)),
+        select([...(cols.some((c) => c.getGuid() === p.collectionGuid) ? [] : [/** @type {[string, string]} */ ([p.collectionGuid, p.collectionGuid ? "Missing collection" : "Choose a collection"])]), ...cols.map((c) => /** @type {[string, string]} */ ([c.getGuid(), c.getName()]))], p.collectionGuid, (v) => (p.collectionGuid = v), "Collection"),
         // The stored value stays the numeric ID; the names only help to pick it.
         projects.length
-          ? select([...(projects.some((x) => x.id === p.projectId) ? [] : [/** @type {[string, string]} */ ([String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"])]), ...projects.map((x) => /** @type {[string, string]} */ ([String(x.id), x.title]))], String(p.projectId), (v) => (p.projectId = Number(v)))
-          : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => (p.projectId = Number(v))),
-        select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => (p.deleteMode = /** @type {Pair["deleteMode"]} */ (v))),
-        select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => (p.prefer = /** @type {Pair["prefer"]} */ (v))),
+          ? select([...(projects.some((x) => x.id === p.projectId) ? [] : [/** @type {[string, string]} */ ([String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"])]), ...projects.map((x) => /** @type {[string, string]} */ ([String(x.id), x.title]))], String(p.projectId), (v) => (p.projectId = Number(v)), "Vikunja project")
+          : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID", ariaLabel: "Vikunja project" }, (v) => (p.projectId = Number(v))),
+        select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => (p.deleteMode = /** @type {Pair["deleteMode"]} */ (v)), "Delete mode"),
+        select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => (p.prefer = /** @type {Pair["prefer"]} */ (v)), "Preferred side"),
         h("span", { textContent: p.active ? " active " : " inactive " }),
         // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
         h("button", { textContent: p.active ? "Re-activate" : "Activate", onclick: () => void this.guard(async () => {
@@ -529,7 +538,7 @@ export class Plugin extends AppPlugin {
       field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => (draft.fullMinutes = Number(v)))),
       rows,
       h("button", { textContent: "Add pair", onclick: () => { draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols[0]?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false }); draw(); } }),
-      h("button", { textContent: "Save", onclick: () => void this.guard(async () => { await this.saveSettings(draft, token.value); token.value = ""; }) }),
+      h("button", { textContent: "Save", onclick: () => void this.guard(async () => { if (await this.saveSettings(draft, token.value)) token.value = ""; }) }),
       h("button", { textContent: "Test connection", onclick: () => void this.guard(() => this.testConnection()) }),
     );
     projects = await this.loadProjects();
@@ -547,7 +556,7 @@ export class Plugin extends AppPlugin {
     }
   }
 
-  /** @param {Config} draft @param {string} typedToken */
+  /** @param {Config} draft @param {string} typedToken @returns {Promise<boolean>} false when nothing was saved */
   async saveSettings(draft, typedToken) {
     const next = { ...draft, baseUrl: draft.baseUrl.trim().replace(/\/+$/, "") };
     const token = typedToken.trim();
@@ -555,17 +564,25 @@ export class Plugin extends AppPlugin {
     try {
       createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: (input, init) => globalThis.fetch(input, init) }); // refuses an unsafe address; sends nothing
     } catch (e) {
-      return this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
+      this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
+      return false;
     }
     const problem = configProblem(next, next.baseUrl);
-    if (problem) return this.show(`Not saved: ${problem}.`);
+    if (problem) {
+      this.show(`Not saved: ${problem}.`);
+      return false;
+    }
     const rebind = !auth || auth.baseUrl !== next.baseUrl;
-    if (rebind && !token) return this.show("Enter the token for this server address.");
-    if (rebind && auth && !(await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm"))) return;
+    if (rebind && !token) {
+      this.show("Enter the token for this server address.");
+      return false;
+    }
+    if (rebind && auth && !(await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm"))) return false;
     // The token goes to device storage only, never into the shared configuration.
     if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
     if (!same(next, this.cfg)) await this.saveConfig(next);
     else if (token) this.all({ type: "token" });
+    return true;
   }
 
   /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next */

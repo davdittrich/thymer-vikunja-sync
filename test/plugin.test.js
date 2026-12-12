@@ -490,7 +490,6 @@ describe("a held pair lock is told to the user (bj6.115)", () => {
   });
   for (const [mode, setup, MSG] of /** @type {Array<[string, (p: any) => void, RegExp]>} */ ([
     ["Web Lock held elsewhere", () => useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } }), /Another window runs this pair/],
-    ["in-window flag held", (p) => (useNavigator({}), p.held.add("a")), /This window already runs this pair/],
   ])) {
     for (const name of ["Sync now", "Dry run", "Audit", "Activate"]) {
       test(`${name}, ${mode}: one toast and the status`, async () => {
@@ -688,5 +687,187 @@ describe("Activate with zero pairs (bj6.119)", () => {
     await p.activate();
     assert.equal(toasts.length, 1);
     assert.match(toasts[0].message, /Add a pair/);
+  });
+});
+
+/** Lets the pending promise chains run; setImmediate stays real under mocked timers. */
+const flush = async () => {
+  for (let i = 0; i < 50; i++) await new Promise((r) => g.setImmediate(r));
+};
+/** /info answers; every authenticated request gets `status`. */
+const tokenAnswers = (/** @type {number} */ status) => (/** @type {string} */ url) =>
+  url.endsWith("/info")
+    ? new Response(JSON.stringify({ version: "0.24.0" }), { status: 200 })
+    : new Response("[]", { status, headers: { "x-pagination-total-pages": "1" } });
+const authed = () => requests.filter((u) => !u.endsWith("/info"));
+
+describe("a rejected token stops at the first request (bj6.134)", () => {
+  test("plugin load sends exactly one authenticated request and halts every pair", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    own("window", { addEventListener() {}, removeEventListener() {} });
+    own("DateTime", {});
+    answer = tokenAnswers(401);
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const p = /** @type {any} */ (new Plugin());
+    p.getConfiguration = () => ({ custom: { baseUrl: "https://vikunja.example", pairs: [pr, pair("b", 8)] } });
+    p.data = {};
+    p.ui = {
+      addToaster: () => ({ destroy() {} }),
+      addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }),
+      registerCustomPanelType() {},
+      addCommandPaletteCommand: () => ({ remove() {} }),
+    };
+    p.onLoad();
+    p.store = fakeStore();
+    await p.store.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    t.mock.timers.tick(3_000);
+    // the adapter may wait on a timer between requests
+    for (let i = 0; i < 20; i++) {
+      await flush();
+      t.mock.timers.tick(1_000);
+    }
+    p.onUnload();
+    assert.equal(authed().length, 1, authed().join(" "));
+    assert.equal(p.pairState("a").authHalt, true);
+    assert.equal(p.pairState("b").authHalt, true);
+  });
+
+  test("Test connection with a rejected token halts every pair; the next tick sends nothing", async () => {
+    answer = tokenAnswers(401);
+    const p = make([pair("a"), pair("b")]);
+    await p.testConnection();
+    assert.equal(p.pairState("a").authHalt, true);
+    assert.equal(p.pairState("b").authHalt, true);
+    assert.match(p.lastText, /Token rejected/);
+    requests.length = 0;
+    p.all({ type: "tick" });
+    await flush();
+    assert.deepEqual(requests, []);
+  });
+
+  test("positive control: an accepted token sets no halt", async () => {
+    answer = tokenAnswers(200);
+    const p = make([pair("a")]);
+    await p.testConnection();
+    assert.equal(p.pairState("a").authHalt, false);
+  });
+});
+
+describe("the pair controls are named for screen readers (bj6.138)", () => {
+  /** @param {(url: string) => Response} projects */
+  async function labels(projects) {
+    answer = projects;
+    const p = make([pair("a")]);
+    const root = settingsRoot();
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    await p.renderSettings({ getElement: () => root });
+    return nodes(root).filter((n) => n.tag === "select" || (n.tag === "input" && n.ariaLabel)).map((n) => [n.tag, n.ariaLabel]);
+  }
+
+  test("with the number input (no project list)", async () => {
+    assert.deepEqual(await labels(() => new Response("{}", { status: 404 })), [["select", "Collection"], ["input", "Vikunja project"], ["select", "Delete mode"], ["select", "Preferred side"]]);
+  });
+
+  test("with the project select", async () => {
+    const got = await labels(() => new Response(JSON.stringify([{ id: 7, title: "Home Lab" }]), { status: 200, headers: { "x-pagination-total-pages": "1" } }));
+    assert.deepEqual(got, [["select", "Collection"], ["select", "Vikunja project"], ["select", "Delete mode"], ["select", "Preferred side"]]);
+  });
+});
+
+describe("Save keeps the typed token when it refuses (bj6.139)", () => {
+  /** @param {Partial<Pair>} [over] */
+  const draftOf = (over = {}) => ({ baseUrl: "https://vikunja.example", intervalMinutes: 5, fullMinutes: 60, pairs: [{ ...pair("a"), ...over }] });
+
+  for (const [name, d, typed] of /** @type {Array<[string, any, string]>} */ ([
+    ["an unsafe address", { ...draftOf(), baseUrl: "http://vikunja.example" }, "newtok"],
+    ["a configuration problem", draftOf({ projectId: 0 }), "newtok"],
+    ["a new address without a token", { ...draftOf(), baseUrl: "https://other.example" }, ""],
+    ["a declined rebind", { ...draftOf(), baseUrl: "https://other.example" }, "newtok"],
+  ])) {
+    test(`saveSettings returns false for ${name}`, async () => {
+      const p = make([pair("a")]);
+      p.saveConfig = async () => assert.fail("not saved");
+      p.ask = async () => false;
+      assert.equal(await p.saveSettings(d, typed), false);
+    });
+  }
+
+  test("saveSettings returns true when it accepts the token", async () => {
+    const p = make([pair("a")]);
+    p.autoRun = () => Promise.resolve(null);
+    assert.equal(await p.saveSettings(draftOf(), "newtok"), true);
+  });
+
+  /** Renders the panel, types a token and clicks Save. @param {number} projectId */
+  async function clickSave(projectId) {
+    const p = make([pair("a", projectId)]);
+    p.autoRun = () => Promise.resolve(null);
+    const root = settingsRoot();
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    await p.renderSettings({ getElement: () => root });
+    const token = nodes(root).find((n) => n.type === "password");
+    token.value = "newtok";
+    nodes(root).find((n) => n.textContent === "Save").onclick();
+    await flush();
+    return token;
+  }
+
+  test("a refused Save keeps the field", async () => {
+    assert.equal((await clickSave(0)).value, "newtok");
+    assert.match(toasts[0].message, /projectId/);
+  });
+
+  test("an accepted Save clears the field and stores the token", async () => {
+    assert.equal((await clickSave(7)).value, "");
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, "newtok");
+  });
+});
+
+describe("Activate lists the planned writes by title (bj6.181)", () => {
+  /** @param {number} count */
+  async function confirmText(count, extra = {}) {
+    const plan = Array.from({ length: count }, (_, i) => ({ op: "create", side: "vikunja", ref: `r${i}`, title: `task ${i + 1}`, ...extra }));
+    const p = make([{ ...pair("a"), active: false }]);
+    p.exec = async () => ({ kind: "full", mode: "dry", errors: [], counts: {}, plan });
+    p.store = { roles: async () => ({ target: ["t1"] }) };
+    /** @type {string[]} */ const asked = [];
+    p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (asked.push(m), false);
+    await p.activate("a");
+    assert.equal(asked.length, 1);
+    return /** @type {string} */ (asked[0]);
+  }
+
+  test("kind and title, one per line, the first 20 and the number of the rest", async () => {
+    const lines = (await confirmText(25)).split("\n");
+    assert.ok(lines.includes("create in Vikunja: task 1"), lines.join("|"));
+    assert.ok(lines.includes("create in Vikunja: task 20"));
+    assert.ok(lines.includes("and 5 more"));
+    assert.ok(!lines.some((l) => l.endsWith("task 21")));
+  });
+
+  test("a park line says why", async () => {
+    const text = await confirmText(1, { op: "park", why: "unmatched" });
+    assert.match(text, /park \(unmatched\) in Vikunja: task 1/);
+  });
+
+  test("a short plan lists every write and no 'more' line", async () => {
+    const text = await confirmText(2);
+    assert.match(text, /create in Vikunja: task 1\ncreate in Vikunja: task 2/);
+    assert.doesNotMatch(text, /more/);
+  });
+});
+
+describe("without Web Locks a run goes ahead (bj6.157)", () => {
+  test("the body runs", async () => {
+    const saved = Object.getOwnPropertyDescriptor(g, "navigator");
+    Object.defineProperty(g, "navigator", { value: {}, configurable: true, writable: true });
+    try {
+      const p = make([pair("a")]);
+      let ran = 0;
+      await p.exec(pair("a"), "full", async () => (ran++, { kind: "full", mode: "apply", errors: [] }), false);
+      assert.equal(ran, 1);
+    } finally {
+      if (saved) Object.defineProperty(g, "navigator", saved);
+    }
   });
 });
