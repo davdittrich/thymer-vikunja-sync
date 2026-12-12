@@ -1238,7 +1238,11 @@ class Plugin extends AppPlugin {
 			}
 		}
 		st.objects = left.length ? st.objects.filter((o) => left.some((l) => l.startsWith(o.kind + " " + o.id))) : [];
-		if (!left.length) st.phase = "cleaned";
+		if (!left.length) {
+			st.phase = "cleaned";
+			// The projects are gone: forget their ids, or the next ensureProject returns a dead one.
+			for (const k of Object.keys(st.notes)) if (k.startsWith("project.") || k === "fixtures") delete st.notes[k];
+		}
 		await this.saveState(st);
 		await this.writeLine(left.length ? "Clean up incomplete. Not deleted: " + left.join("; ") : "Clean up done: every recorded object answers not found.");
 	}
