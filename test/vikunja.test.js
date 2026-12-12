@@ -1,0 +1,881 @@
+// @ts-check
+// Adapter tests of the Vikunja task remote (design file 13). The adapter runs
+// against an injected fetch: a small in-memory Vikunja that models the behavior
+// recorded in Milestone 0 (a title-only update resets omitted fields, 50 per page,
+// `updated` with second precision and an offset, no `/tasks/all`, 404 on deleted).
+
+// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
+import { describe, it } from "node:test";
+// @ts-ignore same reason
+import assert from "node:assert/strict";
+import { MIN_GAP_MS, createRemote, htmlToText, textToHtml } from "../src/vikunja.js";
+import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS } from "../src/engine.js";
+import { remoteContract } from "./contract.js";
+
+/**
+ * @typedef {import("../src/engine.js").Task} Task
+ * @typedef {{ id: number, title: string }} Label
+ * @typedef {{ method: string, path: string, search: URLSearchParams, headers: Headers, init: RequestInit, body: any, url: string }} Entry
+ * @typedef {{ pageSize?: number, composite?: boolean, tick?: number, version?: string, noHeaders?: boolean,
+ *   latency?: boolean, onRequest?: (e: Entry, n: number) => Response | undefined | Promise<Response | undefined> }} ServerOpts
+ */
+
+const eq = assert.equal;
+const deep = assert.deepEqual;
+const TOKEN = "tk_SECRET_0123456789";
+const BASE = "http://localhost:3456";
+const ORIGIN = "https://app.thymer.example";
+const ZERO = "0001-01-01T00:00:00Z";
+
+/** @param {number} s epoch seconds @returns {string} second precision with a +02:00 offset, as the server writes it */
+const fmt = (s) => new Date((s + 7200) * 1000).toISOString().replace(/\.\d+Z$/, "+02:00");
+
+/** @param {unknown} body @param {number} [status] @param {Record<string, string>} [headers] */
+const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+/** An in-memory Vikunja, reached only through `fetch`. @param {ServerOpts} [o] */
+function fakeServer(o = {}) {
+  const pageSize = o.pageSize ?? 50;
+  const composite = o.composite ?? true;
+  const tick = o.tick ?? 1;
+  let clock = 1_800_000_000;
+  let nextId = 1;
+  let nextLabel = 1;
+  let inflight = 0;
+  let maxInflight = 0;
+  /** @type {Map<number, any>} */ const tasks = new Map();
+  /** @type {Map<number, Label>} */ const labels = new Map();
+  /** @type {Entry[]} */ const log = [];
+
+  const stamp = () => {
+    const s = clock;
+    clock += tick;
+    return fmt(s);
+  };
+  /** @param {string} title */
+  const label = (title) => {
+    for (const l of labels.values()) if (l.title === title) return l;
+    const l = { id: nextLabel++, title };
+    labels.set(l.id, l);
+    return l;
+  };
+  /** @param {any} t */ const bump = (t) => void (t.updated = stamp());
+  const defaults = () => ({ title: "", description: "", done: false, due_date: ZERO, start_date: ZERO, priority: 0, hex_color: "", percent_done: 0 });
+  /** @param {number} projectId @param {any} [over] */
+  function blank(projectId, over = {}) {
+    const { labels: ls, parent, ...rest } = over;
+    const t = { id: nextId++, project_id: projectId, ...defaults(), labels: null, related_tasks: {}, updated: "", ...rest };
+    if (ls?.length) t.labels = ls.map((/** @type {string} */ x) => label(x));
+    if (parent) t.related_tasks = { parenttask: [{ id: parent }] };
+    bump(t);
+    tasks.set(t.id, t);
+    return t;
+  }
+  /** @param {string} u */ const ms = (u) => Date.parse(u) / 1000;
+
+  /** @param {Entry} e */
+  function listTasks(e) {
+    const f = e.search.get("filter") ?? "";
+    const m = /^project = (\d+)(?: && (.+))?$/.exec(f);
+    if (!m) return json({ message: "invalid filter" }, 400);
+    let rows = [...tasks.values()].filter((t) => t.project_id === Number(m[1]));
+    const rest = m[2];
+    if (rest) {
+      const ge = /^updated >= '(.+)'$/.exec(rest);
+      const co = /^\(updated > '(.+)' \|\| \(updated = '(.+)' && id > (\d+)\)\)$/.exec(rest);
+      if (ge) rows = rows.filter((t) => ms(t.updated) >= ms(/** @type {string} */ (ge[1])));
+      else if (co) {
+        if (!composite) return json({ message: "invalid filter" }, 400);
+        const u = ms(/** @type {string} */ (co[1]));
+        rows = rows.filter((t) => ms(t.updated) > u || (ms(t.updated) === u && t.id > Number(co[3])));
+      } else return json({ message: "invalid filter" }, 400);
+    }
+    const byUpdated = e.search.getAll("sort_by").includes("updated");
+    rows.sort((a, b) => (byUpdated ? ms(a.updated) - ms(b.updated) : 0) || a.id - b.id);
+    const per = Math.min(Number(e.search.get("per_page") ?? pageSize), pageSize);
+    const page = Number(e.search.get("page") ?? 1);
+    const total = Math.max(1, Math.ceil(rows.length / per));
+    return json(rows.slice((page - 1) * per, page * per), 200, o.noHeaders ? {} : { "x-pagination-total-pages": String(total), "x-pagination-result-count": String(rows.length) });
+  }
+
+  /** @param {Entry} e */
+  function route(e) {
+    const { method, path, body } = e;
+    /** @type {RegExpExecArray | null} */ let m;
+    if (method === "GET" && path === "/info") return json({ version: o.version ?? "v2.8.0" });
+    if (method === "GET" && path === "/projects") return json([{ id: 1, title: "P" }]);
+    if (method === "GET" && path === "/tasks") return listTasks(e);
+    if (method === "GET" && path === "/labels") {
+      const all = [...labels.values()];
+      const page = Number(e.search.get("page") ?? 1);
+      return json(all.slice((page - 1) * 50, page * 50), 200, { "x-pagination-total-pages": String(Math.max(1, Math.ceil(all.length / 50))) });
+    }
+    if (method === "PUT" && path === "/labels") return json(label(body.title), 201);
+    if ((m = /^\/projects\/(\d+)\/tasks$/.exec(path)) && method === "PUT") return json(blank(Number(m[1]), body), 201);
+    if ((m = /^\/tasks\/(\d+)$/.exec(path))) {
+      const t = tasks.get(Number(m[1]));
+      if (!t) return json({ message: "The task does not exist." }, 404);
+      if (method === "GET") return json(t);
+      if (method === "DELETE") {
+        tasks.delete(t.id);
+        return json({ message: "ok" });
+      }
+      if (method === "POST") {
+        Object.assign(t, defaults());
+        for (const k of Object.keys(defaults())) if (k in body) t[k] = body[k];
+        bump(t);
+        return json(t);
+      }
+    }
+    if ((m = /^\/tasks\/(\d+)\/labels\/bulk$/.exec(path)) && method === "POST") {
+      const t = tasks.get(Number(m[1]));
+      if (!t) return json({ message: "no" }, 404);
+      t.labels = body.labels.map((/** @type {{ id: number }} */ x) => labels.get(x.id)).filter(Boolean);
+      if (!t.labels.length) t.labels = null;
+      bump(t);
+      return json({ labels: t.labels ?? [] });
+    }
+    if ((m = /^\/tasks\/(\d+)\/relations$/.exec(path)) && method === "PUT") {
+      const t = tasks.get(Number(m[1]));
+      if (!t) return json({ message: "no" }, 404);
+      (t.related_tasks[body.relation_kind] ??= []).push({ id: body.other_task_id });
+      bump(t);
+      return json({ ok: true }, 201);
+    }
+    if ((m = /^\/tasks\/(\d+)\/relations\/(\w+)\/(\d+)$/.exec(path)) && method === "DELETE") {
+      const t = tasks.get(Number(m[1]));
+      if (!t) return json({ message: "no" }, 404);
+      const [kind, other] = [/** @type {string} */ (m[2]), Number(m[3])];
+      const list = (t.related_tasks[kind] ?? []).filter((/** @type {{ id: number }} */ x) => x.id !== other);
+      if (list.length) t.related_tasks[kind] = list;
+      else delete t.related_tasks[kind];
+      bump(t);
+      return json({ ok: true });
+    }
+    return json({ message: "not found" }, path.startsWith("/tasks/all") ? 400 : 404);
+  }
+
+  /** @type {typeof fetch} */
+  async function fetchImpl(input, init = {}) {
+    const u = new URL(String(input));
+    const entry = {
+      method: init.method ?? "GET",
+      path: u.pathname.replace(/^.*\/api\/v1/, ""),
+      search: u.searchParams,
+      headers: new Headers(init.headers),
+      init,
+      body: typeof init.body === "string" ? JSON.parse(init.body) : undefined,
+      url: u.href,
+    };
+    log.push(entry);
+    if (o.latency) {
+      inflight++;
+      maxInflight = Math.max(maxInflight, inflight);
+      await new Promise((r) => setTimeout(r, 2));
+      inflight--;
+    }
+    const custom = await o.onRequest?.(entry, log.length);
+    return custom ?? route(entry);
+  }
+
+  return {
+    fetch: fetchImpl,
+    log,
+    get maxInflight() { return maxInflight; },
+    /** @param {number} projectId @param {any} [over] */ seed: (projectId, over = {}) => blank(projectId, over).id,
+    /** @param {number} id @param {any} patch */ edit(id, patch) {
+      const t = tasks.get(id);
+      Object.assign(t, patch);
+      bump(t);
+    },
+    /** @param {number} id */ raw: (id) => tasks.get(id),
+    /** @param {number} id @param {number} projectId */ move(id, projectId) {
+      const t = tasks.get(id);
+      t.project_id = projectId;
+      bump(t);
+    },
+    /** @param {string} method @param {RegExp} re */ calls: (method, re) => log.filter((e) => e.method === method && re.test(e.path)),
+    /** @param {number} id */ labelTitles: (id) => (tasks.get(id)?.labels ?? []).map((/** @type {Label} */ l) => l.title).sort(),
+    labelCount: () => labels.size,
+  };
+}
+
+/** @param {ReturnType<typeof fakeServer>} server @param {{ baseUrl?: string, extra?: any, fetch?: typeof fetch }} [o] */
+function make(server, o = {}) {
+  const clock = { t: 0, sleeps: /** @type {number[]} */ ([]), at: /** @type {number[]} */ ([]) };
+  const remote = createRemote({
+    baseUrl: o.baseUrl ?? BASE,
+    token: TOKEN,
+    origin: ORIGIN,
+    fetch: /** @type {typeof fetch} */ ((u, i) => {
+      clock.at.push(clock.t);
+      return (o.fetch ?? server.fetch)(u, i);
+    }),
+    sleep: async (/** @type {number} */ ms) => {
+      clock.sleeps.push(ms);
+      clock.t += ms;
+    },
+    now: () => clock.t,
+    random: () => 1,
+    ...o.extra,
+  });
+  return { remote, clock };
+}
+
+/** @param {number} n @param {number} projectId @param {ReturnType<typeof fakeServer>} s */
+const seedMany = (n, projectId, s) => Array.from({ length: n }, (_, i) => s.seed(projectId, { title: `t${i}`, done: i % 5 === 0 }));
+
+/** An `onRequest` hook that answers one path with a fixed status. */
+const statusOn = (/** @type {string} */ path, /** @type {number} */ status, /** @type {Record<string, string>} */ headers = {}) => (/** @type {{ path: string }} */ e) =>
+  e.path === path ? new Response(JSON.stringify({ message: "x" }), { status, headers }) : undefined;
+
+// ---------------------------------------------------------------- G6
+
+describe("Vikunja adapter: check", () => {
+  it("G6: ok reads /info without the token, then the project list with it", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const c = await remote.check();
+    eq(c.result, "ok");
+    eq(c.version, "v2.8.0");
+    eq(c.warning, undefined);
+    eq(c.origin, ORIGIN);
+    deep(s.log.map((e) => e.path), ["/info", "/projects"]);
+    eq(s.log[0]?.headers.get("authorization"), null);
+    eq(s.log[1]?.headers.get("authorization"), `Bearer ${TOKEN}`);
+  });
+
+  it("G6: an older server adds a warning and still reports ok; a newer one adds none", async () => {
+    const old = await make(fakeServer({ version: "v2.7.3" })).remote.check();
+    eq(old.result, "ok");
+    assert.match(old.warning ?? "", /v2\.7\.3/);
+    eq((await make(fakeServer({ version: "v2.8.0" })).remote.check()).warning, undefined);
+    eq((await make(fakeServer({ version: "v2.10.0" })).remote.check()).warning, undefined);
+  });
+
+  /** @type {Array<[string, number, string, number]>} */
+  const cases = [
+    ["401 is auth", 401, "auth", 1],
+    ["403 is auth", 403, "auth", 1],
+    ["404 on the project list is missing", 404, "missing", 1],
+    ["429 is rate, after the retries", 429, "rate", 4],
+    ["500 is server, after the retries", 500, "server", 4],
+  ];
+  for (const [name, status, result, requests] of cases) {
+    it(`G6: ${name}, with a fix text`, async () => {
+      const s = fakeServer({ onRequest: statusOn("/projects", status) });
+      const c = await make(s).remote.check();
+      eq(c.result, result);
+      eq(c.origin, ORIGIN);
+      assert.ok((c.fix ?? "").length > 10);
+      eq(s.log.filter((e) => e.path === "/projects").length, requests);
+    });
+  }
+
+  it("G6: a 404 on /info is missing", async () => {
+    const s = fakeServer({ onRequest: statusOn("/info", 404) });
+    eq((await make(s).remote.check()).result, "missing");
+    eq(s.log.length, 1);
+  });
+
+  it("G6: a network error is network, with the origin and the CORS fixes, and no retry", async () => {
+    const s = fakeServer({ onRequest: () => { throw new TypeError("Failed to fetch"); } });
+    const c = await make(s).remote.check();
+    eq(c.result, "network");
+    assert.ok(c.fix?.includes(ORIGIN));
+    assert.match(c.fix ?? "", /CORS/);
+    eq(s.log.length, 1);
+  });
+
+  it("G6: every non-ok outcome has its own fix text", async () => {
+    /** @type {string[]} */ const fixes = [];
+    for (const status of [401, 404, 429, 500]) fixes.push((await make(fakeServer({ onRequest: statusOn("/projects", status) })).remote.check()).fix ?? "");
+    fixes.push((await make(fakeServer({ onRequest: () => { throw new TypeError("x"); } })).remote.check()).fix ?? "");
+    eq(new Set(fixes).size, 5);
+  });
+});
+
+// ---------------------------------------------------------------- G7
+
+describe("Vikunja adapter: token and origin", () => {
+  it("G7: 401 and 403 cause exactly one request", async () => {
+    for (const status of [401, 403]) {
+      const s = fakeServer({ onRequest: statusOn("/tasks/1", status) });
+      await assert.rejects(make(s).remote.get(1), (/** @type {any} */ e) => e.class === "auth" && e.status === status);
+      eq(s.log.length, 1);
+    }
+  });
+
+  it("G7: the token is in no error text", async () => {
+    /** @type {unknown[]} */ const errors = [];
+    const fetches = [
+      () => { throw new TypeError(`request to ${BASE} failed, header Bearer ${TOKEN}`); },
+      () => new Response(JSON.stringify({ message: `bad token ${TOKEN}` }), { status: 401 }),
+      () => new Response(JSON.stringify({ message: `bad ${TOKEN}` }), { status: 500 }),
+      () => new Response(JSON.stringify({ message: `bad ${TOKEN}` }), { status: 404 }),
+      () => new Response(`not json ${TOKEN}`, { status: 200 }),
+    ];
+    for (const f of fetches) {
+      const s = fakeServer({ onRequest: f });
+      try {
+        await make(s).remote.get(1);
+      } catch (e) {
+        errors.push(e);
+      }
+      const c = await make(fakeServer({ onRequest: f })).remote.check();
+      errors.push(c);
+    }
+    assert.ok(errors.length >= 10);
+    for (const e of errors) {
+      assert.ok(!JSON.stringify(e).includes(TOKEN), JSON.stringify(e));
+      assert.ok(!String(/** @type {any} */ (e)?.message ?? "").includes(TOKEN));
+    }
+  });
+
+  it("G7: no redirect is followed: every request says redirect error, and a redirect fails as network", async () => {
+    const s = fakeServer();
+    await make(s).remote.check();
+    await make(s).remote.list(1, {});
+    for (const e of s.log) eq(e.init.redirect, "error");
+    // a real fetch with redirect "error" rejects with a TypeError; the fake does the same on a 302
+    /** @type {string[]} */ const seen = [];
+    const redirecting = /** @type {typeof fetch} */ (async (u, i) => {
+      seen.push(String(u));
+      if (i?.redirect === "error") throw new TypeError("redirect mode is set to error");
+      return new Response(null, { status: 302, headers: { location: "https://evil.example/" } });
+    });
+    const { remote } = make(fakeServer(), { fetch: redirecting });
+    await assert.rejects(remote.get(1), (/** @type {any} */ e) => e.class === "network");
+    eq(seen.length, 1);
+    assert.ok(seen.every((u) => u.startsWith(BASE)));
+  });
+
+  it("G7: a response from another origin is refused as network", async () => {
+    const s = fakeServer({ onRequest: () => Object.defineProperty(new Response("{}", { status: 200 }), "url", { value: "https://evil.example/api/v1/tasks/1" }) });
+    await assert.rejects(make(s).remote.get(1), (/** @type {any} */ e) => e.class === "network" && !JSON.stringify(e).includes(TOKEN));
+  });
+
+  it("G7: /api/v1/info carries no token; every other request does", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    await remote.check();
+    await remote.list(1, {});
+    for (const e of s.log) eq(e.headers.get("authorization"), e.path === "/info" ? null : `Bearer ${TOKEN}`);
+  });
+
+  it("G7: a plain-HTTP address that is not loopback throws insecure and sends zero requests", () => {
+    for (const baseUrl of ["http://vikunja.example.com", "http://192.168.1.5:3456", "http://10.0.0.1", "http://localhost.evil.example", "http://127.0.0.1.evil.example", "ftp://x.example", "not a url"]) {
+      const s = fakeServer();
+      assert.throws(() => make(s, { baseUrl }), (/** @type {any} */ e) => e.class === "insecure" && typeof e.fix === "string" && !JSON.stringify(e).includes(TOKEN), baseUrl);
+      eq(s.log.length, 0);
+    }
+  });
+
+  it("G7: https and loopback http are accepted", () => {
+    for (const baseUrl of ["https://vikunja.example.com", "http://localhost:3456", "http://127.0.0.1:3456", "http://127.5.5.5", "http://[::1]:3456"]) {
+      assert.doesNotThrow(() => make(fakeServer(), { baseUrl }), baseUrl);
+    }
+  });
+
+  it("G7: the address is normalized once: no trailing slash, a path prefix is kept", async () => {
+    const s = fakeServer();
+    await make(s, { baseUrl: "https://v.example/sub/" }).remote.check();
+    deep(s.log.map((e) => e.url), ["https://v.example/sub/api/v1/info", "https://v.example/sub/api/v1/projects"]);
+  });
+});
+
+// ---------------------------------------------------------------- transport
+
+describe("Vikunja adapter: transport", () => {
+  it("every request carries an abort signal; a request that hangs fails as server timeout, never retried for create", async () => {
+    const s = fakeServer();
+    await make(s).remote.get(s.seed(1, {}));
+    assert.ok(s.log.every((e) => e.init.signal instanceof AbortSignal));
+    /** @type {string[]} */ const seen = [];
+    const hang = /** @type {typeof fetch} */ ((u, i) => {
+      seen.push(`${i?.method} ${u}`);
+      return new Promise((_, rej) => i?.signal?.addEventListener("abort", () => rej(i.signal?.reason)));
+    });
+    const { remote } = make(s, { fetch: hang, extra: { timeoutMs: 20 } });
+    await assert.rejects(remote.create(1, task(), null), (/** @type {any} */ e) => e.class === "server" && /timeout/i.test(e.message));
+    eq(seen.length, 1);
+  });
+
+  it("reads retry 5xx up to 3 times with the backoff ceilings, then fail", async () => {
+    const s = fakeServer({ onRequest: statusOn("/tasks/1", 503) });
+    const { remote, clock } = make(s);
+    await assert.rejects(remote.get(1), (/** @type {any} */ e) => e.class === "server" && e.status === 503);
+    eq(s.log.length, 4);
+    deep(clock.sleeps, RETRY_MAX_MS);
+  });
+
+  it("full jitter: the delay is random() times the ceiling", async () => {
+    const s = fakeServer({ onRequest: statusOn("/tasks/1", 500) });
+    const { remote, clock } = make(s, { extra: { random: () => 0.5 } });
+    await assert.rejects(remote.get(1));
+    deep(clock.sleeps, RETRY_MAX_MS.map((m) => m * 0.5));
+  });
+
+  it("a read recovers when a retry succeeds", async () => {
+    const s = fakeServer({ onRequest: (e, n) => (n === 1 ? new Response("{}", { status: 502 }) : undefined) });
+    const id = s.seed(1, { title: "a" });
+    eq((await make(s).remote.get(id)).task.title, "a");
+    eq(s.log.length, 2);
+  });
+
+  it("update and remove retry server errors", async () => {
+    const id = 1;
+    let s = fakeServer({ onRequest: (e, n) => (e.method === "POST" && n < 4 ? new Response("{}", { status: 500 }) : undefined) });
+    s.seed(1, { title: "a" });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    eq(await remote.update(id, { title: "b" }, r.task), "done");
+    eq(s.calls("POST", /^\/tasks\/1$/).length > 1, true);
+    s = fakeServer({ onRequest: (e, n) => (e.method === "DELETE" && n < 3 ? new Response("{}", { status: 503 }) : undefined) });
+    s.seed(1, {});
+    await make(s).remote.remove(1);
+    eq(s.calls("DELETE", /^\/tasks\/1$/).length, 3);
+  });
+
+  it("create is not retried on a server error, but is retried on a rate error", async () => {
+    let s = fakeServer({ onRequest: (e) => (e.method === "PUT" ? new Response("{}", { status: 500 }) : undefined) });
+    await assert.rejects(make(s).remote.create(1, task(), null), (/** @type {any} */ e) => e.class === "server");
+    eq(s.log.length, 1);
+    s = fakeServer({ onRequest: (e, n) => (n <= 2 ? new Response("{}", { status: 429 }) : undefined) });
+    const id = await make(s).remote.create(1, task({ title: "x" }), null);
+    eq(s.calls("PUT", /\/tasks$/).length, 3);
+    eq(s.raw(id).title, "x");
+  });
+
+  it("Retry-After sets the delay and is capped", async () => {
+    let s = fakeServer({ onRequest: (e, n) => (n === 1 ? new Response("{}", { status: 429, headers: { "retry-after": "3" } }) : undefined) });
+    let h = make(s);
+    await h.remote.check();
+    deep(h.clock.sleeps.slice(0, 1), [3000]);
+    s = fakeServer({ onRequest: (e, n) => (n === 1 ? new Response("{}", { status: 503, headers: { "retry-after": "9999" } }) : undefined) });
+    h = make(s);
+    await h.remote.check();
+    deep(h.clock.sleeps.slice(0, 1), [RETRY_AFTER_CAP_MS]);
+  });
+
+  it("requests go one at a time and are paced", async () => {
+    const s = fakeServer({ latency: true });
+    const a = s.seed(1, {});
+    const b = s.seed(1, {});
+    const { remote, clock } = make(s);
+    await Promise.all([remote.get(a), remote.get(b), remote.get(a)]);
+    eq(s.maxInflight, 1);
+    eq(clock.at.length, 3);
+    for (let i = 1; i < clock.at.length; i++) assert.ok(/** @type {number} */ (clock.at[i]) - /** @type {number} */ (clock.at[i - 1]) >= MIN_GAP_MS);
+  });
+});
+
+/** @param {Partial<Task>} [over] @returns {Task} */
+function task(over = {}) {
+  return { title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over };
+}
+
+// ---------------------------------------------------------------- listing
+
+describe("Vikunja adapter: list", () => {
+  it("full listing: the project filter, all pages, done tasks included, never /tasks/all", async () => {
+    const s = fakeServer();
+    const ids = seedMany(120, 1, s);
+    s.seed(2, { title: "other project" });
+    const l = await make(s).remote.list(1, {});
+    deep(l.tasks.map((t) => t.id).sort((a, b) => a - b), ids);
+    eq(l.tasks.filter((t) => t.task.done).length, 24);
+    eq(l.onePage, false);
+    eq(l.needsFull, false);
+    const reqs = s.calls("GET", /^\/tasks$/);
+    eq(reqs.length, 3);
+    for (const r of reqs) eq(r.search.get("filter"), "project = 1");
+    assert.ok(!s.log.some((e) => e.path.startsWith("/tasks/all")));
+    eq(l.maxUpdated, l.tasks.map((t) => t.updated).sort((a, b) => Date.parse(a) - Date.parse(b)).pop());
+  });
+
+  it("full listing follows the page count when the server caps pages below 50, and without the pagination header", async () => {
+    const s = fakeServer({ pageSize: 20 });
+    const ids = seedMany(55, 1, s);
+    eq((await make(s).remote.list(1, {})).tasks.length, 55);
+    const s2 = fakeServer({ noHeaders: true });
+    seedMany(120, 1, s2);
+    eq((await make(s2).remote.list(1, {})).tasks.length, 120);
+    eq(ids.length, 55);
+  });
+
+  it("one page: a short listing sets onePage, an empty project has no maxUpdated", async () => {
+    const s = fakeServer();
+    seedMany(3, 1, s);
+    eq((await make(s).remote.list(1, {})).onePage, true);
+    eq((await make(s).remote.list(1, { since: fmt(1_800_000_000) })).onePage, true);
+    const e = await make(fakeServer()).remote.list(1, {});
+    deep(e, { tasks: [], maxUpdated: null, onePage: true, needsFull: false });
+  });
+
+  it("incremental: sorted by updated then id, filter updated >= since, only changed tasks", async () => {
+    const s = fakeServer();
+    const ids = seedMany(5, 1, s);
+    const since = /** @type {string} */ (s.raw(/** @type {number} */ (ids[2])).updated);
+    const l = await make(s).remote.list(1, { since });
+    deep(l.tasks.map((t) => t.id), ids.slice(2));
+    const r = s.calls("GET", /^\/tasks$/)[0];
+    eq(r?.search.get("filter"), `project = 1 && updated >= '${since}'`);
+    deep(r?.search.getAll("sort_by"), ["updated", "id"]);
+    deep(r?.search.getAll("order_by"), ["asc", "asc"]);
+    eq(r?.search.get("per_page"), "50");
+    eq(l.maxUpdated, s.raw(/** @type {number} */ (ids[4])).updated);
+  });
+
+  it("keyset paging: tasks changing between pages are listed once, with the newest state", async () => {
+    const s = fakeServer({ onRequest: (e, n) => { if (e.path === "/tasks" && n === 2) s.edit(1, { title: "changed" }); return undefined; } });
+    const ids = seedMany(120, 1, s);
+    const since = /** @type {string} */ (s.raw(1).updated);
+    const l = await make(s).remote.list(1, { since });
+    eq(l.tasks.length, 120);
+    deep(l.tasks.map((t) => t.id).sort((a, b) => a - b), ids);
+    eq(l.tasks.find((t) => t.id === 1)?.task.title, "changed");
+    eq(l.onePage, false);
+  });
+
+  it("ties: more tied tasks than a page are paged by (updated, id)", async () => {
+    const s = fakeServer({ tick: 0 });
+    const ids = seedMany(130, 1, s);
+    const since = /** @type {string} */ (s.raw(1).updated);
+    const l = await make(s).remote.list(1, { since });
+    deep(l.tasks.map((t) => t.id).sort((a, b) => a - b), ids);
+    eq(l.needsFull, false);
+    const filters = s.calls("GET", /^\/tasks$/).map((e) => e.search.get("filter"));
+    eq(filters.length, 3);
+    eq(filters[1], `project = 1 && (updated > '${s.raw(50).updated}' || (updated = '${s.raw(50).updated}' && id > 50))`);
+  });
+
+  it("needsFull: ties beyond a page when the composite filter is unavailable", async () => {
+    const s = fakeServer({ tick: 0, composite: false });
+    seedMany(130, 1, s);
+    const l = await make(s).remote.list(1, { since: /** @type {string} */ (s.raw(1).updated) });
+    eq(l.needsFull, true);
+  });
+
+  it("without the composite filter, distinct timestamps still page completely", async () => {
+    const s = fakeServer({ composite: false });
+    const ids = seedMany(60, 1, s);
+    const l = await make(s).remote.list(1, { since: /** @type {string} */ (s.raw(1).updated) });
+    eq(l.needsFull, false);
+    deep(l.tasks.map((t) => t.id).sort((a, b) => a - b), ids);
+  });
+});
+
+// ---------------------------------------------------------------- get, locate, update
+
+describe("Vikunja adapter: get, locate, update", () => {
+  it("get: 404 is missing; a moved task shows the other project; locate says in-scope, elsewhere or gone", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "a" });
+    const { remote } = make(s);
+    await assert.rejects(remote.get(999), (/** @type {any} */ e) => e.class === "missing" && e.status === 404);
+    eq(await remote.locate(1, id), "in-scope");
+    s.move(id, 2);
+    eq((await remote.get(id)).projectId, 2);
+    eq(await remote.locate(1, id), "elsewhere");
+    eq(await remote.locate(1, 999), "gone");
+  });
+
+  it("update: an outdated expectation is stale and nothing is written", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "a" });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    s.edit(id, { title: "changed elsewhere" });
+    eq(await remote.update(id, { title: "mine" }, r.task), "stale");
+    eq(s.calls("POST", /./).length, 0);
+    eq(s.raw(id).title, "changed elsewhere");
+    s.edit(id, { done: true });
+    const r2 = await remote.get(id);
+    s.edit(id, { done: false });
+    eq(await remote.update(id, { title: "mine" }, r2.task), "stale");
+  });
+
+  it("update: a missing task rejects missing", async () => {
+    await assert.rejects(make(fakeServer()).remote.update(5, { title: "x" }, task()), (/** @type {any} */ e) => e.class === "missing");
+  });
+
+  it("update: the full task is sent, so Vikunja-only fields, the rich description and the date survive a title change", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "a", priority: 3, hex_color: "ff0000", percent_done: 0.5, description: "<p>Hello <strong>bold</strong></p>", due_date: "2026-07-15T14:00:00+02:00" });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    eq(await remote.update(id, { title: "new" }, r.task), "done");
+    const t = s.raw(id);
+    eq(t.title, "new");
+    eq(t.priority, 3);
+    eq(t.hex_color, "ff0000");
+    eq(t.percent_done, 0.5);
+    eq(t.description, "<p>Hello <strong>bold</strong></p>");
+    eq(t.due_date, "2026-07-15T14:00:00+02:00");
+    const body = s.calls("POST", /^\/tasks\/1$/)[0]?.body;
+    for (const k of ["priority", "hex_color", "description", "due_date", "start_date", "done", "title", "percent_done"]) assert.ok(k in body, k);
+  });
+
+  it("update: only the changed fields are rewritten", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "a", description: "<p>x</p>" });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    await remote.update(id, { done: true, due: "2026-08-01", start: "2026-08-01T09:30:00Z", description: "x\ny" }, r.task);
+    const t = s.raw(id);
+    eq(t.done, true);
+    eq(t.due_date, "2026-08-01T12:00:00Z");
+    eq(t.start_date, "2026-08-01T09:30:00Z");
+    eq(t.description, "<p>x</p><p>y</p>");
+    const r2 = await remote.get(id);
+    await remote.update(id, { due: null }, r2.task);
+    eq(s.raw(id).due_date, ZERO);
+  });
+
+  it("update: a labels-only change sends no task update, one bulk call, and keeps non-hashtag labels", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "a", labels: ["work", "a b", "a.b"] });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    deep(r.task.labels, ["work"]);
+    eq(await remote.update(id, { labels: ["home", "work"] }, r.task), "done");
+    eq(s.calls("POST", /^\/tasks\/1$/).length, 0);
+    eq(s.calls("POST", /labels\/bulk$/).length, 1);
+    deep(s.labelTitles(id), ["a b", "a.b", "home", "work"]);
+    const r2 = await remote.get(id);
+    await remote.update(id, { labels: [] }, r2.task);
+    deep(s.labelTitles(id), ["a b", "a.b"]);
+  });
+
+  it("labels: one lookup per run, one create per new label, matched case-insensitively", async () => {
+    const s = fakeServer();
+    s.seed(1, { title: "keep", labels: ["Work"] });
+    const a = s.seed(1, { title: "a" });
+    const b = s.seed(1, { title: "b" });
+    const { remote } = make(s);
+    await remote.update(a, { labels: ["work", "new"] }, (await remote.get(a)).task);
+    await remote.update(b, { labels: ["new"] }, (await remote.get(b)).task);
+    eq(s.calls("GET", /^\/labels$/).length, 1);
+    eq(s.calls("PUT", /^\/labels$/).length, 1);
+    deep(s.calls("PUT", /^\/labels$/)[0]?.body, { title: "new" });
+    deep(s.labelTitles(a), ["Work", "new"]);
+    const next = make(s).remote;
+    await next.update(b, { labels: ["new", "work"] }, (await next.get(b)).task);
+    eq(s.calls("GET", /^\/labels$/).length, 2);
+  });
+
+  it("parent: the old relation is removed before the new one is added", async () => {
+    const s = fakeServer();
+    const p1 = s.seed(1, {});
+    const p2 = s.seed(1, {});
+    const c = s.seed(1, { parent: p1 });
+    const { remote } = make(s);
+    let r = await remote.get(c);
+    eq(r.task.parent, p1);
+    await remote.update(c, { parent: p2 }, r.task);
+    const rel = s.log.filter((e) => /relations/.test(e.path));
+    deep(rel.map((e) => `${e.method} ${e.path}`), [`DELETE /tasks/${c}/relations/parenttask/${p1}`, `PUT /tasks/${c}/relations`]);
+    deep(rel[1]?.body, { other_task_id: p2, relation_kind: "parenttask" });
+    eq((await remote.get(c)).task.parent, p2);
+    r = await remote.get(c);
+    s.log.length = 0;
+    await remote.update(c, { parent: null }, r.task);
+    deep(s.log.filter((e) => /relations/.test(e.path)).map((e) => e.method), ["DELETE"]);
+    eq((await remote.get(c)).task.parent, null);
+    s.log.length = 0;
+    await remote.update(c, { parent: p1 }, await remote.get(c).then((x) => x.task));
+    deep(s.log.filter((e) => /relations/.test(e.path)).map((e) => e.method), ["PUT"]);
+  });
+
+  it("update order: read, task update, labels, parent", async () => {
+    const s = fakeServer();
+    const p = s.seed(1, {});
+    const id = s.seed(1, { title: "a" });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    s.log.length = 0;
+    await remote.update(id, { title: "b", labels: ["x"], parent: p }, r.task);
+    deep(s.log.map((e) => `${e.method} ${e.path}`), [
+      `GET /tasks/${id}`, `POST /tasks/${id}`, "GET /labels", "PUT /labels", `POST /tasks/${id}/labels/bulk`, `PUT /tasks/${id}/relations`,
+    ]);
+  });
+
+  it("create: the task first, then labels, then the parent; the marker is in the task call", async () => {
+    const s = fakeServer();
+    const p = s.seed(1, {});
+    s.log.length = 0;
+    const id = await make(s).remote.create(1, task({ title: "n", labels: ["x"], parent: p, due: "2026-03-01", description: "d" }), "G1");
+    deep(s.log.map((e) => `${e.method} ${e.path}`), [
+      "PUT /projects/1/tasks", "GET /labels", "PUT /labels", `POST /tasks/${id}/labels/bulk`, `PUT /tasks/${id}/relations`,
+    ]);
+    const body = s.log[0]?.body;
+    eq(body.title, "n");
+    eq(body.due_date, "2026-03-01T12:00:00Z");
+    eq(body.description, "<p>d</p><p>[thymer:G1]</p>");
+    eq(s.log.length, 5);
+  });
+
+  it("create without labels or parent is one request", async () => {
+    const s = fakeServer();
+    await make(s).remote.create(1, task(), null);
+    eq(s.log.length, 1);
+    eq(s.log[0]?.body.description, "");
+  });
+});
+
+// ---------------------------------------------------------------- marker, reserved labels, park
+
+describe("Vikunja adapter: marker, reserved labels", () => {
+  it("each marker form is read and stripped: hidden comment, last-line token, label", async () => {
+    const s = fakeServer();
+    const a = s.seed(1, { description: "<p>hi</p><!-- thymer-sync:GA -->" });
+    const b = s.seed(1, { description: "<p>hi</p><p>[thymer:GB]</p>" });
+    const c = s.seed(1, { description: "<p>hi</p>", labels: ["thymer-sync:GC", "x"] });
+    const d = s.seed(1, { description: "<p>hi</p>" });
+    const { remote } = make(s);
+    const got = await Promise.all([a, b, c, d].map((i) => remote.get(i)));
+    deep(got.map((g) => g.markerGuid), ["GA", "GB", "GC", null]);
+    for (const g of got) eq(g.task.description, "hi");
+    deep(got[2]?.task.labels, ["x"]);
+    deep(got[2]?.reserved, []);
+  });
+
+  it("the marker is written as the last line, kept when undefined, replaced and removed", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { description: "<p>a</p><p>b</p>" });
+    const { remote } = make(s);
+    let r = await remote.get(id);
+    await remote.update(id, {}, r.task, "G9");
+    eq(s.raw(id).description, "<p>a</p><p>b</p><p>[thymer:G9]</p>");
+    r = await remote.get(id);
+    eq(r.markerGuid, "G9");
+    eq(r.task.description, "a\nb");
+    await remote.update(id, { description: "z" }, r.task);
+    eq(s.raw(id).description, "<p>z</p><p>[thymer:G9]</p>");
+    r = await remote.get(id);
+    await remote.update(id, {}, r.task, "G10");
+    eq(s.raw(id).description, "<p>z</p><p>[thymer:G10]</p>");
+    r = await remote.get(id);
+    await remote.update(id, {}, r.task, null);
+    eq(s.raw(id).description, "<p>z</p>");
+    eq((await remote.get(id)).markerGuid, null);
+    s.log.length = 0;
+    await remote.update(id, {}, (await remote.get(id)).task, null);
+    eq(s.calls("POST", /./).length, 0);
+  });
+
+  it("removing the marker also removes a marker label and keeps the other labels", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { labels: ["thymer-sync:GC", "x", "a b"] });
+    const { remote } = make(s);
+    await remote.update(id, {}, (await remote.get(id)).task, null);
+    deep(s.labelTitles(id), ["a b", "x"]);
+  });
+
+  it("reserved labels go to reserved, never to the task labels; park adds one and drops the marker; null un-parks", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "T", priority: 2, due_date: "2026-07-15T14:00:00+02:00", description: "<p>d</p><p>[thymer:G1]</p>", labels: ["x", "a b", "thymer-moved"] });
+    const { remote } = make(s);
+    let r = await remote.get(id);
+    deep(r.reserved, ["moved"]);
+    deep(r.task.labels, ["x"]);
+    await remote.park(id, "deleted");
+    eq(s.raw(id).title, "T");
+    eq(s.raw(id).priority, 2);
+    eq(s.raw(id).due_date, "2026-07-15T14:00:00+02:00");
+    r = await remote.get(id);
+    deep([...r.reserved].sort(), ["deleted", "moved"]);
+    eq(r.markerGuid, null);
+    eq(r.task.description, "d");
+    await remote.park(id, null);
+    r = await remote.get(id);
+    deep(r.reserved, []);
+    deep(s.labelTitles(id), ["a b", "x"]);
+    eq(s.raw(id).description, "<p>d</p>");
+    await assert.rejects(remote.park(999, "deleted"), (/** @type {any} */ e) => e.class === "missing");
+  });
+
+  it("remove deletes the task", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, {});
+    await make(s).remote.remove(id);
+    eq(s.raw(id), undefined);
+    await assert.rejects(make(s).remote.remove(id), (/** @type {any} */ e) => e.class === "missing");
+  });
+});
+
+// ---------------------------------------------------------------- conversions
+
+describe("Vikunja adapter: conversions", () => {
+  it("dates: the zero date is none, 12:00 UTC is a date, other times stay UTC date-times; writes mirror that", async () => {
+    const s = fakeServer();
+    const a = s.seed(1, { due_date: ZERO, start_date: "2026-07-15T14:00:00+02:00" });
+    const b = s.seed(1, { due_date: "2026-07-15T15:30:00+02:00", start_date: "2026-07-15T12:00:00Z" });
+    const { remote } = make(s);
+    const ra = await remote.get(a);
+    eq(ra.task.due, null);
+    eq(ra.task.start, "2026-07-15");
+    const rb = await remote.get(b);
+    eq(rb.task.due, "2026-07-15T13:30:00Z");
+    eq(rb.task.start, "2026-07-15");
+    const id = await remote.create(1, task({ due: "2026-03-01", start: "2026-03-01T08:15:00Z" }), null);
+    eq(s.raw(id).due_date, "2026-03-01T12:00:00Z");
+    eq(s.raw(id).start_date, "2026-03-01T08:15:00Z");
+    const id2 = await remote.create(1, task(), null);
+    eq(s.raw(id2).due_date, ZERO);
+    eq(s.raw(id2).start_date, ZERO);
+  });
+
+  it("task: title and labels in normal form, done, parent", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "  A   b ", done: true, labels: ["Zed", "alpha", "a/b", "été", "a_b", "x:y"] });
+    const t = (await make(s).remote.get(id)).task;
+    eq(t.title, "A b");
+    eq(t.done, true);
+    deep(t.labels, ["a/b", "alpha", "zed", "été"]);
+  });
+
+  it("html to text: paragraphs, breaks, lists, inline marks, links, code, entities", () => {
+    const html = '<p>Hello <strong>bold</strong> <em>it</em> <code>x</code> <a href="https://e.example/?a=1&amp;b=2">link</a> &lt;t&gt; &amp;amp; &quot;q&quot; &#39;s&#39; &#x41;</p><ul><li><p>one</p></li><li>two</li></ul><p>a<br>b</p><p></p><p>end</p>';
+    eq(htmlToText(html), 'Hello bold it x link <t> &amp; "q" \'s\' A\n- one\n- two\na\nb\n\nend');
+    eq(htmlToText(""), "");
+    eq(htmlToText("plain text\nsecond"), "plain text\nsecond");
+  });
+
+  it("text to html escapes and keeps blank lines", () => {
+    eq(textToHtml(""), "");
+    eq(textToHtml("a & b <c>\n\nd"), "<p>a &amp; b &lt;c&gt;</p><p></p><p>d</p>");
+  });
+
+  it("html round trip is stable over two round trips", () => {
+    const samples = [
+      "a & b <c> &amp;",
+      "line one\n\nline three\n- item\n- item two",
+      '<p>Hi <strong>x</strong></p><ul><li>one</li></ul><p>a<br>b</p>',
+      "ünï é ✓ 'q' \"d\"",
+    ];
+    for (const sample of samples) {
+      const once = htmlToText(sample.startsWith("<") ? sample : textToHtml(sample));
+      const twice = htmlToText(textToHtml(once));
+      const thrice = htmlToText(textToHtml(twice));
+      eq(twice, once);
+      eq(thrice, once);
+    }
+  });
+
+  it("a description round trip through the server is stable over two updates", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { description: "<p>a &amp; b</p><ul><li>x</li></ul>" });
+    const { remote } = make(s);
+    const first = (await remote.get(id)).task;
+    await remote.update(id, { description: first.description }, first);
+    const second = (await remote.get(id)).task;
+    await remote.update(id, { description: second.description }, second);
+    eq((await remote.get(id)).task.description, first.description);
+  });
+});
+
+// ---------------------------------------------------------------- the shared contract
+
+remoteContract("Vikunja adapter", async () => ({ remote: make(fakeServer()).remote, projectId: 1 }));

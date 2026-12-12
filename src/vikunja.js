@@ -1,0 +1,445 @@
+// @ts-check
+// The Vikunja task remote (design file 9). The only module that calls `fetch`.
+// Recorded Vikunja v2.8.0 facts it honors (design, "Milestone 0"): an update resets
+// every field it omits, so `update` always sends the full task; the marker is a
+// last-line token of the description; tasks are listed with `/tasks?filter=project = <id>`,
+// 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
+// second precision and an offset; there is no conditional update.
+
+import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, normalize } from "./engine.js";
+
+/**
+ * @typedef {import("./engine.js").Task} Task
+ * @typedef {import("./engine.js").RemoteTask} RemoteTask
+ * @typedef {import("./engine.js").RemoteError} RemoteError
+ * @typedef {import("./engine.js").ReservedKind} ReservedKind
+ * @typedef {import("./engine.js").TaskRemote} TaskRemote
+ * @typedef {{ class: "insecure", message: string, origin: string, fix: string }} InsecureError
+ * @typedef {{ baseUrl: string, token: string, fetch: typeof fetch, origin?: string,
+ *   sleep?: (ms: number) => Promise<void>, now?: () => number, random?: () => number,
+ *   timeoutMs?: number }} RemoteOptions
+ *   `origin` is the plugin's own origin, named in the CORS fix. The other optional fields
+ *   are for tests: the clock, the sleep, the jitter source and the request timeout.
+ */
+
+/** Pause between two request starts: about 3 per second (the design's Q7 note: 550 requests in a few minutes took the author's server down). */
+export const MIN_GAP_MS = 334;
+const PAGE = 50;
+const ZERO_DATE = "0001-01-01T00:00:00Z";
+/** @type {ReservedKind[]} */
+const KINDS = ["deleted", "moved", "duplicate", "unmatched"];
+const RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
+const HASHTAG = /^[\p{L}\p{N}\/-]+$/u;
+const MARKER_LABEL = /^thymer-sync:(.+)$/i;
+const COMMENT = /<!--\s*thymer-sync:(\S+?)\s*-->/;
+const TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s]+)\](?:\s*<\/p>)?\s*$/;
+const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
+
+const FIX = {
+  auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with access to tasks, projects and labels, and enter it again.",
+  rate: "The server asked the plugin to slow down. Wait a minute, then try again.",
+  server: "The server answered with an error. Check the Vikunja server log, then try again.",
+  missing: "A required endpoint was not found. Check that the address is the Vikunja root (the part before /api/v1) and that Vikunja is up to date.",
+};
+
+/** @param {string} h */
+const isLoopback = (h) => h === "localhost" || /^127(\.\d{1,3}){3}$/.test(h) || h === "[::1]";
+/** @param {number} ms */
+const timer = (ms) => new Promise((r) => setTimeout(r, ms));
+/** @param {unknown} a @param {unknown} b */
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** @param {Task} a @param {Task} b */
+const sameTask = (a, b) => FIELDS.every((f) => same(a[f], b[f]));
+/** @param {unknown} e @returns {e is RemoteError} */
+const isRemoteError = (e) => typeof e === "object" && e !== null && typeof (/** @type {any} */ (e).class) === "string";
+/** @param {string} s */
+const version = (s) => /(\d+)\.(\d+)\.(\d+)/.exec(s)?.slice(1).map(Number) ?? null;
+
+/** @param {string} message @param {string} origin @returns {InsecureError} */
+function insecure(message, origin) {
+  return { class: "insecure", message, origin, fix: "Use an https:// address. Plain http:// is accepted only for localhost, 127.x.x.x and [::1]." };
+}
+
+/** One normal form of the address: https, or http to loopback; no trailing slash. @param {string} baseUrl @param {string} origin */
+function normalizeBase(baseUrl, origin) {
+  let u;
+  try {
+    u = new URL(baseUrl);
+  } catch {
+    throw insecure("the server address is not a valid URL", origin);
+  }
+  if (!(u.protocol === "https:" || (u.protocol === "http:" && isLoopback(u.hostname)))) throw insecure("the server address must use https (plain http only to loopback)", origin);
+  return (u.origin + u.pathname).replace(/\/+$/, "");
+}
+
+// ---------------------------------------------------------------- conversions
+
+/** @param {unknown} s @returns {string | null} a date, a UTC date-time to the second, or none */
+function dateIn(s) {
+  if (!s || String(s).startsWith("0001-01-01")) return null;
+  const t = Date.parse(String(s));
+  if (Number.isNaN(t)) return null;
+  const iso = new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+  return iso.endsWith("T12:00:00Z") ? iso.slice(0, 10) : iso;
+}
+
+/** @param {string | null} d */
+const dateOut = (d) => (d === null ? ZERO_DATE : /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d);
+
+const ENTITY = /** @type {Record<string, string>} */ ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " });
+/** @param {number} n */
+const chr = (n) => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "");
+/** @param {string} s */
+const decode = (s) =>
+  s.replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (m, d, h, n) => (d ? chr(Number(d)) : h ? chr(parseInt(h, 16)) : (ENTITY[String(n).toLowerCase()] ?? m)));
+/** @param {string} s */
+const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/**
+ * The editor's HTML to plain lines: a linear scan over tags. A paragraph is a line (an
+ * empty one stays a blank line), `br` ends a line, a list item is a "- " line, inline
+ * marks, links and code keep their text, entities are decoded. A text with no tag is
+ * plain text and stays as it is. @param {string} html
+ */
+export function htmlToText(html) {
+  if (!/<[a-z!/]/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
+  /** @type {string[]} */ const lines = [];
+  let cur = "";
+  let bullet = false;
+  const push = () => {
+    lines.push(cur.replace(/\s+/g, " ").trim());
+    cur = "";
+  };
+  const flush = () => (cur.trim() ? push() : void (cur = ""));
+  for (const m of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-z][a-z0-9]*)[^>]*>|[^<]+|</gi)) {
+    const [tok, close, name] = m;
+    if (tok.startsWith("<!--")) continue;
+    if (!name) {
+      if (bullet && !cur.trim()) {
+        cur = "- ";
+        bullet = false;
+      }
+      cur += tok === "<" ? "<" : decode(tok);
+      continue;
+    }
+    const tag = name.toLowerCase();
+    if (tag === "br") push();
+    else if (tag === "p") (close ? push : flush)();
+    else if (tag === "li") {
+      flush();
+      bullet = !close;
+    } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr)$/.test(tag)) flush();
+  }
+  flush();
+  return lines.join("\n").trim();
+}
+
+/** Plain lines to the editor's HTML: one paragraph per line. @param {string} text */
+export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""));
+
+/** The description HTML with its marker removed, then `guid` written as the last line. @param {string} html @param {string | null} guid */
+const withMarker = (html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : "");
+
+/** @param {any} t a Vikunja task as the API returns it @returns {RemoteTask} */
+function toRemote(t) {
+  /** @type {string[]} */ const labels = [];
+  /** @type {ReservedKind[]} */ const reserved = [];
+  /** @type {string | null} */ let marker = null;
+  for (const { title } of /** @type {Array<{ title: string }>} */ (t.labels ?? [])) {
+    const kind = RESERVED_LABEL.get(title.toLowerCase());
+    const m = MARKER_LABEL.exec(title);
+    if (m) marker = m[1] ?? null;
+    else if (kind) reserved.push(kind);
+    else if (HASHTAG.test(title)) labels.push(title);
+  }
+  let html = String(t.description ?? "");
+  const comment = COMMENT.exec(html);
+  html = html.replace(COMMENT, "");
+  const lines = htmlToText(html).split("\n");
+  const token = /^\[thymer:([^\]\s]+)\]$/.exec(lines[lines.length - 1] ?? "");
+  if (token) lines.pop();
+  return {
+    id: t.id,
+    projectId: t.project_id,
+    updated: String(t.updated),
+    task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: lines.join("\n"), parent: t.related_tasks?.parenttask?.[0]?.id ?? null }),
+    markerGuid: comment?.[1] ?? token?.[1] ?? marker,
+    reserved,
+  };
+}
+
+// ---------------------------------------------------------------- the remote
+
+/**
+ * One remote per run: the label cache lasts as long as the object. Throws `insecure`
+ * for an address that is neither https nor loopback http, before any request.
+ * @param {RemoteOptions} o
+ * @returns {TaskRemote}
+ */
+export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS }) {
+  const base = normalizeBase(baseUrl, origin);
+  const api = `${base}/api/v1`;
+  const baseOrigin = new URL(base).origin;
+  /** @param {unknown} s */
+  const redact = (s) => String(s).split(token).join("***");
+  /** @param {RemoteError["class"]} cls @param {number | undefined} status @param {string} message @returns {RemoteError} */
+  const fail = (cls, status, message) => ({ class: cls, ...(status === undefined ? {} : { status }), message: redact(message) });
+
+  let lastStart = -Infinity;
+  let tail = Promise.resolve();
+  let compositeOk = true;
+  /** @type {Map<string, { id: number, title: string }> | null} */
+  let labelIndex = null;
+
+  /**
+   * One attempt: waits for the pace, sends, and turns the answer into a body or a RemoteError.
+   * @param {string} method @param {string} path @param {{ query?: string[][], body?: unknown, auth?: boolean }} o
+   * @returns {Promise<{ ok: true, body: any, headers: Headers } | { ok: false, err: RemoteError, wait?: number }>}
+   */
+  async function once(method, path, { query, body, auth = true }) {
+    const gap = lastStart + MIN_GAP_MS - now();
+    if (gap > 0) await sleep(gap);
+    lastStart = now();
+    const what = `${method} ${path}`;
+    /** @type {Record<string, string>} */ const headers = { accept: "application/json" };
+    if (auth) headers.authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    let res;
+    let text;
+    try {
+      res = await doFetch(api + path + (query ? `?${new URLSearchParams(query)}` : ""), {
+        method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+      });
+      text = await res.text();
+    } catch (e) {
+      if (e instanceof TypeError) return { ok: false, err: fail("network", undefined, `${what}: ${e.message}`) };
+      const name = /** @type {any} */ (e)?.name;
+      return { ok: false, err: fail("server", undefined, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${timeoutMs} ms` : `${what}: request failed`) };
+    }
+    if (res.redirected || (res.url && new URL(res.url).origin !== baseOrigin)) return { ok: false, err: fail("network", undefined, `${what}: the answer came from another origin`) };
+    /** @type {any} */ let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      if (res.ok) return { ok: false, err: fail("server", res.status, `${what}: the answer is not JSON`) };
+    }
+    if (res.ok) return { ok: true, body: data, headers: res.headers };
+    const s = res.status;
+    const cls = s === 401 || s === 403 ? "auth" : s === 404 ? "missing" : s === 429 ? "rate" : "server";
+    const detail = typeof data?.message === "string" ? `: ${data.message.slice(0, 200)}` : "";
+    const after = res.headers.get("retry-after");
+    const ms = after === null ? NaN : /^\d+$/.test(after.trim()) ? Number(after) * 1000 : Date.parse(after) - now();
+    return { ok: false, err: fail(cls, s, `${what}: HTTP ${s}${detail}`), wait: Number.isFinite(ms) ? Math.min(Math.max(ms, 0), RETRY_AFTER_CAP_MS) : undefined };
+  }
+
+  /**
+   * One request at a time, retried as the design says: rate and server errors up to
+   * RETRY_MAX_MS.length times; `rateOnly` (creates) retries only rate errors.
+   * @param {string} method @param {string} path @param {{ query?: string[][], body?: unknown, auth?: boolean, rateOnly?: boolean }} [o]
+   */
+  function request(method, path, o = {}) {
+    const run = tail.then(async () => {
+      for (let n = 0; ; n++) {
+        const r = await once(method, path, o);
+        if (r.ok) return r;
+        const e = r.err;
+        const retryable = o.rateOnly ? e.class === "rate" : e.class === "rate" || (e.class === "server" && (e.status === undefined || e.status >= 500));
+        const ceiling = RETRY_MAX_MS[n];
+        if (!retryable || ceiling === undefined) throw e;
+        await sleep(r.wait ?? random() * ceiling);
+      }
+    });
+    tail = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** @param {{ headers: Headers }} r @param {number} page @param {number} count */
+  function more(r, page, count) {
+    const total = Number(r.headers.get("x-pagination-total-pages"));
+    return Number.isFinite(total) && total > 0 ? page < total : count >= PAGE;
+  }
+
+  /** @param {number} id */
+  const getRaw = async (id) => (await request("GET", `/tasks/${id}`)).body;
+
+  /** Labels by lower-case title; read once per remote object. */
+  async function labels() {
+    if (labelIndex) return labelIndex;
+    const index = new Map();
+    for (let page = 1; ; page++) {
+      const r = await request("GET", "/labels", { query: [["s", ""], ["page", String(page)]] });
+      for (const l of r.body ?? []) if (!index.has(l.title.toLowerCase())) index.set(l.title.toLowerCase(), l);
+      if (!more(r, page, (r.body ?? []).length)) break;
+    }
+    return (labelIndex = index);
+  }
+
+  /** @param {string} title @returns {Promise<number>} */
+  async function labelId(title) {
+    const index = await labels();
+    let l = index.get(title.toLowerCase());
+    if (!l) {
+      l = (await request("PUT", "/labels", { body: { title }, rateOnly: true })).body;
+      index.set(title.toLowerCase(), /** @type {any} */ (l));
+    }
+    return /** @type {any} */ (l).id;
+  }
+
+  /** Sets all labels of a task at once. @param {number} id @param {number[]} ids */
+  const setLabels = (id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } });
+
+  /** @param {number} id @param {number} parent */
+  const addParent = (id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true });
+
+  /** @type {TaskRemote} */
+  const remote = {
+    async check() {
+      /** @param {string} result @param {string} [fix] */
+      const out = (result, fix) => /** @type {any} */ ({ result, origin, ...(fix ? { fix } : {}) });
+      try {
+        const v = (await request("GET", "/info", { auth: false })).body?.version;
+        await request("GET", "/projects");
+        const have = typeof v === "string" ? version(v) : null;
+        const tested = /** @type {number[]} */ (version(TESTED_VERSION));
+        const at = have === null ? -1 : have.findIndex((n, i) => n !== tested[i]);
+        const older = have !== null && at >= 0 && /** @type {number} */ (have[at]) < /** @type {number} */ (tested[at]);
+        return { ...out("ok"), ...(typeof v === "string" ? { version: v } : {}), ...(older ? { warning: `Vikunja ${v} is older than ${TESTED_VERSION}, the newest version this plugin was tested with.` } : {}) };
+      } catch (e) {
+        if (!isRemoteError(e)) throw e;
+        const fix = e.class === "network"
+          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (service.cors.enable and service.cors.origins).`
+          : FIX[e.class];
+        return out(e.class, fix);
+      }
+    },
+
+    async list(projectId, o = {}) {
+      /** @type {Map<number, RemoteTask>} */ const found = new Map();
+      let pages = 0;
+      let needsFull = false;
+      const project = `project = ${projectId}`;
+      if (o.since === undefined) {
+        for (let page = 1; ; page++) {
+          const r = await request("GET", "/tasks", { query: [["filter", project], ["page", String(page)], ["per_page", String(PAGE)], ["sort_by", "id"], ["order_by", "asc"]] });
+          pages++;
+          for (const t of r.body ?? []) found.set(t.id, toRemote(t));
+          if (!more(r, page, (r.body ?? []).length)) break;
+        }
+      } else {
+        /** @type {{ u: string, id: number } | null} */ let cur = null;
+        for (;;) {
+          const filter = cur === null ? `${project} && updated >= '${o.since}'`
+            : compositeOk ? `${project} && (updated > '${cur.u}' || (updated = '${cur.u}' && id > ${cur.id}))`
+            : `${project} && updated >= '${cur.u}'`;
+          let r;
+          try {
+            r = await request("GET", "/tasks", { query: [["filter", filter], ["sort_by", "updated"], ["sort_by", "id"], ["order_by", "asc"], ["order_by", "asc"], ["per_page", String(PAGE)]] });
+          } catch (e) {
+            if (cur !== null && compositeOk && isRemoteError(e) && e.status === 400) {
+              compositeOk = false; // the server does not take the composite filter: page by `updated >=`
+              continue;
+            }
+            throw e;
+          }
+          pages++;
+          const rows = /** @type {any[]} */ (r.body ?? []);
+          if (rows.length && rows.every((t) => found.has(t.id))) {
+            needsFull = true; // a page of tasks all seen: ties beyond a page; only a full listing is complete
+            break;
+          }
+          for (const t of rows) found.set(t.id, toRemote(t));
+          const total = Number(r.headers.get("x-pagination-total-pages"));
+          if (!(Number.isFinite(total) && total > 0 ? total > 1 : rows.length >= PAGE)) break;
+          const last = /** @type {any} */ (rows[rows.length - 1]);
+          cur = { u: String(last.updated), id: last.id };
+        }
+      }
+      const tasks = [...found.values()];
+      let maxUpdated = /** @type {string | null} */ (null);
+      for (const t of tasks) if (maxUpdated === null || Date.parse(t.updated) > Date.parse(maxUpdated)) maxUpdated = t.updated;
+      return { tasks, maxUpdated, onePage: pages === 1, needsFull };
+    },
+
+    async get(id) {
+      return toRemote(await getRaw(id));
+    },
+
+    async locate(projectId, id) {
+      try {
+        return (await getRaw(id)).project_id === projectId ? "in-scope" : "elsewhere";
+      } catch (e) {
+        if (isRemoteError(e) && e.class === "missing") return "gone";
+        throw e;
+      }
+    },
+
+    async create(projectId, t, markerGuid) {
+      const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
+      const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start) };
+      const id = (await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true })).body.id;
+      if (t.labels.length) {
+        const ids = [];
+        for (const l of t.labels) ids.push(await labelId(l));
+        await setLabels(id, ids);
+      }
+      if (t.parent !== null) await addParent(id, t.parent);
+      return id;
+    },
+
+    async update(id, changed, expect, markerGuid) {
+      const raw = await getRaw(id);
+      const cur = toRemote(raw);
+      if (!sameTask(cur.task, expect)) return "stale";
+      // The full task goes back (Q5): everything the API returned, with only the changed fields replaced.
+      const body = { ...raw };
+      /** @param {string} key @param {unknown} value */
+      const put = (key, value) => void (body[key] = value);
+      if (changed.title !== undefined && changed.title !== cur.task.title) put("title", changed.title);
+      if (changed.done !== undefined && changed.done !== cur.task.done) put("done", changed.done);
+      if (changed.due !== undefined && changed.due !== cur.task.due) put("due_date", dateOut(changed.due));
+      if (changed.start !== undefined && changed.start !== cur.task.start) put("start_date", dateOut(changed.start));
+      const marker = markerGuid === undefined ? cur.markerGuid : markerGuid;
+      if (changed.description !== undefined && changed.description !== cur.task.description) put("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
+      else if (marker !== cur.markerGuid) put("description", withMarker(String(raw.description ?? ""), marker));
+      if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
+
+      const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
+      const dropMarkerLabel = markerGuid !== undefined && rawLabels.some((l) => MARKER_LABEL.test(l.title));
+      const relabel = changed.labels !== undefined && !same(changed.labels, cur.task.labels);
+      if (relabel || dropMarkerLabel) {
+        // Labels that are no hashtags, and reserved ones, stay as they are; hashtag labels are replaced.
+        const keep = rawLabels.filter((l) => !(markerGuid !== undefined && MARKER_LABEL.test(l.title)) && !(relabel && HASHTAG.test(l.title) && !RESERVED_LABEL.has(l.title.toLowerCase()) && !MARKER_LABEL.test(l.title)));
+        const ids = keep.map((l) => l.id);
+        if (relabel) for (const l of /** @type {string[]} */ (changed.labels)) ids.push(await labelId(l));
+        await setLabels(id, ids);
+      }
+
+      if (changed.parent !== undefined && changed.parent !== cur.task.parent) {
+        if (cur.task.parent !== null) await request("DELETE", `/tasks/${id}/relations/parenttask/${cur.task.parent}`);
+        if (changed.parent !== null) await addParent(id, changed.parent);
+      }
+      return "done";
+    },
+
+    async park(id, kind) {
+      const raw = await getRaw(id);
+      const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
+      const name = kind === null ? null : `thymer-${kind}`;
+      // Parking removes the link (the marker); un-parking removes the reserved labels.
+      const keep = rawLabels.filter((l) => (kind === null ? !RESERVED_LABEL.has(l.title.toLowerCase()) : !MARKER_LABEL.test(l.title)));
+      const ids = keep.map((l) => l.id);
+      if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
+      else if (name !== null) ids.push(.../** @type {number[]} */ (rawLabels.filter((l) => l.title.toLowerCase() === name).map((l) => l.id)));
+      if (kind !== null) {
+        const description = withMarker(String(raw.description ?? ""), null);
+        if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
+      }
+      if (!same(ids, rawLabels.map((l) => l.id))) await setLabels(id, ids);
+    },
+
+    async remove(id) {
+      await request("DELETE", `/tasks/${id}`);
+    },
+  };
+  return remote;
+}
