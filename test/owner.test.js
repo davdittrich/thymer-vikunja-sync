@@ -14,7 +14,7 @@ import { task } from "./fakes.js";
 const root = new URL("..", import.meta.url);
 const OWNED = ["FIELDS", "same", "sameTask", "isLoopback", "timer", "isTyped"];
 /** Modules that must import the owned rules: every other src file and the fakes. */
-const users = [.../** @type {string[]} */ (readdirSync(new URL("src/", root))).filter((f) => f.endsWith(".js") && f !== "engine.js").map((f) => `src/${f}`), "test/fakes.js"];
+const users = [.../** @type {string[]} */ (readdirSync(new URL("src/", root))).filter((f) => f.endsWith(".js") && f !== "engine.js").map((f) => `src/${f}`), "test/fakes.js", "plugin.js"];
 const text = (/** @type {string} */ f) => readFileSync(new URL(f, root), "utf8");
 
 describe("bj6.21: one owner for shared rules", () => {
@@ -28,7 +28,7 @@ describe("bj6.21: one owner for shared rules", () => {
 
   it("no other module defines a rule again", () => {
     const def = new RegExp(`^\\s*(?:export\\s+)?(?:const|let|function)\\s+(?:${[...OWNED, "isRemoteError", "eq"].join("|")})\\b`, "m");
-    const copy = /JSON\.stringify\((\w+)\) === JSON\.stringify\(/; // a renamed `same`
+    const copy = /JSON\.stringify\((\w+)\) [!=]== JSON\.stringify\(/; // a renamed `same`
     for (const f of users) {
       assert.ok(!def.test(text(f)), `${f} defines an owned rule`);
       assert.ok(!copy.test(text(f)), `${f} holds a copy of same`);

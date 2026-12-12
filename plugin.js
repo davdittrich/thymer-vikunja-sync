@@ -4,7 +4,7 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { audit, newCache, sync } from "./src/engine.js";
+import { audit, configProblem, newCache, same, sync } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
 import { adoptable, createTaskStore, findRole } from "./src/thymer.js";
 import { createRemote } from "./src/vikunja.js";
@@ -33,6 +33,7 @@ const PANEL_ID = "settings";
 const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stall the plugin
 const ASK_MS = 120_000;
 const LOAD_DELAY_MS = 3_000; // diagnostics/plugin.js:929 started its autorun 3 s after onLoad
+const ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
 const HALTS = /** @type {Record<string, string>} */ ({
   lease: "lease held by another device",
   breaker: "deletion breaker: run Sync now to confirm",
@@ -142,6 +143,7 @@ export class Plugin extends AppPlugin {
   /** Runs of all pairs go one after another. @type {Promise<unknown>} */ chain = Promise.resolve();
   /** @type {Array<() => void>} */ cleanup = [];
   /** @type {PluginStatusBarItem | null} */ bar = null;
+  /** Set by onUnload: runs queued on the chain must not start in the old instance. */ unloaded = false;
   lastText = "not synced yet";
   warning = "";
 
@@ -154,7 +156,7 @@ export class Plugin extends AppPlugin {
     this.ui.registerCustomPanelType(PANEL_ID, (panel) => void this.guard(() => this.renderSettings(panel))); // Q13: registration verified
     /** @type {Array<[string, string, () => Promise<void>]>} */
     const commands = [
-      ["Vikunja Sync: Sync now", "refresh", () => this.eachPair((p) => this.syncNow(p, false))],
+      ["Vikunja Sync: Sync now", "refresh", () => this.eachPair((p) => this.syncNow(p))],
       ["Vikunja Sync: Dry run", "eye", () => this.eachPair((p) => this.dryRun(p))],
       ["Vikunja Sync: Activate pair", "player-play", () => this.activate()],
       ["Vikunja Sync: Audit", "list-check", () => this.eachPair((p) => this.audit(p))],
@@ -182,6 +184,7 @@ export class Plugin extends AppPlugin {
   }
 
   onUnload() {
+    this.unloaded = true;
     for (const fn of this.cleanup.splice(0)) fn();
     this.bar?.remove();
     this.bar = null;
@@ -239,7 +242,7 @@ export class Plugin extends AppPlugin {
       /** @type {R | null} */ let report = null;
       try {
         // A queued automatic run of a halted pair sends nothing (a command is refused earlier, in runCommand).
-        report = s.authHalt && !loud ? null : await this.locked(pair, async () => {
+        report = (s.authHalt && !loud) || this.unloaded ? null : await this.locked(pair, async () => {
           const made = this.makeRemote();
           if ("error" in made) {
             this.setStatus(made.error);
@@ -298,6 +301,7 @@ export class Plugin extends AppPlugin {
   makeRemote() {
     const auth = readAuth();
     if (!auth) return { error: "Set the server address and token in the settings first." };
+    if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
     try {
       return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: (input, init) => globalThis.fetch(input, init), origin: globalThis.location?.origin ?? "" }), auth };
     } catch (e) {
@@ -329,12 +333,12 @@ export class Plugin extends AppPlugin {
     for (const p of this.pairsFor()) await fn(p);
   }
 
-  /** @param {Pair} pair @param {boolean} confirmBreaker */
-  async syncNow(pair, confirmBreaker) {
-    const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker }));
-    if (r?.halted === "breaker" && !confirmBreaker) {
-      const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.ref}`).join("\n");
-      if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:\n${list}`, "Confirm")) await this.syncNow(pair, true);
+  /** @param {Pair} pair @param {PlannedWrite[]} [confirmedPlan] The plan the user saw; the engine halts with plan-changed if the run plans anything else. */
+  async syncNow(pair, confirmedPlan) {
+    const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, confirmedPlan }));
+    if (r?.halted === "breaker" && !confirmedPlan) {
+      const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.title ?? w.ref}`).join("\n");
+      if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:\n${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
     }
   }
 
@@ -467,7 +471,7 @@ export class Plugin extends AppPlugin {
         h("span", { textContent: p.active ? " active " : " inactive " }),
         ...(p.active ? [] : [h("button", { textContent: "Activate", onclick: () => void this.guard(async () => {
           const saved = this.cfg.pairs.find((x) => x.id === p.id);
-          if (!saved || JSON.stringify(saved) !== JSON.stringify(p)) return this.show("Save the settings first, then activate the pair.");
+          if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
           await this.activate(p.id);
         }) })]),
         h("button", { textContent: "Remove", onclick: () => { draft.pairs = draft.pairs.filter((x) => x !== p); draw(); } }),
@@ -476,7 +480,7 @@ export class Plugin extends AppPlugin {
     draw();
     root.replaceChildren(
       h("h3", { textContent: "Vikunja Sync" }),
-      ...(auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device." })] : []),
+      ...(auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: ADDRESS_DIFFERS })] : []),
       field("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => (draft.baseUrl = v))),
       field("API token", token),
       field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => (draft.intervalMinutes = Number(v)))),
@@ -509,12 +513,14 @@ export class Plugin extends AppPlugin {
     } catch (e) {
       return this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
     }
+    const problem = configProblem(next, next.baseUrl);
+    if (problem) return this.show(`Not saved: ${problem}.`);
     const rebind = !auth || auth.baseUrl !== next.baseUrl;
     if (rebind && !token) return this.show("Enter the token for this server address.");
     if (rebind && auth && !(await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm"))) return;
     // The token goes to device storage only, never into the shared configuration.
     if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
-    if (JSON.stringify(next) !== JSON.stringify(this.cfg)) await this.saveConfig(next);
+    if (!same(next, this.cfg)) await this.saveConfig(next);
     else if (token) this.all({ type: "token" });
   }
 
@@ -544,13 +550,13 @@ export class Plugin extends AppPlugin {
     return new Promise((resolve) => {
       /** @type {PluginToaster | undefined} */ let toaster;
       const end = (/** @type {boolean} */ v) => {
-        clearTimeout(timer);
+        clearTimeout(giveUp);
         toaster?.destroy();
         resolve(v);
       };
-      const timer = setTimeout(() => end(false), ASK_MS);
+      const giveUp = setTimeout(() => end(false), ASK_MS);
       // unverified SDK call: addToaster with primary and cancel buttons (Q13: the SDK has no prompt dialog)
-      toaster = this.ui.addToaster({ title, message: redact(message), dismissible: true, primaryLabel, cancelLabel: "Cancel", onPrimary: () => end(true), onCancel: () => end(false) });
+      toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel: "Cancel", onPrimary: () => end(true), onCancel: () => end(false) });
     });
   }
 
