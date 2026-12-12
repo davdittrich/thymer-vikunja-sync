@@ -2236,14 +2236,22 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       });
       return void r;
     }
+    /** The first open record the pair can adopt. The settings panel is often the active one and has no record (bj6.13), so every open panel counts. @param {Pair} pair @returns {Promise<{ guid: string, name: string } | null>} */
+    async openFreeRecord(pair) {
+      const guids = [this.ui.getActivePanel(), ...this.ui.getPanels()].map((p) => p?.getActiveRecord()?.guid);
+      for (const guid of new Set(guids)) {
+        const name = guid ? await adoptable(this.data, pair, guid) : null;
+        if (guid && name !== null) return { guid, name };
+      }
+      return null;
+    }
     async activate() {
       const pair = this.pairsFor().find((p) => !p.active);
       if (!pair) return this.show("Every pair is already active.");
       if (!(await this.store.roles(pair)).target.length) {
-        const open = this.ui.getActivePanel()?.getActiveRecord()?.guid;
-        const openName = open ? await adoptable(this.data, pair, open) : null;
-        if (open && openName !== null && await this.ask("Activate pair", `Use the open record "${openName}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
-          await this.store.ensureRecords(pair, { adoptTarget: open });
+        const open = await this.openFreeRecord(pair);
+        if (open && await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
+          await this.store.ensureRecords(pair, { adoptTarget: open.guid });
         } else {
           const name = `Vikunja: project ${pair.projectId}`;
           if (!await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create")) return;
