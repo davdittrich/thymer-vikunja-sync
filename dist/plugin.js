@@ -628,6 +628,11 @@ var plugins = (() => {
         stage: 50,
         writes,
         async run() {
+          const hist = [];
+          for (const e of history) hist.push(await store.log(pair, "history", e));
+          const unlog = /* @__PURE__ */ __name(async () => {
+            for (const id of hist) await store.dropLog(pair, "history", id);
+          }, "unlog");
           if (has(toRemote2) || p.needMarker) {
             let res;
             try {
@@ -637,6 +642,7 @@ var plugins = (() => {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
                 retry = true;
+                await unlog();
                 return;
               }
               throw e;
@@ -644,6 +650,7 @@ var plugins = (() => {
             if (res === "stale") {
               counts.stale++;
               retry = true;
+              await unlog();
               return;
             }
             if (has(toRemote2)) counts.updated++;
@@ -654,13 +661,13 @@ var plugins = (() => {
             if (res === "stale") {
               counts.stale++;
               retry = true;
+              if (pair.prefer === "vikunja") await unlog();
               return;
             }
             counts.updated++;
           }
           if (p.unparkL) await store.park(l.guid, null);
           if (p.unparkR) await remote.park(r.id, null);
-          for (const e of history) await store.log(pair, "history", e);
           if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
@@ -1340,6 +1347,7 @@ var plugins = (() => {
       return claims(all, pair, role)[0];
     }
     __name(claimed, "claimed");
+    const tails = /* @__PURE__ */ new Map();
     async function logHolder(pair, kind) {
       const role = kind === "tombstone" ? "tombstones" : "conflicts";
       return { role, holder: await claimed(pair, role) };
@@ -1350,6 +1358,7 @@ var plugins = (() => {
       {
         async list(pair) {
           workspace = null;
+          tails.clear();
           const out = [];
           for (const s of await scanPair(pair)) {
             if (!inScope(s)) continue;
@@ -1377,17 +1386,20 @@ var plugins = (() => {
         async create(pair, task, meta, parentGuid, recordGuid) {
           let parent = null;
           let rec;
-          let lines;
+          let tail;
           if (parentGuid) {
             parent = await fresh("create", parentGuid);
             rec = parent.getRecord();
-            lines = await rec.getLineItems(false);
+            tail = tails.get(rec.guid) ?? { rec, lines: await rec.getLineItems(false) };
           } else {
-            const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : void 0) ?? await claimed(pair, "target");
+            const cached = recordGuid ? void 0 : tails.get(known.get(pair.id)?.target[0] ?? "");
+            const home = cached ?? (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : void 0) ?? await claimed(pair, "target");
             if (!home) throw storeError("create", "target record missing");
             rec = home.rec;
-            lines = home.lines;
+            tail = { rec, lines: home.lines };
           }
+          tails.set(rec.guid, tail);
+          const lines = tail.lines;
           const after = lastChild(lines, parent ? parent.guid : null);
           const line = await put2(rec, parent, after, "task", taskSegments(task, sdk.DateTime), { [META_KEY]: JSON.stringify(meta) });
           ok("create", [line]);
@@ -1395,11 +1407,16 @@ var plugins = (() => {
             /** @type {PluginLineItem} */
             line
           );
+          lines.push(made);
           if (task.done) ok("create", [await made.setTaskStatus("done")]);
           let prev = null;
           for (const text of noteTexts(task.description)) {
             prev = await put2(rec, made, prev, "text", noteSegments(text), null);
             ok("create", [prev]);
+            lines.push(
+              /** @type {PluginLineItem} */
+              prev
+            );
           }
           return made.guid;
         },
@@ -1429,6 +1446,7 @@ var plugins = (() => {
           if (changed.title !== void 0) segments = setTitle(segments, changed.title);
           if (changed.start !== void 0 || changed.due !== void 0) segments = setDates(segments, changed.start !== void 0 ? changed.start : now.start, changed.due !== void 0 ? changed.due : now.due, sdk.DateTime);
           if (changed.labels !== void 0) segments = setLabels(segments, changed.labels);
+          if (move || changed.description !== void 0) tails.clear();
           const jobs = [];
           if (!same(segments, line.segments)) jobs.push(line.setSegments(
             /** @type {any} */
@@ -1473,15 +1491,14 @@ var plugins = (() => {
             line.segments
           );
           const next = kind === null ? without(segments, (s) => s.type === "hashtag" && reservedKind(tagName(s)) !== null) : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
-          const jobs = [];
-          if (!same(next, segments)) jobs.push(line.setSegments(
+          if (!same(next, segments)) ok("park", [await line.setSegments(
             /** @type {any} */
             next
-          ));
-          if (kind !== null) jobs.push(line.setMetaProperty(META_KEY, null));
-          ok("park", await Promise.all(jobs));
+          )]);
+          if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
         },
         async remove(guid) {
+          tails.clear();
           const line = await fresh("remove", guid);
           const rec = line.getRecord();
           const lines = await rec.getLineItems(false);
@@ -1593,10 +1610,6 @@ var plugins = (() => {
     return freeRecord(await scan(data, pair), guid)?.rec.getName() ?? null;
   }
   __name(adoptable, "adoptable");
-  async function findRole(data, pair, kind) {
-    return rolesOf(await scan(data, pair), pair)[kind][0] ?? null;
-  }
-  __name(findRole, "findRole");
 
   // src/vikunja.js
   var MIN_GAP_MS = 334;
@@ -1653,8 +1666,12 @@ var plugins = (() => {
     const lines = [];
     let cur = "";
     let bullet = false;
+    let pre = false;
+    let lead = false;
+    const kept = /* @__PURE__ */ new Set();
     const push = /* @__PURE__ */ __name(() => {
-      lines.push(cur.replace(/[\t\r\n\f\v]+/g, " ").trimEnd());
+      if (pre) kept.add(lines.length);
+      lines.push((pre ? cur : cur.replace(/[\t\r\n\f\v]+/g, " ")).trimEnd());
       cur = "";
     }, "push");
     const flush = /* @__PURE__ */ __name(() => cur.trim() ? push() : void (cur = ""), "flush");
@@ -1666,7 +1683,10 @@ var plugins = (() => {
           cur = "- ";
           bullet = false;
         }
-        cur += tok === "<" ? "<" : decode(tok);
+        const text = lead ? tok.replace(/^\r?\n/, "") : tok;
+        lead = false;
+        if (pre && tok !== "<") text.split(/\r\n?|\n/).forEach((part, i) => (i && push(), cur += decode(part)));
+        else cur += tok === "<" ? "<" : decode(tok);
         continue;
       }
       const tag = name.toLowerCase();
@@ -1676,9 +1696,17 @@ var plugins = (() => {
         flush();
         bullet = !close;
       } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr)$/.test(tag)) flush();
+      if (tag === "pre") lead = pre = !close;
     }
     flush();
-    return lines.join("\n").trim();
+    let a = 0;
+    let b = lines.length;
+    while (a < b && !kept.has(a) && !lines[a]) a++;
+    while (b > a && !kept.has(b - 1) && !lines[b - 1]) b--;
+    const out = lines.slice(a, b);
+    if (out.length && !kept.has(a)) out[0] = /** @type {string} */
+    out[0].trimStart();
+    return out.join("\n");
   }
   __name(htmlToText, "htmlToText");
   var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "textToHtml");
@@ -1988,11 +2016,11 @@ var plugins = (() => {
         const keep = rawLabels.filter((l) => kind === null ? !RESERVED_LABEL.has(l.title.toLowerCase()) : !MARKER_LABEL.test(l.title));
         const ids = keep.map((l) => l.id);
         if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
+        if (!same(ids, rawLabels.map((l) => l.id))) await setLabels2(id, ids);
         if (kind !== null) {
           const description = withMarker(String(raw.description ?? ""), null);
           if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
         }
-        if (!same(ids, rawLabels.map((l) => l.id))) await setLabels2(id, ids);
       },
       async remove(id) {
         await request("DELETE", `/tasks/${id}`);
@@ -2331,11 +2359,30 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       }
       return null;
     }
-    /** @param {string} [pairId] The pair of the settings button; the command takes the first inactive pair of the open collection. */
+    /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
     async activate(pairId) {
-      const pair = pairId ? this.cfg.pairs.find((p) => p.id === pairId && !p.active) : this.pairsFor().find((p) => !p.active);
-      if (!pair) return this.show("Every pair is already active.");
-      if (!(await this.store.roles(pair)).target.length) {
+      let pair;
+      let roles;
+      try {
+        for (const p of pairId ? this.cfg.pairs.filter((x) => x.id === pairId) : this.pairsFor()) {
+          if (!p.active) {
+            pair = p;
+            break;
+          }
+          roles = await this.store.roles(p);
+          if (!roles.target.length) {
+            pair = p;
+            break;
+          }
+        }
+        if (pair && !pair.active) roles = await this.store.roles(pair);
+      } catch (e) {
+        this.setStatus(describe(e));
+        return this.show(describe(e));
+      }
+      if (!pair || !roles) return this.show("Every pair is already active.");
+      const wasActive = pair.active;
+      if (!roles.target.length) {
         const open = await this.openFreeRecord(pair);
         if (open && await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
           await this.store.ensureRecords(pair, { adoptTarget: open.guid });
@@ -2353,7 +2400,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         if (!await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.`, "Confirm")) return;
         r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
       }
-      if (!r || r.errors.length || r.halted) return;
+      if (!r || r.errors.length || r.halted || wasActive) return;
       await this.saveConfig({ ...this.cfg, pairs: this.cfg.pairs.map((p) => p.id === pair.id ? { ...p, active: true } : p) });
     }
     async testConnection() {
@@ -2375,8 +2422,9 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
     async openLog(kind) {
       const pair = this.pairsFor()[0];
       if (!pair) return;
-      const guid = await findRole(this.data, pair, kind);
-      if (!guid) return this.show("The record does not exist yet. Run Activate pair first.");
+      const roles = await this.store.roles(pair);
+      const guid = roles[kind][0];
+      if (!guid) return this.show(roles.target.length ? "The record does not exist yet. Run Sync now: an applied sync creates it." : "The record does not exist yet. Run Activate pair first.");
       const panel = await withTimeout(this.ui.createPanel(), "createPanel");
       if (!panel) return this.show("Thymer made no panel.");
       await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo");
