@@ -9,7 +9,7 @@
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
  * @typedef {{ v: number, vikunjaId: number, base: Task }} Meta
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
- *   meta: Meta | null, reserved: ReservedKind[], initTag: number | null }} LocalTask
+ *   meta: Meta | null, reserved: ReservedKind[] }} LocalTask
  * @typedef {{ id: number, projectId: number, updated: string, task: Task,
  *   markerGuid: string | null, reserved: ReservedKind[] }} RemoteTask
  * @typedef {{ local: Task, remote: Task }} Expect
@@ -55,7 +55,6 @@
  *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
  *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer
  *   data, and the engine must see them to halt on a missing target or report two claims.
- *   `setMeta` also removes any `#vs-init-` tag.
  *
  * @typedef {{
  *   check(): Promise<{ result: "ok" | RemoteError["class"] | "insecure", version?: string, warning?: string, origin: string, fix?: string }>,
@@ -324,8 +323,8 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
 
   /** @param {LocalTask} l */
   const vidOf = (l) => {
-    const v = l.meta?.vikunjaId ?? l.initTag;
-    return v === null || v === undefined ? null : (redirect.get(v) ?? v);
+    const v = l.meta?.vikunjaId;
+    return v === undefined ? null : (redirect.get(v) ?? v);
   };
 
   // Several Thymer lines name one Vikunja task: the line the marker names keeps the link.
@@ -412,7 +411,7 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
       j.skipped++;
       continue;
     }
-    const base = l.meta?.base ?? (l.initTag !== null ? { ...r.task, description: "" } : null);
+    const base = l.meta?.base ?? null;
     if (r.markerGuid === l.guid) {
       handledR.add(r.id);
       j.pairs.push({ l, r, base, needMarker: false, mode: "linked", assumed });
@@ -854,7 +853,7 @@ async function run(pair, deps, opts, rep) {
     } else {
       side = "vikunja";
       const l = localByGuid.get(e.guid);
-      if (l && (l.meta || l.initTag !== null)) {
+      if (l?.meta) {
         op = "resolve";
         body = async () => {};
       } else if (l) {
@@ -895,7 +894,7 @@ async function run(pair, deps, opts, rep) {
 
   // Deletions, parks and moves; every removal writes its tombstone first.
   for (const { l, kind } of j.lostRemote) {
-    const t = tomb({ ...l.task }, l.meta?.base ?? null, l.guid, l.meta?.vikunjaId ?? l.initTag ?? 0, "vikunja", l.recordGuid, pair.deleteMode === "delete" ? "delete-mode" : "deleted");
+    const t = tomb({ ...l.task }, l.meta?.base ?? null, l.guid, l.meta?.vikunjaId ?? 0, "vikunja", l.recordGuid, pair.deleteMode === "delete" ? "delete-mode" : "deleted");
     const del = kind === "gone" && pair.deleteMode === "delete";
     steps.push({
       stage: 70,

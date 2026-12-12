@@ -17,6 +17,8 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
+import { readMeta } from "../src/thymer.js";
+
 const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
 
@@ -139,7 +141,7 @@ const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 
 /**
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
- *   meta: Meta | null, reserved: ReservedKind[], initTag: number | null, isTask: boolean }} Line
+ *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean }} Line
  * @typedef {{ guid: string, collectionGuid: string, role: string | null, title: string,
  *   lease: { instance: string, until: number } | null,
  *   entries: Array<{ id: string, kind: string, entry: any, picked: any }> }} Rec
@@ -175,7 +177,7 @@ export function fakeStore() {
         .filter((l) => l.isTask && inScope(l, pair))
         .map((l) => ({
           guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: { .../** @type {Task} */ (clone(l.task)), parent: null },
-          meta: /** @type {Meta | null} */ (clone(l.meta)), reserved: [...l.reserved], initTag: l.initTag,
+          meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
         }));
     },
     async locate(pair, guid) {
@@ -195,7 +197,7 @@ export function fakeStore() {
       lines.set(guid, {
         guid, recordGuid: rec, parentGuid: parent ? parentGuid : null, isTask: true,
         task: { .../** @type {Task} */ (clone(t)), parent: null, description: partial ? "" : t.description },
-        meta: /** @type {Meta | null} */ (clone(meta)), reserved: [], initTag: null,
+        meta: /** @type {Meta | null} */ (clone(meta)), reserved: [],
       });
       hooks.wrote();
       if (partial) throw storeError("create", "partial create");
@@ -217,7 +219,6 @@ export function fakeStore() {
       const l = lines.get(guid);
       if (!l) throw storeError("setMeta", `no line ${guid}`);
       l.meta = /** @type {Meta | null} */ (clone(meta));
-      l.initTag = null;
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
     },
@@ -225,10 +226,8 @@ export function fakeStore() {
       const mode = await hooks.enter("park", true);
       const l = lines.get(guid);
       if (!l) throw storeError("park", `no line ${guid}`);
-      if (kind === null) {
-        l.reserved = [];
-        l.initTag = null;
-      } else {
+      if (kind === null) l.reserved = [];
+      else {
         if (!l.reserved.includes(kind)) l.reserved.push(kind);
         l.meta = null;
       }
@@ -314,10 +313,10 @@ export function fakeStore() {
       records.delete(guid);
       for (const [g, l] of lines) if (l.recordGuid === guid) lines.delete(g);
     },
-    /** @param {string} recordGuid @param {Task} t @param {{ parentGuid?: string | null, meta?: Meta | null, reserved?: ReservedKind[], initTag?: number | null }} [o] */
+    /** @param {string} recordGuid @param {Task} t @param {{ parentGuid?: string | null, meta?: Meta | null, reserved?: ReservedKind[] }} [o] */
     seed(recordGuid, t, o = {}) {
       const guid = nextGuid("g");
-      lines.set(guid, { guid, recordGuid, parentGuid: o.parentGuid ?? null, isTask: true, task: { .../** @type {Task} */ (clone(t)) }, meta: /** @type {Meta | null} */ (clone(o.meta ?? null)), reserved: [...(o.reserved ?? [])], initTag: o.initTag ?? null });
+      lines.set(guid, { guid, recordGuid, parentGuid: o.parentGuid ?? null, isTask: true, task: { .../** @type {Task} */ (clone(t)) }, meta: /** @type {Meta | null} */ (clone(o.meta ?? null)), reserved: [...(o.reserved ?? [])] });
       return guid;
     },
     /** @param {string} guid */ line: (guid) => lines.get(guid),

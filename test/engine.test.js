@@ -438,7 +438,7 @@ describe("engine", () => {
 
   it("G5: title, done, due, date range, labels, description and parent round trip in both directions", async () => {
     const w = await world();
-    const par = w.store.seed(w.target, task({ title: "Parent", labels: ["b", "a"], due: "2026-05-01", start: "2026-04-28", description: "l1\nl2" }));
+    const par = w.store.seed(w.target, task({ title: "Parent", labels: ["a", "b"], due: "2026-05-01", start: "2026-04-28", description: "l1\nl2" }));
     w.store.seed(w.target, task({ title: "Child", done: true }), { parentGuid: par });
     const rp = w.remote.seed(1, task({ title: "RParent", labels: ["z"] }));
     w.remote.seed(1, task({ title: "RChild", description: "d", parent: rp }));
@@ -1112,6 +1112,25 @@ describe("engine", () => {
       await run(w, { kind: "incremental" });
       deep(w.store.entries(w.pair, "conflict").map((c) => c.entry.field).sort(), ["description", "title"]);
     });
+
+    it("bj6.33: a conflict with no base stays open across full and incremental runs; nothing is written or duplicated", async () => {
+      const w = await world({ remote: { pageSize: 1 } }); // more than one page: incremental runs list only changed tasks
+      const g = w.store.seed(w.target, task({ title: "A", done: true }));
+      const id = w.remote.seed(1, task({ title: "A", done: false }), { markerGuid: g });
+      await run(w);
+      eq(w.store.entries(w.pair, "conflict").length, 1);
+      link(w, { title: "Later" }); // moves the watermark past the conflicted task: incremental runs do not list it
+      for (const kind of /** @type {const} */ (["full", "incremental", "incremental"])) {
+        reset(w);
+        eq((await run(w, { kind })).halted, undefined);
+        eq(w.store.writes + w.remote.writes, 0, `${kind}: ${w.store.calls.join(",")} | ${w.remote.calls.join(",")}`);
+      }
+      eq(rt(w, id).done, false);
+      eq(lt(w, g).done, true);
+      deep(w.store.entries(w.pair, "conflict").map((c) => [c.entry.field, c.picked]), [["done", null]]);
+      eq(w.remote.tasks(1).length, 2);
+      eq(w.store.tasks(w.pair).length, 2);
+    });
   });
 
   // ------------------------------------------------------------------ 27-28
@@ -1311,21 +1330,6 @@ describe("engine", () => {
     eq(rt(w, id).description, "D");
     eq(w.store.tasks(w.pair).length, 1);
     eq(w.store.tasks(w.pair)[0]?.task.description, "D");
-    await settle(w);
-  });
-
-  it("G2: with the Q4 fallback, a line with a #vs-init tag and no meta is adopted; the tag is removed", async () => {
-    const w = await world();
-    const id = w.remote.seed(1, task({ title: "R", description: "D" }));
-    const g = w.store.seed(w.target, task({ title: "R" }), { initTag: id });
-    const r = await run(w);
-    eq(r.halted, undefined);
-    eq(r.counts.adopted, 1);
-    eq(w.store.line(g)?.initTag, null);
-    eq(w.store.line(g)?.meta?.vikunjaId, id);
-    eq(lt(w, g).description, "D");
-    eq(w.remote.row(id)?.markerGuid, g);
-    eq(w.remote.tasks(1).length, 1);
     await settle(w);
   });
 

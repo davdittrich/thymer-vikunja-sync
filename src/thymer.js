@@ -79,8 +79,8 @@ const parentSet = (lines) => new Set(lines.map((l) => l.parent_guid));
 const tagName = (s) => String(s.text).replace(/^#/, "").toLowerCase();
 /** @param {string} name @returns {ReservedKind | null} */
 const reservedKind = (name) => RESERVED.find((k) => name === `vikunja-${k}`) ?? null;
-/** @param {string} name */
-const special = (name) => reservedKind(name) !== null || /^vs-init-\d+$/.test(name);
+/** Vikunja's reserved labels: state of the other side, never a label here, and a relabel keeps them (bj6.36). @param {string} name */
+const foreign = (name) => /^thymer-(deleted|moved|duplicate|unmatched)$/i.test(name);
 
 const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
 /** A date stays a date; a time is read as local time and becomes a UTC date-time. @param {DateTime} dt @returns {string | null} */
@@ -98,15 +98,12 @@ function readLine(sdk, line, notes) {
   const segments = /** @type {Seg[]} */ (line.segments);
   /** @type {string[]} */ const labels = [];
   /** @type {ReservedKind[]} */ const reserved = [];
-  /** @type {number | null} */ let initTag = null;
   for (const s of segments) {
     if (s.type !== "hashtag") continue;
     const name = tagName(s);
     const kind = reservedKind(name);
-    const init = /^vs-init-(\d+)$/.exec(name);
     if (kind) reserved.push(kind);
-    else if (init) initTag = Number(init[1]);
-    else labels.push(name);
+    else if (!foreign(name)) labels.push(name);
   }
   let start = null;
   let due = null;
@@ -124,25 +121,34 @@ function readLine(sdk, line, notes) {
     due, start, labels,
     description: notes.map(plain).join("\n"),
   });
-  return { task, reserved, initTag };
+  return { task, reserved };
 }
 
-/** @param {any} props @returns {Meta | null} */
-function readMeta(props) {
-  const m = json(props?.[META_KEY]);
+/** The meta as stored: a JSON string (exported for the fake store, which keeps meta the same way). @param {unknown} stored @returns {Meta | null} */
+export function readMeta(stored) {
+  const m = json(stored);
   if (!m || !Number.isInteger(m.v) || !Number.isInteger(m.vikunjaId) || typeof m.base !== "object" || m.base === null) return null;
-  return { v: m.v, vikunjaId: m.vikunjaId, base: normalize(m.base) };
+  const base = /** @type {Record<string, unknown>} */ (normalize(m.base));
+  // A field the engine left unknown (a waiting conflict) is absent from the JSON and stays unknown, never a default (bj6.33).
+  for (const f of Object.keys(base)) if (!(f in m.base)) base[f] = undefined;
+  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base) };
 }
 
 /** The SDK reports the record's own guid as `parent_guid` of a top-level line (live run, bj6.12); this reads null there. @param {PluginLineItem} l @returns {string | null} */
 const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_guid);
 
 /**
- * A blank line is no task yet (null). A linked one keeps its last synced title: Vikunja takes no empty title,
- * and a blank line is no deletion. An undo can leave one (live run, bj6.17).
+ * The line read against its meta. A blank line is no task yet (null). A linked one keeps its last synced title:
+ * Vikunja takes no empty title, and a blank line is no deletion. An undo can leave one (live run, bj6.17).
+ * Thymer has no start without a due date, so a start alone is written as one date: a lone date of a task
+ * whose base is start-only reads as its start (bj6.22).
  * @param {Task} task @param {{ base: Task } | null} meta @returns {Task | null}
  */
-const untitled = (task, meta) => (task.title.trim() !== "" ? task : meta ? { ...task, title: meta.base.title } : null);
+function untitled(task, meta) {
+  const b = meta?.base;
+  const t = b && task.start === null && task.due !== null && typeof b.start === "string" && b.due === null ? { ...task, start: task.due, due: null } : task;
+  return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
+}
 
 /** @param {PluginLineItem[]} lines @returns {Claim | null} The first top-level line that claims a role. */
 function claimOf(lines) {
@@ -203,10 +209,10 @@ function setTitle(segs, title) {
   return [...segs.slice(0, a), tx(lead + title + trail), ...rest];
 }
 
-/** @param {Seg[]} segs @param {string[]} labels Labels are lower case; reserved and init tags stay. */
+/** @param {Seg[]} segs @param {string[]} labels Labels are lower case; reserved tags of either side stay. */
 function setLabels(segs, labels) {
   const want = new Set(labels);
-  let out = without(segs, (s) => s.type === "hashtag" && !special(tagName(s)) && !want.has(tagName(s)));
+  let out = without(segs, (s) => s.type === "hashtag" && !reservedKind(tagName(s)) && !foreign(tagName(s)) && !want.has(tagName(s)));
   const have = new Set(out.filter((s) => s.type === "hashtag").map(tagName));
   for (const l of labels) if (!have.has(l)) out = withTag(out, l);
   return out;
@@ -220,8 +226,7 @@ function stamp(DT, s) {
   return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
 }
 /**
- * The first datetime segment holds the dates. Thymer has no start without a due date:
- * shortcut: a start alone is written as one date, which reads back as a due date.
+ * The first datetime segment holds the dates. A start alone is written as one date; `untitled` reads it back.
  * @param {Seg[]} segs @param {string | null} start @param {string | null} due @param {Sdk["DateTime"]} DT
  */
 function setDates(segs, start, due, DT) {
@@ -300,11 +305,32 @@ export function createTaskStore(sdk) {
   /** @param {PluginLineItem[]} lines @param {string | null} parent @param {string} [except] */
   const lastChild = (lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null;
 
+  /** Role record GUIDs per pair from the last scan; `roles` starts every run, so they live one run (bj6.41). @type {Map<string, Roles>} */
+  const known = new Map();
+  /** @param {Pair} pair @param {Scanned[]} all */
+  const remember = (pair, all) => {
+    const r = rolesOf(all, pair);
+    known.set(pair.id, r);
+    return r;
+  };
+  /** The record that claims the role: read alone while its claim holds, else found by a scan. @param {Pair} pair @param {Role} role @returns {Promise<Scanned | undefined>} */
+  async function claimed(pair, role) {
+    const guid = known.get(pair.id)?.[role][0];
+    const rec = guid ? data.getRecord(guid) : null;
+    if (rec) {
+      const lines = await rec.getLineItems(false);
+      const claim = claimOf(lines);
+      if (claim?.role === role && claim.projectId === pair.projectId) return { rec, lines, claim };
+    }
+    const all = await scanPair(pair);
+    remember(pair, all);
+    return claims(all, pair, role)[0];
+  }
+
   /** @param {Pair} pair @param {LogKind} kind */
   async function logHolder(pair, kind) {
     const role = kind === "tombstone" ? "tombstones" : "conflicts";
-    const s = claims(await scanPair(pair), pair, role)[0];
-    return { role, holder: s };
+    return { role, holder: await claimed(pair, role) };
   }
 
   const store = /** @satisfies {TaskStore} */ ({
@@ -318,10 +344,10 @@ export function createTaskStore(sdk) {
         for (const l of s.lines) kids.set(l.parent_guid, [...(kids.get(l.parent_guid) ?? []), l]);
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
-          const { task, reserved, initTag } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
-          const meta = readMeta(l.props);
+          const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
+          const meta = readMeta(l.props?.[META_KEY]);
           const titled = untitled(task, meta);
-          if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, initTag });
+          if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved });
         }
       }
       return out;
@@ -339,16 +365,19 @@ export function createTaskStore(sdk) {
     async create(pair, task, meta, parentGuid, recordGuid) {
       let parent = null;
       let rec;
+      let lines;
       if (parentGuid) {
         parent = await fresh("create", parentGuid);
         rec = parent.getRecord();
+        lines = await rec.getLineItems(false);
       } else {
-        const all = await scanPair(pair);
-        const home = all.find((s) => s.rec.guid === recordGuid && inScope(s)) ?? all.find((s) => s.rec.guid === rolesOf(all, pair).target[0]);
+        // a restore names its record and may need a scan; every other top-level create reads only the target record
+        const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : undefined) ?? (await claimed(pair, "target"));
         if (!home) throw storeError("create", "target record missing");
         rec = home.rec;
+        lines = home.lines;
       }
-      const after = lastChild(await rec.getLineItems(false), parent ? parent.guid : null);
+      const after = lastChild(lines, parent ? parent.guid : null);
       const line = await put(rec, parent, after, "task", taskSegments(task, sdk.DateTime), { [META_KEY]: JSON.stringify(meta) });
       ok("create", [line]);
       const made = /** @type {PluginLineItem} */ (line);
@@ -380,7 +409,7 @@ export function createTaskStore(sdk) {
       // Compare and start every setter in one synchronous run (the stale-write window).
       const notes = kids.filter((k) => isNote(k, parentSet(lines)));
       const { task: read } = readLine(sdk, line, notes);
-      const now = untitled(read, readMeta(line.props)) ?? read;
+      const now = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
       const want = normalize(expect);
       if (JSON.stringify([now.title, now.done, now.due, now.start, now.labels, now.description]) !== JSON.stringify([want.title, want.done, want.due, want.start, want.labels, want.description])) return "stale";
       let segments = /** @type {Seg[]} */ (line.segments);
@@ -415,18 +444,14 @@ export function createTaskStore(sdk) {
 
     async setMeta(guid, meta) {
       const line = await fresh("setMeta", guid);
-      const segments = /** @type {Seg[]} */ (line.segments);
-      const clean = without(segments, (s) => s.type === "hashtag" && /^vs-init-\d+$/.test(tagName(s)));
-      const jobs = [line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)];
-      if (clean.length !== segments.length) jobs.push(line.setSegments(/** @type {any} */ (clean)));
-      ok("setMeta", await Promise.all(jobs));
+      ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },
 
     async park(guid, kind) {
       const line = await fresh("park", guid);
       const segments = /** @type {Seg[]} */ (line.segments);
       const next = kind === null
-        ? without(segments, (s) => s.type === "hashtag" && special(tagName(s)))
+        ? without(segments, (s) => s.type === "hashtag" && reservedKind(tagName(s)) !== null)
         : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
       const jobs = [];
       if (JSON.stringify(next) !== JSON.stringify(segments)) jobs.push(line.setSegments(/** @type {any} */ (next)));
@@ -456,13 +481,13 @@ export function createTaskStore(sdk) {
     },
 
     async lease(pair) {
-      const target = claims(await scanPair(pair), pair, "target")[0];
+      const target = await claimed(pair, "target");
       const l = json(target?.claim?.line.props?.[LEASE_KEY]);
       return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until } : null;
     },
 
     async setLease(pair, lease) {
-      const target = claims(await scanPair(pair), pair, "target")[0];
+      const target = await claimed(pair, "target");
       if (!target?.claim) throw storeError("setLease", "target record missing");
       ok("setLease", [await target.claim.line.setMetaProperty(LEASE_KEY, lease ? JSON.stringify(lease) : null)]);
     },
@@ -508,7 +533,7 @@ export function createTaskStore(sdk) {
     },
 
     async roles(pair) {
-      return rolesOf(await scanPair(pair), pair);
+      return remember(pair, await scanPair(pair));
     },
 
     async ensureRecords(pair, opts = {}) {
@@ -529,7 +554,7 @@ export function createTaskStore(sdk) {
         }
         ok("ensureRecords", [await put(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
       }
-      return rolesOf(await scanPair(pair), pair);
+      return remember(pair, await scanPair(pair));
     },
   });
 

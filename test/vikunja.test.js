@@ -661,6 +661,17 @@ describe("Vikunja adapter: get, locate, update", () => {
     deep(s.labelTitles(id), ["a b", "a.b"]);
   });
 
+  it("bj6.36: Thymer's reserved names are no labels in any case, and a relabel keeps them", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { title: "a", labels: ["work", "Vikunja-Deleted", "vikunja-unmatched"] });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    deep(r.task.labels, ["work"]);
+    deep(r.reserved, []);
+    eq(await remote.update(id, { labels: ["home"] }, r.task), "done");
+    deep(s.labelTitles(id), ["home", "Vikunja-Deleted", "vikunja-unmatched"].sort());
+  });
+
   it("labels: one lookup per run, one create per new label, matched case-insensitively", async () => {
     const s = fakeServer();
     s.seed(1, { title: "keep", labels: ["Work"] });

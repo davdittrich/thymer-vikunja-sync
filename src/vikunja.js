@@ -32,6 +32,10 @@ const KINDS = ["deleted", "moved", "duplicate", "unmatched"];
 const RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
 const HASHTAG = /^[\p{L}\p{N}\/-]+$/u;
 const MARKER_LABEL = /^thymer-sync:(.+)$/i;
+/** Thymer's reserved tags: state of the other side, never a label here (bj6.36). */
+const FOREIGN = /^vikunja-(deleted|moved|duplicate|unmatched)$/i;
+/** A label that syncs: a hashtag that is no reserved name of either side (a marker label has a colon). @param {string} title */
+const isLabel = (title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLowerCase()) && !FOREIGN.test(title);
 // Linear time on hostile text: a guid stops at white space or `<` (so a match never spans a second marker start), and at `[` in the token.
 const COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
 const TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s[]+)\](?:\s*<\/p>)?\s*$/;
@@ -153,7 +157,7 @@ function toRemote(t) {
     const m = MARKER_LABEL.exec(title);
     if (m) marker = m[1] ?? null;
     else if (kind) reserved.push(kind);
-    else if (HASHTAG.test(title)) labels.push(title);
+    else if (isLabel(title)) labels.push(title);
   }
   let html = String(t.description ?? "");
   const comment = COMMENT.exec(html);
@@ -429,8 +433,8 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const dropMarkerLabel = markerGuid !== undefined && rawLabels.some((l) => MARKER_LABEL.test(l.title));
       const relabel = changed.labels !== undefined && !same(changed.labels, cur.task.labels);
       if (relabel || dropMarkerLabel) {
-        // Labels that are no hashtags, and reserved ones, stay as they are; hashtag labels are replaced.
-        const keep = rawLabels.filter((l) => !(markerGuid !== undefined && MARKER_LABEL.test(l.title)) && !(relabel && HASHTAG.test(l.title) && !RESERVED_LABEL.has(l.title.toLowerCase()) && !MARKER_LABEL.test(l.title)));
+        // Labels that are no hashtags, and reserved ones of either side, stay as they are; hashtag labels are replaced.
+        const keep = rawLabels.filter((l) => !(markerGuid !== undefined && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
         const ids = keep.map((l) => l.id);
         if (relabel) for (const l of /** @type {string[]} */ (changed.labels)) ids.push(await labelId(l));
         await setLabels(id, ids);

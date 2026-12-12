@@ -10,6 +10,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { adoptable, createTaskStore, findRole } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
+import { newCache, sync } from "../src/engine.js";
+import { fakeRemote } from "./fakes.js";
 
 /**
  * @typedef {import("../src/engine.js").Task} Task
@@ -63,6 +65,8 @@ function fakeSdk() {
   /** @type {Array<{ type: string, parent: string | null, props: any, segments: any }>} */ const created = [];
   /** @type {{ afterMove: null | ((raw: Raw) => void) }} */
   const hooks = { afterMove: null };
+  /** Read counts: a full scan is one getAllRecords. */
+  const reads = { getAllRecords: 0, getLineItems: 0 };
 
   /** @param {string} rec @param {string | null} parent */
   const kidsOf = (rec, parent) => {
@@ -132,7 +136,7 @@ function fakeSdk() {
   function makeRec(guid, r) {
     return {
       guid, getName: () => r.name,
-      getLineItems: async () => flat(guid).map((g) => view(/** @type {Raw} */ (lines.get(g)))),
+      getLineItems: async () => (reads.getLineItems++, flat(guid)).map((g) => view(/** @type {Raw} */ (lines.get(g)))),
       createLineItem: async (/** @type {any} */ parent, /** @type {any} */ after, /** @type {string} */ type, /** @type {any} */ segments, /** @type {any} */ props) =>
         write("createLineItem", null, () => {
           created.push({ type, parent: parent ? parent.guid : null, props, segments });
@@ -148,7 +152,7 @@ function fakeSdk() {
   const data = {
     getAllCollections: async () => cols.map((c) => ({
       getGuid: () => c.guid, getName: () => c.name,
-      getAllRecords: async () => [...recs.values()].filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
+      getAllRecords: async () => (reads.getAllRecords++, [...recs.values()]).filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
       createRecord: (/** @type {string} */ name) => {
         if (inject.get("createRecord") === null) return null;
         const g = gid("r");
@@ -162,7 +166,7 @@ function fakeSdk() {
 
   return {
     sdk: { data, DateTime: FakeDateTime },
-    data, calls, deletes, created, hooks,
+    data, calls, deletes, created, hooks, reads,
     /** @param {string} op @param {any} v  false or null makes the setter fail; an Error makes it throw; undefined clears */
     inject: (op, v) => (v === undefined ? inject.delete(op) : inject.set(op, v)),
     reset: () => { calls.length = 0; deletes.length = 0; created.length = 0; },
@@ -260,14 +264,22 @@ describe("Thymer adapter: reading", () => {
     }
   });
 
-  it("hashtags are labels; reserved tags and the init tag are not", async () => {
+  it("hashtags are labels; reserved tags are not", async () => {
     const w = await world();
-    const g = w.t.addLine(w.target, { segments: [tx("a "), tag("#Home"), tx(" "), tag("#vikunja-deleted"), tag("#vs-init-12"), tag("#a/b")] });
+    const g = w.t.addLine(w.target, { segments: [tx("a "), tag("#Home"), tx(" "), tag("#vikunja-deleted"), tag("#a/b")] });
     const l = await row(w, g);
     assert.deepEqual(l.task.labels, ["a/b", "home"]);
     assert.deepEqual(l.reserved, ["deleted"]);
-    assert.equal(l.initTag, 12);
-    assert.equal((await row(w, w.t.addLine(w.target))).initTag, null);
+  });
+
+  it("bj6.36: Vikunja's reserved names are no labels in any case, and a relabel keeps them", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("a "), tag("#Thymer-Moved"), tx(" "), tag("#thymer-unmatched"), tx(" "), tag("#home")] });
+    const l = await row(w, g);
+    assert.deepEqual(l.task.labels, ["home"]);
+    assert.deepEqual(l.reserved, []);
+    await w.store.update(g, { labels: ["new"] }, l.task);
+    assert.deepEqual(segs(w, g), [tx("a "), tag("#Thymer-Moved"), tx(" "), tag("#thymer-unmatched"), tx(" "), tag("#new")]);
   });
 
   it("done and canceled read as done; other statuses as not done; lines without a task status are skipped", async () => {
@@ -425,15 +437,14 @@ describe("Thymer adapter: update", () => {
     assert.equal(u.start, null);
   });
 
-  it("labels: removed tags go, new tags are appended, reserved and init tags stay", async () => {
+  it("labels: removed tags go, new tags are appended, reserved tags stay", async () => {
     const w = await world();
-    const g = w.t.addLine(w.target, { segments: [tx("A"), tx(" "), tag("#old"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate"), tag("#vs-init-3")] });
+    const g = w.t.addLine(w.target, { segments: [tx("A"), tx(" "), tag("#old"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate")] });
     await w.store.update(g, { labels: ["keep", "new"] }, await cur(w, g));
-    assert.deepEqual(segs(w, g), [tx("A"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate"), tag("#vs-init-3"), tx(" "), tag("#new")]);
+    assert.deepEqual(segs(w, g), [tx("A"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate"), tx(" "), tag("#new")]);
     const l = await row(w, g);
     assert.deepEqual(l.task.labels, ["keep", "new"]);
     assert.deepEqual(l.reserved, ["moved", "duplicate"]);
-    assert.equal(l.initTag, 3);
   });
 
   it("status: done sets done; not done sets none; another local status is kept", async () => {
@@ -609,14 +620,13 @@ describe("Thymer adapter: create", () => {
 });
 
 describe("Thymer adapter: setMeta and park", () => {
-  it("setMeta writes the JSON, null clears it, and the temporary init tag goes", async () => {
+  it("setMeta writes the JSON and null clears it", async () => {
     const w = await world();
     const t = task();
-    const g = w.t.addLine(w.target, { segments: [tx("A "), tag("#vs-init-5"), tag("#x")] });
+    const g = w.t.addLine(w.target, { segments: [tx("A "), tag("#x")] });
     await w.store.setMeta(g, { v: 1, vikunjaId: 5, base: t });
     assert.deepEqual(JSON.parse(w.t.raw(g).props[META]), { v: 1, vikunjaId: 5, base: t });
     assert.deepEqual(segs(w, g), [tx("A "), tag("#x")]);
-    assert.equal((await row(w, g)).initTag, null);
     await w.store.setMeta(g, null);
     assert.equal(w.t.raw(g).props[META], undefined);
     await assert.rejects(w.store.setMeta("missing", null), (/** @type {any} */ e) => isStore(e) && e.op === "setMeta");
@@ -835,6 +845,16 @@ describe("Thymer adapter: logs", () => {
   const conflict = { guid: "g1", vikunjaId: 3, field: /** @type {const} */ ("title"), local: "mine", remote: "theirs" };
   const tomb = { guid: "g2", vikunjaId: 4, side: /** @type {const} */ ("thymer"), recordGuid: "r1", at: 7, reason: /** @type {const} */ ("deleted"), survivor: task({ title: "S" }), base: null, mode: /** @type {const} */ ("flag") };
 
+  it("bj6.41: when the remembered log record lost its claim, the entry goes to the record that claims the role now", async () => {
+    const w = await world();
+    delete w.t.raw(/** @type {string} */ (w.t.kids(w.conflicts)[0])).props[ROLE];
+    const now = w.t.addRecord("C1");
+    w.t.claim(now, "conflicts");
+    await w.store.log(w.pair, "conflict", conflict);
+    assert.equal(w.t.kids(w.conflicts).length, 1);
+    assert.equal(w.t.kids(now).length, 2);
+  });
+
   it("a conflict is a line in the conflict record with the two values as task lines; ticks map to picked", async () => {
     const w = await world();
     const id = await w.store.log(w.pair, "conflict", conflict);
@@ -901,6 +921,75 @@ describe("Thymer adapter: logs", () => {
     assert.deepEqual(await store.readLog(w.pair, "conflict"), []);
     w.t.inject("createLineItem", null);
     await assert.rejects(w.store.log(w.pair, "tombstone", tomb), (/** @type {any} */ e) => isStore(e) && e.op === "log");
+  });
+});
+
+/** The engine over this adapter and the fake Vikunja: full apply runs. @param {World} w */
+function engine(w) {
+  const remote = fakeRemote();
+  const box = { t: 1_800_000_000_000 };
+  const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [w.pair] };
+  /** @type {import("../src/engine.js").Deps} */
+  const deps = { store: w.store, remote, cache: newCache(), instance: "A", now: () => box.t, config, authBaseUrl: "https://v.example", sleep: async (ms) => { box.t += ms; } };
+  /** @param {Partial<import("../src/engine.js").Opts>} [o] */
+  const go = (o = {}) => {
+    remote.newRun();
+    return sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, ...o });
+  };
+  return { remote, go };
+}
+
+describe("Thymer adapter under the engine", () => {
+  it("bj6.41: a first sync that creates 200 lines scans the collection a fixed number of times", async () => {
+    const w = await world();
+    const e = engine(w);
+    for (let i = 0; i < 200; i++) e.remote.seed(1, task({ title: `R${i}` }));
+    w.t.reads.getAllRecords = 0;
+    w.t.reads.getLineItems = 0;
+    const r = await e.go();
+    assert.equal(r.halted, undefined);
+    assert.equal(r.counts.created, 200);
+    assert.ok(w.t.reads.getAllRecords <= 3, `getAllRecords ${w.t.reads.getAllRecords}`);
+    assert.ok(w.t.reads.getLineItems <= 250, `getLineItems ${w.t.reads.getLineItems}`);
+  });
+
+  it("bj6.37: a line with a #vs-init-<id> hashtag stays unlinked; the task of that id keeps its title", async () => {
+    const w = await world();
+    const e = engine(w);
+    const id = e.remote.seed(1, task({ title: "Remote A" }));
+    const g = w.t.addLine(w.target, { segments: [tx("Local B "), tag(`#vs-init-${id}`)] });
+    const r = await e.go();
+    assert.equal(r.halted, undefined);
+    assert.equal(e.remote.row(id)?.task.title, "Remote A");
+    assert.notEqual(JSON.parse(w.t.raw(g).props[META]).vikunjaId, id);
+  });
+
+  it("bj6.22: a start-only task keeps start and no due over a round trip; a date edit keeps it a start; a range adds the due", async () => {
+    const w = await world();
+    const e = engine(w);
+    const id = e.remote.seed(1, task({ title: "S", start: "2026-03-01" }));
+    assert.equal((await e.go()).halted, undefined);
+    const l = (await w.store.list(w.pair)).find((x) => x.meta?.vikunjaId === id);
+    assert.equal(l?.task.start, "2026-03-01");
+    assert.equal(l?.task.due, null);
+    e.remote.resetCounters();
+    await e.go();
+    assert.equal(e.remote.writes, 0);
+    assert.equal(e.remote.row(id)?.task.start, "2026-03-01");
+    assert.equal(e.remote.row(id)?.task.due, null);
+    const g = /** @type {string} */ (l?.guid);
+    w.t.raw(g).segments = [tx("S "), day(2026, 3, 4)];
+    await e.go();
+    assert.equal(e.remote.row(id)?.task.start, "2026-03-04");
+    assert.equal(e.remote.row(id)?.task.due, null);
+    e.remote.edit(id, { start: "2026-03-06" });
+    await e.go();
+    assert.deepEqual([(await cur(w, g)).start, (await cur(w, g)).due], ["2026-03-06", null]);
+    const range = FakeDateTime.dateOnly(2026, 2, 4).setRangeEnd(FakeDateTime.dateOnly(2026, 2, 9)).value();
+    w.t.raw(g).segments = [tx("S "), seg("datetime", range)];
+    await e.go();
+    assert.equal(e.remote.row(id)?.task.start, "2026-03-04");
+    assert.equal(e.remote.row(id)?.task.due, "2026-03-09");
   });
 });
 
