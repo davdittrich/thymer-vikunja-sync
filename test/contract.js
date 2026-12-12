@@ -8,19 +8,14 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
+import { isTyped } from "../src/engine.js";
+import { task } from "./fakes.js";
 
 /**
- * @typedef {import("../src/engine.js").Task} Task
  * @typedef {import("../src/engine.js").Pair} Pair
  * @typedef {import("../src/engine.js").TaskStore} TaskStore
  * @typedef {import("../src/engine.js").TaskRemote} TaskRemote
  */
-
-/** @param {Partial<Task>} [over] @returns {Task} */
-const task = (over = {}) => ({ title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over });
-
-/** @param {unknown} e */
-const isTyped = (e) => typeof e === "object" && e !== null && "class" in e;
 
 /**
  * @param {string} label
@@ -46,6 +41,15 @@ export function storeContract(label, make) {
       assert.equal(l.task.title, "A");
       assert.deepEqual(l.task.labels, ["x"]);
       assert.equal(await store.locate(pair, guid), "in-scope");
+    });
+
+    it("create with null meta makes an unlinked line (bj6.141 restore path)", async () => {
+      const { store, pair } = await make();
+      const guid = await store.create(pair, task({ title: "U" }), null, null);
+      const [l] = (await store.list(pair)).filter((x) => x.guid === guid);
+      assert.ok(l);
+      assert.equal(l.meta, null);
+      assert.equal(l.meta?.vikunjaId, undefined); // the engine's vidOf reads null
     });
 
     it("update returns done, and stale as a value for a wrong expectation or a missing line", async () => {

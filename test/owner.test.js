@@ -13,8 +13,10 @@ import { task } from "./fakes.js";
 
 const root = new URL("..", import.meta.url);
 const OWNED = ["FIELDS", "same", "sameTask", "isLoopback", "timer", "isTyped"];
-/** Modules that must import the owned rules: every other src file and the fakes. */
-const users = [.../** @type {string[]} */ (readdirSync(new URL("src/", root))).filter((f) => f.endsWith(".js") && f !== "engine.js").map((f) => `src/${f}`), "test/fakes.js", "plugin.js"];
+/** Modules that must import the owned rules: every other src file, the fakes and the shared contract (bj6.176). */
+const users = [.../** @type {string[]} */ (readdirSync(new URL("src/", root))).filter((f) => f.endsWith(".js") && f !== "engine.js").map((f) => `src/${f}`), "test/fakes.js", "test/contract.js", "plugin.js"];
+/** Test files other than the fakes, which own the Task factory. */
+const tests = /** @type {string[]} */ (readdirSync(new URL("test/", root))).filter((f) => f.endsWith(".js") && f !== "fakes.js").map((f) => `test/${f}`);
 const text = (/** @type {string} */ f) => readFileSync(new URL(f, root), "utf8");
 
 describe("bj6.21: one owner for shared rules", () => {
@@ -33,5 +35,10 @@ describe("bj6.21: one owner for shared rules", () => {
       assert.ok(!def.test(text(f)), `${f} defines an owned rule`);
       assert.ok(!copy.test(text(f)), `${f} holds a copy of same`);
     }
+  });
+
+  it("no test file copies the Task factory of test/fakes.js (bj6.176)", () => {
+    const body = new RegExp(['title: "t"', "done: false", "due: null"].join(", ")); // built in parts, so this file does not match itself
+    for (const f of tests) assert.ok(!body.test(text(f)), `${f} copies the Task factory: import task from ./fakes.js`);
   });
 });

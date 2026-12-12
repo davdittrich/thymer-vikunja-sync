@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { MIN_GAP_MS, createRemote, htmlToText, textToHtml } from "../src/vikunja.js";
 import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
+import { task } from "./fakes.js";
 
 /**
  * @typedef {import("../src/engine.js").Task} Task
@@ -313,10 +314,25 @@ describe("Vikunja adapter: check", () => {
 describe("Vikunja adapter: token and origin", () => {
   it("G7: 401 and 403 cause exactly one request", async () => {
     for (const status of [401, 403]) {
-      const s = fakeServer({ onRequest: statusOn("/tasks/1", status) });
-      await assert.rejects(make(s).remote.get(1), (/** @type {any} */ e) => e.class === "auth" && e.status === status);
+      const s = fakeServer({ onRequest: statusOn("/projects", status) });
+      await assert.rejects(make(s).remote.projects(), (/** @type {any} */ e) => e.class === "auth" && e.status === status);
       eq(s.log.length, 1);
     }
+    const s = fakeServer({ onRequest: statusOn("/tasks/1", 401) });
+    await assert.rejects(make(s).remote.get(1), (/** @type {any} */ e) => e.class === "auth" && e.status === 401);
+    eq(s.log.length, 1);
+  });
+
+  it("bj6.144: a 403 on a per-task read is a task this token cannot see: moved, never auth, one request each", async () => {
+    const s = fakeServer({ onRequest: statusOn("/tasks/1", 403) });
+    const { remote } = make(s);
+    const t = await remote.get(1);
+    eq(t.id, 1);
+    assert.notEqual(t.projectId, 1); // the engine reads another project as moved
+    eq(await remote.locate(1, 1), "elsewhere");
+    eq(await remote.update(1, { title: "x" }, task()), "stale");
+    await remote.park(1, "moved");
+    deep(s.log.map((e) => `${e.method} ${e.path}`), Array(4).fill("GET /tasks/1"));
   });
 
   it("bj6.110: an empty token leaves the error text readable", async () => {
@@ -487,11 +503,6 @@ describe("Vikunja adapter: transport", () => {
     for (let i = 1; i < clock.at.length; i++) assert.ok(/** @type {number} */ (clock.at[i]) - /** @type {number} */ (clock.at[i - 1]) >= MIN_GAP_MS);
   });
 });
-
-/** @param {Partial<Task>} [over] @returns {Task} */
-function task(over = {}) {
-  return { title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over };
-}
 
 // ---------------------------------------------------------------- listing
 
@@ -850,7 +861,21 @@ describe("Vikunja adapter: marker, reserved labels", () => {
     const id = s.seed(1, {});
     await make(s).remote.remove(id);
     eq(s.raw(id), undefined);
-    await assert.rejects(make(s).remote.remove(id), (/** @type {any} */ e) => e.class === "missing");
+    await make(s).remote.remove(id); // bj6.149: a 404 on DELETE is done
+  });
+
+  it("bj6.149: a DELETE answered 404 is done (a retry after a lost answer), for the task and for a parent relation", async () => {
+    const s = fakeServer();
+    const p = s.seed(1, {});
+    const id = s.seed(1, { parent: p });
+    const r = await make(s).remote.get(id);
+    let deletes = 0;
+    /** @type {typeof fetch} */
+    const fetch404 = (u, i) => (i?.method === "DELETE" ? (deletes++, Promise.resolve(new Response(JSON.stringify({ message: "x" }), { status: 404 }))) : s.fetch(u, i));
+    const { remote } = make(s, { fetch: fetch404 });
+    eq(await remote.update(id, { parent: null }, r.task), "done");
+    await remote.remove(id);
+    eq(deletes, 2); // one each, no retry
   });
 });
 
@@ -948,7 +973,8 @@ describe("Vikunja adapter: audit fixes", () => {
     eq(htmlToText("<p>x</p><pre>a\n  b</pre>"), "x\na\n  b");
     eq(htmlToText('<pre><code class="language-js">a\n  b\n\nc</code></pre>'), "a\n  b\n\nc");
     eq(htmlToText("<pre>a\r\nb\rc</pre>"), "a\nb\nc");
-    for (const t of ["a", "a\nb", "a\n\nb", "- x\n  y", "a < b & c"]) eq(htmlToText(textToHtml(t)), t);
+    // bj6.143: tabs and a leading space survive too (a tab in a live Thymer note is not proven; this covers the conversion).
+    for (const t of ["a", "a\nb", "a\n\nb", "- x\n  y", "a < b & c", "a\tb", "\tb", " b", "a\n\tb", "a-\v\t-", "a\fb"]) eq(htmlToText(textToHtml(t)), t);
   });
 
   it("bj6.98: hostile preformatted input converts in linear time", () => {
@@ -1057,6 +1083,12 @@ describe("Vikunja adapter: audit fixes", () => {
     const c = await make(s).remote.check();
     assert.ok(c.fix?.includes(`VIKUNJA_CORS_ORIGINS=${ORIGIN}`));
     assert.match(c.fix ?? "", /README/);
+    // bj6.182: and a proxy-header snippet with the origin, the headers, the methods and the OPTIONS answer
+    assert.ok(c.fix?.includes(`Access-Control-Allow-Origin: ${ORIGIN}`));
+    assert.match(c.fix ?? "", /Access-Control-Allow-Headers: Authorization, Content-Type, Accept/);
+    assert.match(c.fix ?? "", /Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS/);
+    assert.match(c.fix ?? "", /Access-Control-Expose-Headers: X-Pagination-Total-Pages, Retry-After/);
+    assert.match(c.fix ?? "", /OPTIONS with 204/);
   });
 
   it("bj6.26: the parent is the lowest parenttask id", async () => {

@@ -105,9 +105,11 @@ export function htmlToText(html) {
   let pre = false; // inside <pre>: each newline of the text ends a line, tabs stay
   let lead = false; // just after <pre>: HTML drops one newline
   /** @type {Set<number>} */ const kept = new Set(); // indices of preformatted lines: the edge trim leaves them alone
+  let first = true; // no text line yet: the raw indent of the first one is dropped, an entity (&#9;, &#32;) stays (bj6.143)
   const push = () => {
     if (pre) kept.add(lines.length);
-    lines.push((pre ? cur : cur.replace(/[\t\r\n\f\v]+/g, " ")).trimEnd());
+    lines.push(cur.trimEnd());
+    if (pre || cur.trim()) first = false;
     cur = "";
   };
   const flush = () => (cur.trim() ? push() : void (cur = ""));
@@ -123,7 +125,12 @@ export function htmlToText(html) {
       const text = lead ? tok.replace(/^\r?\n/, "") : tok;
       lead = false;
       if (pre && tok !== "<") text.split(/\r\n?|\n/).forEach((part, i) => (i && push(), (cur += decode(part))));
-      else cur += tok === "<" ? "<" : decode(tok);
+      else if (tok === "<") cur += "<";
+      else {
+        // Raw white space collapses before entities decode, so an encoded tab or indent survives.
+        const raw = tok.replace(/[\t\r\n]+/g, " "); // HTML source layout only; \f and \v are text (bj6.190)
+        cur += decode(first && !cur ? raw.trimStart() : raw);
+      }
       continue;
     }
     const tag = name.toLowerCase();
@@ -136,18 +143,16 @@ export function htmlToText(html) {
     if (tag === "pre") lead = pre = !close; // after the flush: a closing tag still flushes its last line as preformatted
   }
   flush();
-  // Trim the text's edges but not preformatted lines: blank lines at both ends, the indent of a first non-pre line.
+  // Trim the text's blank edge lines but not preformatted lines (the first line's raw indent went in the scan).
   let a = 0;
   let b = lines.length;
   while (a < b && !kept.has(a) && !lines[a]) a++;
   while (b > a && !kept.has(b - 1) && !lines[b - 1]) b--;
-  const out = lines.slice(a, b);
-  if (out.length && !kept.has(a)) out[0] = /** @type {string} */ (out[0]).trimStart();
-  return out.join("\n");
+  return lines.slice(a, b).join("\n");
 }
 
-/** Plain lines to the editor's HTML: one paragraph per line. @param {string} text */
-export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""));
+/** Plain lines to the editor's HTML: one paragraph per line; a tab and a line's first space are entities, so htmlToText keeps them (bj6.143). @param {string} text */
+export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l).replace(/\t/g, "&#9;").replace(/^ /, "&#32;")}</p>`).join(""));
 
 /** The description HTML with its marker removed, then `guid` written as the last line. @param {string} html @param {string | null} guid */
 const withMarker = (html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : "");
@@ -276,6 +281,8 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         const r = await once(method, path, o);
         if (r.ok) return r;
         const e = r.err;
+        // A DELETE whose target is gone is done: a retry after a lost answer must not fail the step (bj6.149).
+        if (method === "DELETE" && e.class === "missing") return { ok: /** @type {const} */ (true), body: null, headers: new Headers() };
         const retryable = o.rateOnly ? e.class === "rate" : e.class === "rate" || (e.class === "server" && (e.status === undefined || e.status >= 500));
         const ceiling = RETRY_MAX_MS[n];
         if (!retryable || ceiling === undefined) throw e;
@@ -311,8 +318,19 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     }
   }
 
-  /** @param {number} id */
-  const getRaw = async (id) => row(await request("GET", `/tasks/${id}`), `GET /tasks/${id}`, "task");
+  /**
+   * A task as the API returns it; null for a 403: a task this token cannot see (another user moved it into a project
+   * this user cannot read), which the callers handle as moved. A 403 on /projects and /info stays auth (bj6.144).
+   * @param {number} id
+   */
+  const getRaw = async (id) => {
+    try {
+      return row(await request("GET", `/tasks/${id}`), `GET /tasks/${id}`, "task");
+    } catch (e) {
+      if (isTyped(e) && /** @type {RemoteError} */ (e).status === 403) return null;
+      throw e;
+    }
+  };
 
   /** Labels by lower-case title; read once per remote object. */
   async function labels() {
@@ -363,7 +381,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         if (!isTyped(e)) throw e;
         const re = /** @type {RemoteError} */ (e); // this adapter throws no StoreError
         const fix = re.class === "network"
-          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.`
+          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Or, only when that setting is off, let the proxy in front of /api/ send Access-Control-Allow-Origin: ${origin}, Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS and Access-Control-Expose-Headers: X-Pagination-Total-Pages, Retry-After, and answer OPTIONS with 204. Snippets for nginx and Caddy: the README, CORS.`
           : FIX[re.class];
         return out(re.class, fix);
       }
@@ -415,12 +433,14 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     },
 
     async get(id) {
-      return toRemote(await getRaw(id));
+      const raw = await getRaw(id);
+      // Not visible: project 0 is no real Vikunja project, so the engine reads the task as moved out of the pair.
+      return raw ? toRemote(raw) : { id, projectId: 0, updated: "", task: normalize({}), markerGuid: null, reserved: [] };
     },
 
     async locate(projectId, id) {
       try {
-        return (await getRaw(id)).project_id === projectId ? "in-scope" : "elsewhere";
+        return (await getRaw(id))?.project_id === projectId ? "in-scope" : "elsewhere";
       } catch (e) {
         if (isTyped(e) && e.class === "missing") return "gone";
         throw e;
@@ -442,6 +462,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
 
     async update(id, changed, expect, markerGuid) {
       const raw = await getRaw(id);
+      if (!raw) return "stale"; // not visible: the next run's join reads it as moved
       const cur = toRemote(raw);
       if (!sameTask(cur.task, expect)) return "stale";
       // The full task goes back (Q5): everything the API returned, with only the changed fields replaced.
@@ -478,6 +499,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
 
     async park(id, kind) {
       const raw = await getRaw(id);
+      if (!raw) return; // not visible: nothing here to park
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const name = kind === null ? null : `thymer-${kind}`;
       // Parking removes the link (the marker); un-parking removes the reserved labels.

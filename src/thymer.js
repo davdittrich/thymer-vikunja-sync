@@ -1,5 +1,6 @@
 // @ts-check
-// The Thymer task store (design file 10): the only Thymer data access.
+// The Thymer task store (design file 10): the only access to Thymer task data. The one other
+// Thymer read is plugin.js listing the collections for its settings panel.
 //
 // Recorded Thymer 1.0.20 facts it honours (design, Milestone 0):
 //  - line meta is read through `props` of a freshly fetched line only, so no line object
@@ -83,14 +84,20 @@ const reservedKind = (name) => RESERVED.find((k) => name === `vikunja-${k}`) ?? 
 const foreign = (name) => /^thymer-(deleted|moved|duplicate|unmatched)$/i.test(name);
 
 const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
-/** A date stays a date; a time is read as local time and becomes a UTC date-time. @param {DateTime} dt @returns {string | null} */
+/**
+ * A date stays a date; a time is read as local time and becomes a UTC date-time. Exactly 12:00 UTC reads as its
+ * date, as Vikunja's dates read back, so the two sides agree and no run writes the date over the time (bj6.142).
+ * @param {DateTime} dt @returns {string | null}
+ */
 function dateOf(dt) {
   const p = dt.getParts();
   // The SDK counts months from 0 (January is 0, which is falsy): bj6.15.
   if (!p.year || p.month === undefined || !p.day) return null;
   if (p.hours === undefined) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
   const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  if (Number.isNaN(d.getTime())) return null;
+  const iso = d.toISOString();
+  return iso.endsWith("T12:00:00.000Z") ? iso.slice(0, 10) : iso;
 }
 
 /** @param {Sdk} sdk @param {PluginLineItem} line @param {PluginLineItem[]} notes the line's leaf note lines */
@@ -296,7 +303,7 @@ export function createTaskStore(sdk) {
   const collection = (/** @type {Pair} */ pair) => collectionOf(data, pair);
   const scanPair = (/** @type {Pair} */ pair) => scan(data, pair);
   /** @param {PluginRecord} rec @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemType} type @param {Seg[]} segs @param {PluginLineItemProps | null} props */
-  const put = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
+  const createLine = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
     const line = await lineOf(data, guid);
@@ -342,7 +349,7 @@ export function createTaskStore(sdk) {
     return claims(all, pair, role)[0];
   }
 
-  /** The lines of each record `create` appends to, read once per run and extended by this run's own creates, so N creates cost one read, not N (bj6.95). `list` and every other line write drop it: a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, lines: PluginLineItem[] }>} */
+  /** The lines of each record `create` appends to, read once per run and extended by this run's own creates, so N creates cost one read, not N (bj6.95). `list`, `remove` and an `update` that moves a line or edits its notes drop it: those reshape a tail, and a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, lines: PluginLineItem[] }>} */
   const tails = new Map();
 
   /** @param {Pair} pair @param {LogKind} kind */
@@ -400,14 +407,14 @@ export function createTaskStore(sdk) {
       tails.set(rec.guid, tail);
       const lines = tail.lines;
       const after = lastChild(lines, parent ? parent.guid : null);
-      const line = await put(rec, parent, after, "task", taskSegments(task, sdk.DateTime), { [META_KEY]: JSON.stringify(meta) });
+      const line = await createLine(rec, parent, after, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null); // null meta: an unlinked line
       ok("create", [line]);
       const made = /** @type {PluginLineItem} */ (line);
       lines.push(made);
       if (task.done) ok("create", [await made.setTaskStatus("done")]);
       /** @type {PluginLineItem | null} */ let prev = null;
       for (const text of noteTexts(task.description)) {
-        prev = await put(rec, made, prev, "text", noteSegments(text), null);
+        prev = await createLine(rec, made, prev, "text", noteSegments(text), null);
         ok("create", [prev]);
         lines.push(/** @type {PluginLineItem} */ (prev));
       }
@@ -460,7 +467,7 @@ export function createTaskStore(sdk) {
 
       /** @type {PluginLineItem | null} */ let prev = kids.at(-1) ?? null;
       for (const text of more) {
-        prev = await put(rec, line, prev, "text", noteSegments(text), null);
+        prev = await createLine(rec, line, prev, "text", noteSegments(text), null);
         ok("update", [prev]);
       }
       if (move) ok("update", [await line.move(move.np, move.after)]);
@@ -524,13 +531,13 @@ export function createTaskStore(sdk) {
       const show = (/** @type {unknown} */ v) => (typeof v === "string" ? v : JSON.stringify(v));
       const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
       const rec = holder.rec;
-      const line = await put(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+      const line = await createLine(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
       ok("log", [line]);
       const made = /** @type {PluginLineItem} */ (line);
       if (kind === "conflict") {
-        const local = await put(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
+        const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
         ok("log", [local]);
-        ok("log", [await put(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
+        ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
       }
       return made.guid;
     },
@@ -578,7 +585,7 @@ export function createTaskStore(sdk) {
           rec = guid ? data.getRecord(guid) : null;
           if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
         }
-        ok("ensureRecords", [await put(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
+        ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
       }
       return remember(pair, await scanPair(pair));
     },

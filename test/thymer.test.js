@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { adoptable, createTaskStore } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
 import { newCache, sync } from "../src/engine.js";
-import { fakeRemote } from "./fakes.js";
+import { fakeRemote, task } from "./fakes.js";
 
 /**
  * @typedef {import("../src/engine.js").Task} Task
@@ -209,8 +209,6 @@ async function world(o = {}) {
   return { t, store, pair, target, top: () => t.kids(target).slice(1), conflicts: /** @type {string} */ (roles.conflicts[0]), tombstones: /** @type {string} */ (roles.tombstones[0]) };
 }
 
-/** @param {Partial<Task>} [over] @returns {Task} */
-const task = (over = {}) => ({ title: "t", done: false, due: null, start: null, labels: [], description: "", parent: null, ...over });
 /** @param {World} w @param {string} guid */
 const row = async (w, guid) => /** @type {any} */ ((await w.store.list(w.pair)).find((l) => l.guid === guid));
 /** @param {World} w @param {string} guid */
@@ -257,6 +255,14 @@ describe("Thymer adapter: reading", () => {
     assert.equal((await cur(w, g)).due, new Date(2026, 2, 1, 15, 30, 0).toISOString().replace(".000Z", "Z"));
   });
 
+  it("bj6.142: a time of exactly 12:00 UTC reads as its date, as Vikunja reads it back, so no run writes a date over it", async () => {
+    const w = await world();
+    const noon = new Date(Date.UTC(2026, 2, 1, 12)); // local parts of that instant, in whatever zone the test runs
+    const v = FakeDateTime.dateAndTime(noon.getFullYear(), noon.getMonth(), noon.getDate(), noon.getHours(), noon.getMinutes(), noon.getSeconds()).value();
+    const g = w.t.addLine(w.target, { segments: [tx("a "), seg("datetime", v)] });
+    assert.equal((await cur(w, g)).due, "2026-03-01");
+  });
+
   it("January and December dates keep their day, in both directions (bj6.15)", async () => {
     const w = await world();
     /** @type {Array<[number, number, string]>} */
@@ -267,6 +273,13 @@ describe("Thymer adapter: reading", () => {
       const made = await w.store.create(w.pair, task({ title: `b${m}`, due: iso }), { v: 1, vikunjaId: m, base: task() }, null);
       assert.deepEqual(w.t.raw(made).segments.find((s) => s.type === "datetime")?.text, FakeDateTime.dateOnly(2026, m - 1, d).value());
     }
+  });
+
+  it("bj6.141: create with null meta stores no meta property, not the string null", async () => {
+    const w = await world();
+    const g = await w.store.create(w.pair, task({ title: "U" }), null, null);
+    assert.equal(META in w.t.raw(g).props, false);
+    assert.equal((await row(w, g)).meta, null);
   });
 
   it("hashtags are labels; reserved tags are not", async () => {
