@@ -1147,6 +1147,7 @@ var plugins = (() => {
   }
   __name(readMeta, "readMeta");
   var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
+  var untitled = /* @__PURE__ */ __name((task, meta) => task.title.trim() !== "" ? task : meta ? { ...task, title: meta.base.title } : null, "untitled");
   function claimOf(lines) {
     for (const line of lines) {
       if (parentOf(line) !== null) continue;
@@ -1236,6 +1237,18 @@ var plugins = (() => {
     return col;
   }
   __name(collectionOf, "collectionOf");
+  async function lineOf(data, guid) {
+    const line = await data.getLineItem(guid);
+    if (line) return line;
+    for (const c of await data.getAllCollections()) {
+      for (const r of await c.getAllRecords()) {
+        const found = (await r.getLineItems(false)).find((l) => l.guid === guid);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  __name(lineOf, "lineOf");
   async function scan(data, pair) {
     const recs = await (await collectionOf(data, pair)).getAllRecords();
     return Promise.all(recs.map(async (rec) => {
@@ -1259,7 +1272,7 @@ var plugins = (() => {
     const scanPair = /* @__PURE__ */ __name((pair) => scan(data, pair), "scanPair");
     const put2 = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "put");
     async function fresh(op, guid) {
-      const line = await data.getLineItem(guid);
+      const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
       return line;
     }
@@ -1285,13 +1298,15 @@ var plugins = (() => {
             for (const l of s.lines) {
               if (l.getTaskStatus() === null) continue;
               const { task, reserved, initTag } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
-              out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task, meta: readMeta(l.props), reserved, initTag });
+              const meta = readMeta(l.props);
+              const titled = untitled(task, meta);
+              if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, initTag });
             }
           }
           return out;
         },
         async locate(pair, guid) {
-          const line = await data.getLineItem(guid);
+          const line = await lineOf(data, guid);
           if (!line) return "gone";
           const rec = line.getRecord();
           if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
@@ -1326,7 +1341,7 @@ var plugins = (() => {
           return made.guid;
         },
         async update(guid, changed, expect, parentGuid) {
-          const line = await data.getLineItem(guid);
+          const line = await lineOf(data, guid);
           if (!line || line.getTaskStatus() === null) return "stale";
           const rec = line.getRecord();
           const lines = await rec.getLineItems(false);
@@ -1334,13 +1349,14 @@ var plugins = (() => {
           const kids = lines.filter((l) => l.parent_guid === guid);
           let move = null;
           if (parentGuid !== void 0 && parentGuid !== taskAncestor(line, byGuid)) {
-            const np = parentGuid === null ? null : await data.getLineItem(parentGuid);
+            const np = parentGuid === null ? null : await lineOf(data, parentGuid);
             if (parentGuid !== null && !np) return "stale";
             const room = np ? await np.getRecord().getLineItems(false) : lines;
             move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
           }
           const notes = kids.filter((k) => isNote(k, parentSet(lines)));
-          const { task: now } = readLine(sdk, line, notes);
+          const { task: read } = readLine(sdk, line, notes);
+          const now = untitled(read, readMeta(line.props)) ?? read;
           const want = normalize(expect);
           if (JSON.stringify([now.title, now.done, now.due, now.start, now.labels, now.description]) !== JSON.stringify([want.title, want.done, want.due, want.start, want.labels, want.description])) return "stale";
           let segments = (

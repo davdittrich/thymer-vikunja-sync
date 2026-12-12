@@ -57,6 +57,7 @@ function fakeSdk() {
   /** @type {Map<string, { guid: string, name: string, col: string, kids: Map<string | null, string[]> }>} */ const recs = new Map();
   /** @type {Map<string, Raw>} */ const lines = new Map();
   /** @type {Map<string, any>} */ const inject = new Map();
+  /** Lines the record lists but data.getLineItem cannot find, as after an undo in the live app (bj6.16). @type {Set<string>} */ const hidden = new Set();
   /** @type {Array<{ op: string, guid: string | null }>} */ const calls = [];
   /** @type {Array<{ guid: string, hadChildren: boolean }>} */ const deletes = [];
   /** @type {Array<{ type: string, parent: string | null, props: any, segments: any }>} */ const created = [];
@@ -156,7 +157,7 @@ function fakeSdk() {
       },
     })),
     getRecord: (/** @type {string} */ g) => (recs.has(g) ? recObj(g) : null),
-    getLineItem: async (/** @type {string} */ g) => { const r = lines.get(g); return r ? view(r) : null; },
+    getLineItem: async (/** @type {string} */ g) => { const r = lines.get(g); return r && !hidden.has(g) ? view(r) : null; },
   };
 
   return {
@@ -166,6 +167,7 @@ function fakeSdk() {
     inject: (op, v) => (v === undefined ? inject.delete(op) : inject.set(op, v)),
     reset: () => { calls.length = 0; deletes.length = 0; created.length = 0; },
     /** @param {string} guid */ addCollection(guid) { cols.push({ guid, name: guid }); },
+    /** @param {string} guid */ hide(guid) { hidden.add(guid); },
     /** @param {string} col @param {string} [name] */ addRecord(col, name = "rec") { const g = gid("r"); recs.set(g, { guid: g, name, col, kids: new Map() }); return g; },
     /** @param {string} rec @param {{ type?: string, segments?: any[], status?: string | null, parent?: string | null, props?: Record<string, any> }} [o] */
     addLine(rec, o = {}) {
@@ -347,6 +349,29 @@ describe("Thymer adapter: reading", () => {
   });
 });
 
+describe("Thymer adapter: lines the SDK lists but cannot look up, and blank lines (bj6.16, bj6.17)", () => {
+  it("a line that the record lists but getLineItem misses is still found by every operation", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    w.t.hide(g);
+    assert.equal(await w.store.locate(w.pair, g), "in-scope");
+    assert.equal(await w.store.update(g, { title: "B" }, await cur(w, g)), "done");
+    await w.store.park(g, "deleted");
+    await w.store.remove(g);
+    assert.equal(w.t.raw(g), undefined);
+    assert.equal(await w.store.locate(w.pair, g), "gone");
+  });
+
+  it("a blank unlinked line is no task yet; a blank linked line keeps its last title", async () => {
+    const w = await world();
+    const blank = w.t.addLine(w.target, { segments: [] });
+    const linked = w.t.addLine(w.target, { segments: [], props: { [META]: JSON.stringify({ v: 1, vikunjaId: 5, base: task({ title: "Kept" }) }) } });
+    const rows = await w.store.list(w.pair);
+    assert.equal(rows.find((r) => r.guid === blank), undefined);
+    assert.equal(rows.find((r) => r.guid === linked)?.task.title, "Kept");
+  });
+});
+
 describe("Thymer adapter: update", () => {
   it("a title change rewrites only the title segments; dates, hashtags and reserved tags stay", async () => {
     const w = await world();
@@ -358,7 +383,7 @@ describe("Thymer adapter: update", () => {
 
   it("a title change on a line with no title segment puts the title first", async () => {
     const w = await world();
-    const g = w.t.addLine(w.target, { segments: [tag("#x")] });
+    const g = w.t.addLine(w.target, { segments: [tag("#x")], props: { [META]: JSON.stringify({ v: 1, vikunjaId: 5, base: task({ title: "Old", labels: ["x"] }) }) } }); // linked: a blank unlinked line is not listed (bj6.17)
     await w.store.update(g, { title: "A" }, await cur(w, g));
     assert.deepEqual(segs(w, g), [tx("A "), tag("#x")]);
   });

@@ -137,6 +137,13 @@ function readMeta(props) {
 /** The SDK reports the record's own guid as `parent_guid` of a top-level line (live run, bj6.12); this reads null there. @param {PluginLineItem} l @returns {string | null} */
 const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_guid);
 
+/**
+ * A blank line is no task yet (null). A linked one keeps its last synced title: Vikunja takes no empty title,
+ * and a blank line is no deletion. An undo can leave one (live run, bj6.17).
+ * @param {Task} task @param {{ base: Task } | null} meta @returns {Task | null}
+ */
+const untitled = (task, meta) => (task.title.trim() !== "" ? task : meta ? { ...task, title: meta.base.title } : null);
+
 /** @param {PluginLineItem[]} lines @returns {Claim | null} The first top-level line that claims a role. */
 function claimOf(lines) {
   for (const line of lines) {
@@ -240,6 +247,22 @@ async function collectionOf(data, pair) {
   if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
   return col;
 }
+/**
+ * data.getLineItem misses a line that an undo restored while its record still lists it (live run, bj6.16),
+ * so a miss falls back to the records. Rare: the scan runs only for a line that may be gone.
+ * @param {DataAPI} data @param {string} guid @returns {Promise<PluginLineItem | null>}
+ */
+async function lineOf(data, guid) {
+  const line = await data.getLineItem(guid);
+  if (line) return line;
+  for (const c of await data.getAllCollections()) {
+    for (const r of await c.getAllRecords()) {
+      const found = (await r.getLineItems(false)).find((l) => l.guid === guid);
+      if (found) return found;
+    }
+  }
+  return null;
+}
 /** Every record of the pair's collection with its fresh line items. @param {DataAPI} data @param {Pair} pair @returns {Promise<Scanned[]>} */
 async function scan(data, pair) {
   const recs = await (await collectionOf(data, pair)).getAllRecords();
@@ -270,7 +293,7 @@ export function createTaskStore(sdk) {
   const put = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
-    const line = await data.getLineItem(guid);
+    const line = await lineOf(data, guid);
     if (!line) throw storeError(op, `no line ${guid}`);
     return line;
   }
@@ -296,14 +319,16 @@ export function createTaskStore(sdk) {
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
           const { task, reserved, initTag } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
-          out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task, meta: readMeta(l.props), reserved, initTag });
+          const meta = readMeta(l.props);
+          const titled = untitled(task, meta);
+          if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, initTag });
         }
       }
       return out;
     },
 
     async locate(pair, guid) {
-      const line = await data.getLineItem(guid);
+      const line = await lineOf(data, guid);
       if (!line) return "gone";
       const rec = line.getRecord();
       if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
@@ -337,7 +362,7 @@ export function createTaskStore(sdk) {
     },
 
     async update(guid, changed, expect, parentGuid) {
-      const line = await data.getLineItem(guid);
+      const line = await lineOf(data, guid);
       if (!line || line.getTaskStatus() === null) return "stale";
       const rec = line.getRecord();
       const lines = await rec.getLineItems(false);
@@ -346,7 +371,7 @@ export function createTaskStore(sdk) {
       /** @type {{ np: PluginLineItem | PluginRecord, after: PluginLineItem | null } | null} */
       let move = null;
       if (parentGuid !== undefined && parentGuid !== taskAncestor(line, byGuid)) {
-        const np = parentGuid === null ? null : await data.getLineItem(parentGuid);
+        const np = parentGuid === null ? null : await lineOf(data, parentGuid);
         if (parentGuid !== null && !np) return "stale";
         const room = np ? await np.getRecord().getLineItems(false) : lines;
         move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
@@ -354,7 +379,8 @@ export function createTaskStore(sdk) {
 
       // Compare and start every setter in one synchronous run (the stale-write window).
       const notes = kids.filter((k) => isNote(k, parentSet(lines)));
-      const { task: now } = readLine(sdk, line, notes);
+      const { task: read } = readLine(sdk, line, notes);
+      const now = untitled(read, readMeta(line.props)) ?? read;
       const want = normalize(expect);
       if (JSON.stringify([now.title, now.done, now.due, now.start, now.labels, now.description]) !== JSON.stringify([want.title, want.done, want.due, want.start, want.labels, want.description])) return "stale";
       let segments = /** @type {Seg[]} */ (line.segments);
