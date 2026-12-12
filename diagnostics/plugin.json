@@ -1,0 +1,14 @@
+{
+	"ver": 1,
+	"name": "Vikunja Sync diagnostics",
+	"icon": "bug",
+	"description": "Milestone 0 diagnostics for Vikunja Sync. Writes all results into the record VS-Diag.",
+	"custom": {
+		"baseUrl": "",
+		"token": "",
+		"collectionGuid": "",
+		"maxRequests": 0,
+		"allowBulk": false,
+		"autorun": ""
+	}
+}

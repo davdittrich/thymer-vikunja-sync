@@ -1,0 +1,1251 @@
+/**
+ * Vikunja Sync diagnostics (Milestone 0). Plain JavaScript, no import/export:
+ * paste into Thymer's Custom Code field. All output goes as lines into the
+ * record titled VS-Diag in the test collection (mobile has no console).
+ *
+ * Probe tasks fill PROBES (keyed by question ID) and CLEANERS (keyed by object
+ * kind). A probe is { auto: boolean, run(ctx), steps: [{ say, check(ctx) }] }.
+ * run() returns { outcome: "pass"|"fail"|"untested", observed: string }.
+ */
+
+// Records expose guid as a property; collections and plugins use getGuid().
+const gid = (x) => (typeof x.getGuid === "function" ? x.getGuid() : x.guid);
+const DIAG_TITLE = "VS-Diag";
+const STORE_KEY = "davdittrich.vikunja-sync.diag";
+const STATE_PREFIX = "VS-STATE ";
+const QUESTIONS = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15"];
+
+// Most Vikunja requests each probe may send (measured 2026-12-12 with pacing at 3 per second, plus margin).
+// "start" refuses to run until custom.maxRequests covers the sum: the author approves the load by setting it.
+const BUDGET = { Q1: 5, Q5: 12, Q6: 10, Q7: 230, Q8: 14, Q10: 45, Q11: 14, Q12: 8, fixtures: 120 };
+const plannedRequests = (qs) => qs.reduce((n, q) => n + (BUDGET[q] || 0), 0);
+function checkBudget(need, approved) {
+	if (!(approved >= need)) throw new Error("Refused: this needs up to " + need + " Vikunja requests. Set custom.maxRequests to " + need + " or more to approve it.");
+}
+function checkRequestCap(count, cap) {
+	if (cap && count > cap) throw new Error("Request cap " + cap + " reached: stopped before request " + count + ".");
+}
+
+// Filled by M0-2 (Vikunja), M0-3 (Thymer) and M0-4 (fixtures).
+const PROBES = {};
+const FIXTURES = { create: null };
+
+// Object kinds recorded in state.objects as { kind, id, ... }. Each cleaner
+// deletes one object and answers whether a lookup still finds it.
+const CLEANERS = {
+	"vikunja-task": {
+		del: (ctx, o) => ctx.vk("DELETE", "/api/v1/tasks/" + o.id),
+		exists: async (ctx, o) => (await ctx.vk("GET", "/api/v1/tasks/" + o.id)).status !== 404,
+	},
+	"vikunja-project": {
+		del: (ctx, o) => ctx.vk("DELETE", "/api/v1/projects/" + o.id),
+		exists: async (ctx, o) => (await ctx.vk("GET", "/api/v1/projects/" + o.id)).status !== 404,
+	},
+	"vikunja-label": {
+		del: (ctx, o) => ctx.vk("DELETE", "/api/v1/labels/" + o.id),
+		// Vikunja answers 403, not 404, for a deleted label: look it up in the label list.
+		exists: async (ctx, o) => {
+			for (let page = 1; page <= 10; page++) {
+				const r = await ctx.vk("GET", "/api/v1/labels?per_page=50&page=" + page);
+				if (!r.ok || !Array.isArray(r.json) || !r.json.length) return false;
+				if (r.json.some((l) => l.id === o.id)) return true;
+				if (r.json.length < 50) return false;
+			}
+			return false;
+		},
+	},
+	"thymer-record": {
+		del: async (ctx, o) => {
+			const r = await ctx.findRecord(o.id);
+			if (r) r.trash();
+		},
+		exists: async (ctx, o) => !!(await ctx.findRecord(o.id)),
+	},
+	"thymer-line": {
+		del: async (ctx, o) => {
+			const l = await ctx.findLine(o.recordGuid, o.id);
+			if (l) await l.delete();
+		},
+		exists: async (ctx, o) => !!(await ctx.findLine(o.recordGuid, o.id)),
+	},
+};
+
+// ---- Vikunja probes (M0-2) ------------------------------------------------
+// Each tried endpoint and its status code is written to VS-Diag. Nothing about
+// endpoint semantics is assumed: every answer below is an observation.
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function must(r, what) {
+	if (!r.ok) throw new Error(what + " -> HTTP " + r.status + (r.json && r.json.message ? " " + r.json.message : ""));
+	return r;
+}
+
+async function logged(ctx, method, path, body) {
+	const r = await ctx.vk(method, path, body);
+	await ctx.writeLine("HTTP " + method + " " + path + " -> " + r.status);
+	return r;
+}
+
+async function ensureProject(ctx, title) {
+	const st = ctx.state();
+	const key = "project." + title;
+	if (st.notes[key]) return st.notes[key];
+	const r = await must(await logged(ctx, "PUT", "/api/v1/projects", { title }), "create project " + title);
+	ctx.trackQuiet({ kind: "vikunja-project", id: r.json.id });
+	st.notes[key] = r.json.id;
+	await ctx.saveState(st);
+	return r.json.id;
+}
+
+async function makeTask(ctx, projectId, fields) {
+	const r = await must(await ctx.vk("PUT", "/api/v1/projects/" + projectId + "/tasks", fields), "create task");
+	ctx.trackQuiet({ kind: "vikunja-task", id: r.json.id });
+	return r.json;
+}
+
+const getTask = async (ctx, id) => (await must(await ctx.vk("GET", "/api/v1/tasks/" + id), "get task " + id)).json;
+const setTask = async (ctx, id, fields) =>
+	(await must(await ctx.vk("POST", "/api/v1/tasks/" + id, fields), "update task " + id)).json;
+const SMALL = "VS-Diag-S"; // project for the small probes; Q7 has its own A and B
+
+// Q1: plain fetch reaches Vikunja; control: an unrelated public endpoint.
+PROBES.Q1 = {
+	auto: true,
+	async run(ctx) {
+		const where = "origin " + location.origin + "; " + navigator.userAgent;
+		let control = false;
+		try {
+			control = (await fetch("https://api.github.com/zen")).ok;
+		} catch (_) {}
+		let info = null;
+		let infoErr = "";
+		try {
+			info = await ctx.vk("GET", "/api/v1/info");
+			if (info.json && info.json.version) ctx.state().notes.testedVersion = info.json.version;
+		} catch (e) {
+			infoErr = String(e && e.message ? e.message : e);
+		}
+		let projects = null;
+		try {
+			projects = await ctx.vk("GET", "/api/v1/projects");
+		} catch (e) {
+			infoErr += " projects: " + (e && e.message ? e.message : e);
+		}
+		const ok = info && info.ok && projects && projects.ok;
+		const text = "control " + (control ? "ok" : "failed") + "; /info " + (info ? info.status : "network error") +
+			" version " + (info && info.json ? info.json.version : "?") + "; project list " +
+			(projects ? projects.status : "network error") + "; " + where + (infoErr ? "; " + infoErr : "");
+		if (ok) return { outcome: "pass", observed: text };
+		return { outcome: control ? "fail" : "untested", observed: text + (control ? " (platform unsupported)" : " (control failed: no network?)") };
+	},
+};
+
+// Q5: does an update that sends only the title reset the other fields?
+PROBES.Q5 = {
+	auto: true,
+	async run(ctx) {
+		const pid = await ensureProject(ctx, SMALL);
+		try {
+			const t = await makeTask(ctx, pid, { title: "vs5", priority: 3, description: "<p>keep</p>", due_date: "2026-07-15T12:00:00Z", done: false });
+			const before = await getTask(ctx, t.id);
+			if (before.priority !== 3) return { outcome: "untested", observed: "control failed: priority before update is " + before.priority };
+			const upd = (await must(await logged(ctx, "POST", "/api/v1/tasks/" + t.id, { title: "vs5-renamed" }), "title-only update")).json;
+			const after = await getTask(ctx, t.id);
+			const fields = ["priority", "description", "due_date", "done"];
+			const reset = fields.filter((f) => JSON.stringify(before[f]) !== JSON.stringify(after[f]));
+			return {
+				outcome: after.title === "vs5-renamed" ? "pass" : "fail",
+				observed: "priority before 3, after " + after.priority + "; reset by title-only update: " + (reset.length ? reset.join(",") : "none") +
+					"; response priority " + upd.priority,
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q6: marker forms against the Vikunja web editor (manual edit, then check).
+const MARK = { comment: "<!-- vs:link-q6a -->", token: "vs:link-q6b" };
+PROBES.Q6 = {
+	auto: true,
+	async run(ctx) {
+		const pid = await ensureProject(ctx, SMALL);
+		try {
+			const a = await makeTask(ctx, pid, { title: "vs6-comment", description: "<p>text</p>" + MARK.comment });
+			const b = await makeTask(ctx, pid, { title: "vs6-token", description: "<p>text</p><p>" + MARK.token + "</p>" });
+			const ra = await getTask(ctx, a.id);
+			const rb = await getTask(ctx, b.id);
+			const st = ctx.state();
+			st.notes.Q6 = { a: a.id, b: b.id };
+			return {
+				outcome: ra.description.includes(MARK.comment) && rb.description.includes(MARK.token) ? "pass" : "untested",
+				observed: "setup: both markers read back before the edit = " + (ra.description.includes(MARK.comment) && rb.description.includes(MARK.token)) + "; manual edit pending",
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+	steps: [
+		{
+			say: "In the Vikunja web UI open the tasks vs6-comment and vs6-token, add a word to each description, and save each.",
+			async check(ctx) {
+				const n = ctx.state().notes.Q6;
+				const ra = await getTask(ctx, n.a);
+				const rb = await getTask(ctx, n.b);
+				const c = ra.description.includes("vs:link-q6a");
+				const t = rb.description.includes(MARK.token);
+				const first = c ? "hidden comment" : t ? "last-line token" : "label";
+				return { outcome: "pass", observed: "survives the editor: comment " + c + ", token " + t + "; first surviving form: " + first };
+			},
+		},
+	],
+};
+
+const PAD = (n) => String(n).padStart(3, "0");
+async function listAll(ctx, base) {
+	const sep = base.includes("?") ? "&" : "?";
+	let tasks = [];
+	let first = null;
+	let status = 0;
+	let pages = "";
+	for (let page = 1; page <= 20; page++) {
+		const r = await ctx.vk("GET", base + sep + "per_page=50&page=" + page);
+		status = r.status;
+		if (!r.ok || !Array.isArray(r.json)) break;
+		if (page === 1) {
+			first = r.json.length;
+			pages = r.headers.get("x-pagination-total-pages") || "";
+		}
+		if (!r.json.length) break;
+		tasks = tasks.concat(r.json);
+		if (r.json.length < first) break;
+	}
+	return { tasks, status, firstLen: first, totalPages: pages };
+}
+
+// Q7: endpoints, view lookup, paging, sorting, filters, parity, moved/deleted tasks.
+PROBES.Q7 = {
+	auto: true,
+	async run(ctx) {
+		const out = [];
+		try {
+			const A = await ensureProject(ctx, "VS-Diag-A");
+			const B = await ensureProject(ctx, "VS-Diag-B");
+			const labels = [];
+			for (let i = 1; i <= 5; i++) {
+				const l = await must(await ctx.vk("PUT", "/api/v1/labels", { title: "vs7-label-" + i }), "create label");
+				ctx.trackQuiet({ kind: "vikunja-label", id: l.json.id });
+				labels.push(l.json.id);
+			}
+			const ids = [];
+			for (let i = 0; i < 60; i++) ids.push((await makeTask(ctx, A, { title: "vs7-" + PAD(i) })).id);
+			await ctx.saveState(ctx.state());
+			for (let i = 0; i < 10; i++) await setTask(ctx, ids[i], { title: "vs7-" + PAD(i), done: true });
+			for (let i = 0; i < 5; i++) await must(await ctx.vk("PUT", "/api/v1/tasks/" + ids[10 + i] + "/labels", { label_id: labels[i] }), "label task");
+			for (const k of [20, 22]) {
+				await must(await ctx.vk("PUT", "/api/v1/tasks/" + ids[k] + "/relations", { other_task_id: ids[k + 1], relation_kind: "subtask" }), "relation");
+			}
+			// Approved budget skips the bulk call (it may have overloaded the server); set BULK_APPROVED true only with the author's approval.
+			const BULK_APPROVED = ctx.inputs.allowBulk === true;
+			if (BULK_APPROVED) {
+				const bulk = await logged(ctx, "POST", "/api/v1/tasks/bulk", { task_ids: ids.slice(30, 58), fields: ["priority"], values: { priority: 2 } });
+				out.push("bulk update " + bulk.status);
+			} else out.push("bulk update skipped (not approved): no forced same-second tie group");
+			const moved = ids[58];
+			const gone = ids[59];
+			await setTask(ctx, moved, { title: "vs7-" + PAD(58), project_id: B });
+			await must(await ctx.vk("DELETE", "/api/v1/tasks/" + gone), "delete task");
+			const expected = 58;
+
+			const views = await logged(ctx, "GET", "/api/v1/projects/" + A + "/views");
+			const view = views.ok && Array.isArray(views.json) ? views.json.find((v) => v.view_kind === "list") || views.json[0] : null;
+			out.push("view " + (view ? view.id + " (" + view.view_kind + ")" : "not found"));
+			const enc = encodeURIComponent;
+			const mkPath = (root, withProject) => (extra, sort) => {
+				const parts = (withProject ? ["project = " + A] : []).concat(extra ? [extra] : []);
+				const qs = [];
+				if (parts.length) qs.push("filter=" + enc(parts.join(" && ")));
+				if (sort) qs.push("sort_by=updated", "order_by=asc");
+				return root + (qs.length ? "?" + qs.join("&") : "");
+			};
+			const cands = [];
+			if (view) cands.push(mkPath("/api/v1/projects/" + A + "/views/" + view.id + "/tasks", false));
+			cands.push(mkPath("/api/v1/tasks/all", true), mkPath("/api/v1/tasks", true));
+			let best = null;
+			for (const mk of cands) {
+				const l = await listAll(ctx, mk());
+				const mine = l.tasks.filter((t) => String(t.title).startsWith("vs7-"));
+				await ctx.writeLine("Q7 listing " + mk() + " -> status " + l.status + ", " + mine.length + "/" + expected + " tasks, first page " + l.firstLen + ", total pages " + l.totalPages);
+				if (!best && mine.length === expected) best = { mk, path: mk(), tasks: mine, firstLen: l.firstLen };
+			}
+			if (!best) return { outcome: "fail", observed: out.concat("no listing candidate returned " + expected + " tasks; fix the endpoint or stay with full listings").join("; ") };
+
+			const fieldsDiff = {};
+			for (const t of best.tasks) {
+				const g = await getTask(ctx, t.id);
+				for (const k of ["title", "done", "priority", "due_date", "description", "updated"]) {
+					if (JSON.stringify(t[k]) !== JSON.stringify(g[k])) fieldsDiff[k] = (fieldsDiff[k] || 0) + 1;
+				}
+				const lab = (x) => (x.labels || []).map((y) => y.id).sort().join();
+				const rel = (x) => Object.keys(x.related_tasks || {}).sort().join();
+				if (lab(t) !== lab(g)) fieldsDiff.labels = (fieldsDiff.labels || 0) + 1;
+				if (rel(t) !== rel(g)) fieldsDiff.related_tasks = (fieldsDiff.related_tasks || 0) + 1;
+			}
+			const diffs = Object.keys(fieldsDiff).length;
+			out.push("endpoint " + best.path, "page size " + best.firstLen, "updated sample " + best.tasks[0].updated, "parity differences: " + (diffs ? JSON.stringify(fieldsDiff) : "none"));
+
+			const sl = await listAll(ctx, best.mk("", true));
+			const us = sl.tasks.map((t) => t.updated);
+			out.push("sort by updated asc over " + us.length + " tasks: " + (us.length && us.every((u, i) => i === 0 || us[i - 1] <= u) ? "works" : "not confirmed (status " + sl.status + ")"));
+
+			const mine7 = (l) => l.tasks.filter((t) => String(t.title).startsWith("vs7-"));
+			const ups = best.tasks.map((t) => t.updated).sort();
+			const mid = ups[Math.floor(ups.length / 2)];
+			const l1 = await listAll(ctx, best.mk("updated >= '" + mid + "'"));
+			const want1 = best.tasks.filter((t) => t.updated >= mid).length;
+			out.push("filter updated >= : " + (mine7(l1).length === want1 ? "works" : "differs (got " + mine7(l1).length + ", want " + want1 + ", status " + l1.status + ")"));
+
+			const tally = {};
+			for (const t of best.tasks) tally[t.updated] = (tally[t.updated] || 0) + 1;
+			const tie = Object.keys(tally).sort((a, b) => tally[b] - tally[a])[0];
+			const grp = best.tasks.filter((t) => t.updated === tie).map((t) => t.id).sort((a, b) => a - b);
+			const cut = grp[Math.floor(grp.length / 2)];
+			const l2 = await listAll(ctx, best.mk("updated = '" + tie + "' && id > " + cut));
+			const want2 = grp.filter((i) => i > cut).length;
+			out.push("tie group " + grp.length + " tasks share one updated; composite tie filter: " + (mine7(l2).length === want2 ? "works" : "does not work (got " + mine7(l2).length + ", want " + want2 + ", status " + l2.status + ")"));
+
+			const gm = await ctx.vk("GET", "/api/v1/tasks/" + moved);
+			const gd = await ctx.vk("GET", "/api/v1/tasks/" + gone);
+			const elsewhere = gm.ok && gm.json.project_id === B;
+			out.push("moved task GET " + gm.status + (elsewhere ? " elsewhere" : " same project?"), "deleted task GET " + gd.status + (gd.status === 404 ? " gone" : ""));
+			const pass = !diffs && elsewhere && gd.status === 404;
+			return { outcome: pass ? "pass" : "fail", observed: out.join("; ") };
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q8: HTML round trip. The control is plain input; the editor itself is not driven here.
+PROBES.Q8 = {
+	auto: true,
+	async run(ctx) {
+		const pid = await ensureProject(ctx, SMALL);
+		try {
+			const plain = "<p>plain text</p>";
+			const rich = "<p>a &amp; b &lt;c&gt; <a href=\"https://example.org/x?y=1&amp;z=2\">link</a><br>next line</p><ul><li>one</li><li>two</li></ul><pre><code>x = 1;</code></pre><p><strong>b</strong> <em>i</em></p>";
+			const t = await makeTask(ctx, pid, { title: "vs8", description: plain });
+			const control = (await getTask(ctx, t.id)).description === plain;
+			await setTask(ctx, t.id, { title: "vs8", description: rich });
+			const r1 = (await getTask(ctx, t.id)).description;
+			await setTask(ctx, t.id, { title: "vs8", description: r1 });
+			const r2 = (await getTask(ctx, t.id)).description;
+			await setTask(ctx, t.id, { title: "vs8", description: r2 });
+			const r3 = (await getTask(ctx, t.id)).description;
+			const stable = r1 === r2 && r2 === r3;
+			return {
+				outcome: control && stable ? "pass" : control ? "fail" : "untested",
+				observed: "plain input identical: " + control + "; sent equals first read: " + (rich === r1) + "; two round trips stable: " + stable + "; first read: " + JSON.stringify(r1).slice(0, 400),
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q10: does each synced change raise updated? Control: a plain GET leaves it alone.
+PROBES.Q10 = {
+	auto: true,
+	async run(ctx) {
+		const pid = await ensureProject(ctx, SMALL);
+		try {
+			const label = await must(await ctx.vk("PUT", "/api/v1/labels", { title: "vs10-label" }), "create label");
+			ctx.trackQuiet({ kind: "vikunja-label", id: label.json.id });
+			const other = await makeTask(ctx, pid, { title: "vs10-other" });
+			const t = await makeTask(ctx, pid, { title: "vs10" });
+			const u0 = (await getTask(ctx, t.id)).updated;
+			await sleep(1100);
+			const control = (await getTask(ctx, t.id)).updated === u0;
+			const changes = {
+				title: () => setTask(ctx, t.id, { title: "vs10b" }),
+				description: () => setTask(ctx, t.id, { title: "vs10b", description: "<p>d</p>" }),
+				done: () => setTask(ctx, t.id, { title: "vs10b", done: true }),
+				priority: () => setTask(ctx, t.id, { title: "vs10b", priority: 4 }),
+				due_date: () => setTask(ctx, t.id, { title: "vs10b", due_date: "2026-07-16T12:00:00Z" }),
+				label: async () => must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/labels", { label_id: label.json.id }), "label"),
+				relation: async () => must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/relations", { other_task_id: other.id, relation_kind: "subtask" }), "relation"),
+			};
+			let last = (await getTask(ctx, t.id)).updated;
+			const moved = [];
+			const stuck = [];
+			for (const k of Object.keys(changes)) {
+				await sleep(1100);
+				await changes[k]();
+				const now = (await getTask(ctx, t.id)).updated;
+				(now !== last ? moved : stuck).push(k);
+				last = now;
+			}
+			return {
+				outcome: !control ? "untested" : stuck.length ? "fail" : "pass",
+				observed: "GET leaves updated unchanged: " + control + "; moved: " + moved.join(",") + "; did not move: " + (stuck.join(",") || "none"),
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q11: is an update carrying an outdated updated value refused?
+PROBES.Q11 = {
+	auto: true,
+	async run(ctx) {
+		const pid = await ensureProject(ctx, SMALL);
+		try {
+			const t = await makeTask(ctx, pid, { title: "vs11" });
+			const u0 = (await getTask(ctx, t.id)).updated;
+			await sleep(1100);
+			await setTask(ctx, t.id, { title: "vs11-b" });
+			const u1 = (await getTask(ctx, t.id)).updated;
+			await sleep(1100);
+			const old = await logged(ctx, "POST", "/api/v1/tasks/" + t.id, { title: "vs11-old", updated: u0 });
+			const afterOld = (await getTask(ctx, t.id)).title;
+			const cur = await logged(ctx, "POST", "/api/v1/tasks/" + t.id, { title: "vs11-cur", updated: (await getTask(ctx, t.id)).updated });
+			const afterCur = (await getTask(ctx, t.id)).title;
+			const controlOk = cur.ok && afterCur === "vs11-cur";
+			const refused = !old.ok || afterOld !== "vs11-old";
+			return {
+				outcome: !controlOk ? "untested" : refused ? "pass" : "fail",
+				observed: "u0 " + u0 + " u1 " + u1 + "; old value status " + old.status + ", title after " + afterOld + "; current value status " + cur.status + ", title after " + afterCur,
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q12: due date at 12:00 UTC; the author reads the day in the UI and types it into VS-Diag.
+PROBES.Q12 = {
+	auto: true,
+	async run(ctx) {
+		const pid = await ensureProject(ctx, SMALL);
+		try {
+			const t = await makeTask(ctx, pid, { title: "vs12", due_date: "2026-07-15T12:00:00Z" });
+			ctx.state().notes.Q12 = t.id;
+			const g = await getTask(ctx, t.id);
+			return { outcome: "untested", observed: "setup: due_date stored as " + g.due_date + "; UI check pending" };
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+	steps: [
+		{
+			say: "Open the task vs12 in the Vikunja web UI. Add a line to VS-Diag in the form: Q12 answer: <day of month shown>  (expected 15).",
+			async check(ctx) {
+				const rec = await ctx.diagRecord();
+				const lines = (await rec.getLineItems(false)).map((l) => (l.segments || []).map((s) => s.text || "").join(""));
+				const hit = lines.reverse().find((x) => /^Q12 answer:\s*\d+/.test(x));
+				if (!hit) return { outcome: "untested", observed: "no \"Q12 answer:\" line found" };
+				const day = parseInt(hit.replace(/^Q12 answer:\s*/, ""), 10);
+				return { outcome: day === 15 ? "pass" : "fail", observed: "UI showed day " + day + " for 2026-07-15T12:00:00Z" };
+			},
+		},
+	],
+};
+
+// ---- Thymer probes (M0-3) -------------------------------------------------
+// Every SDK call is observed, never assumed. Where the SDK shows no way to do a
+// thing, the probe tries the candidates it can name and writes which worked.
+
+// One random ID per device (localStorage): lets a "second device" step refuse to run on the first device.
+const deviceId = () => {
+	let d = localStorage.getItem(STORE_KEY + ".device");
+	if (!d) {
+		d = Math.random().toString(36).slice(2);
+		localStorage.setItem(STORE_KEY + ".device", d);
+	}
+	return d;
+};
+
+const META_KEY = "davdittrich.vikunja-sync.diag-test";
+
+async function testRecord(ctx, name) {
+	const col = await ctx.collection();
+	const guid = col.createRecord(name);
+	if (!guid) throw new Error("createRecord returned null for " + name);
+	let rec = null;
+	for (let i = 0; i < 20 && !rec; i++) {
+		rec = await ctx.findRecord(guid);
+		if (!rec) await sleep(250);
+	}
+	if (!rec) throw new Error("record " + name + " not visible after creation");
+	ctx.trackQuiet({ kind: "thymer-record", id: guid });
+	return rec;
+}
+
+async function testLine(ctx, rec, after, text, type, props) {
+	const line = await rec.createLineItem(null, after || null, type || "text", [{ type: "text", text }], props || null);
+	if (!line) throw new Error("createLineItem returned null for " + text);
+	ctx.trackQuiet({ kind: "thymer-line", id: line.guid, recordGuid: gid(rec) });
+	return line;
+}
+
+// How a line's meta property is read is itself Q2: try each candidate, say which answered.
+function readMeta(obj, key) {
+	if (!obj) return { value: undefined, via: "no object" };
+	const tries = [
+		["props", () => (obj.props ? obj.props[key] : undefined)],
+		["props.__mp", () => (obj.props && obj.props.__mp ? obj.props.__mp[key] : undefined)],
+		["metaProperties", () => (obj.metaProperties ? obj.metaProperties[key] : undefined)],
+		["meta", () => (obj.meta ? obj.meta[key] : undefined)],
+		["getMetaProperty()", () => (typeof obj.getMetaProperty === "function" ? obj.getMetaProperty(key) : undefined)],
+		["getMetaProperties()", () => (typeof obj.getMetaProperties === "function" ? (obj.getMetaProperties() || {})[key] : undefined)],
+	];
+	for (const [via, f] of tries) {
+		try {
+			const v = f();
+			if (v !== undefined && v !== null) return { value: v, via };
+		} catch (_) {}
+	}
+	return { value: undefined, via: "none of " + tries.map((t) => t[0]).join(", ") };
+}
+
+const freshLine = (ctx, guid) => ctx.plugin.data.getLineItem(guid);
+
+function aggregate(ctx, q, upTo, observed) {
+	const res = ctx.state().results;
+	const bad = [];
+	for (let i = 1; i < upTo; i++) if (res[q + "." + i] === "fail") bad.push(q + "." + i);
+	return { outcome: bad.length ? "fail" : "pass", observed: observed + (bad.length ? "; failed steps: " + bad.join(",") : "; earlier steps all recorded without failure") };
+}
+
+async function readAnswer(ctx, tag) {
+	const rec = await ctx.diagRecord();
+	const lines = (await rec.getLineItems(false)).map((l) => (l.segments || []).map((s) => s.text || "").join(""));
+	const hit = lines.reverse().find((x) => x.startsWith(tag + " answer:"));
+	return hit ? hit.slice((tag + " answer:").length).trim() : null;
+}
+
+// Q2: meta survives reload, move, indent, copy, second device? Record meta? Size? Sync delay?
+PROBES.Q2 = {
+	auto: true,
+	async run(ctx) {
+		try {
+			const rec = await testRecord(ctx, "vs2");
+			const line = await testLine(ctx, rec, null, "vs2 line");
+			const set = await line.setMetaProperty(META_KEY, "v1");
+			const r = readMeta(line, META_KEY);
+			const f = readMeta(await freshLine(ctx, line.guid), META_KEY);
+			const out = ["setMetaProperty returned " + set, "read at once on the same object: " + r.value + " via " + r.via, "read on a fresh object: " + f.value + " via " + f.via];
+			const via = r.value !== undefined ? r.via : f.via;
+			ctx.state().notes.metaRead = via;
+			let recMeta = "record meta: unsupported (no setMetaProperty on records)";
+			if (typeof rec.setMetaProperty === "function") {
+				try {
+					const ok = await rec.setMetaProperty(META_KEY, "r1");
+					const rr = readMeta(rec, META_KEY);
+					recMeta = "record meta: set " + ok + ", read " + rr.value + " via " + rr.via;
+				} catch (e) {
+					recMeta = "record meta: error " + (e && e.message ? e.message : e);
+				}
+			}
+			out.push(recMeta);
+			let largest = 0;
+			for (const kb of [1, 4, 16, 64]) {
+				const big = "x".repeat(kb * 1024);
+				try {
+					await line.setMetaProperty(META_KEY, big);
+					const back = readMeta(await freshLine(ctx, line.guid), META_KEY).value;
+					if (back === big) largest = kb;
+					else break;
+				} catch (_) {
+					break;
+				}
+			}
+			out.push("largest value that round-trips: " + largest + " KB (tried 1,4,16,64)");
+			await line.setMetaProperty(META_KEY, "v1");
+			ctx.state().notes.Q2 = { rec: gid(rec), line: line.guid, t0: Date.now(), via };
+			return { outcome: r.value === "v1" || f.value === "v1" ? "untested" : "fail", observed: out.join("; ") + "; manual steps pending" };
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+	steps: [
+		{
+			say: "Reload Thymer (the whole page or app).",
+			async check(ctx) {
+				const n = ctx.state().notes.Q2;
+				const v = readMeta(await freshLine(ctx, n.line), META_KEY);
+				return { outcome: v.value === "v1" ? "pass" : "fail", observed: "after reload meta = " + v.value + " via " + v.via };
+			},
+		},
+		{
+			say: "Open record vs2. Move the line \"vs2 line\" up or down, then indent it with Tab (add a line above it first if needed).",
+			async check(ctx) {
+				const n = ctx.state().notes.Q2;
+				const l = await freshLine(ctx, n.line);
+				const v = readMeta(l, META_KEY);
+				return { outcome: v.value === "v1" ? "pass" : "fail", observed: "after move and indent meta = " + v.value + "; parent_guid " + (l ? l.parent_guid : "line missing") };
+			},
+		},
+		{
+			say: "Copy the line \"vs2 line\" and paste it below as a new line.",
+			async check(ctx) {
+				const n = ctx.state().notes.Q2;
+				const rec = await ctx.findRecord(n.rec);
+				const lines = await rec.getLineItems(false);
+				const copy = lines.find((l) => l.guid !== n.line && (l.segments || []).map((s) => s.text || "").join("") === "vs2 line");
+				const orig = await freshLine(ctx, n.line);
+				await orig.setMetaProperty(META_KEY, "v2");
+				n.t1 = Date.now();
+				n.dev = deviceId();
+				await ctx.saveState(ctx.state());
+				if (!copy) return { outcome: "untested", observed: "no pasted copy found in the record" };
+				const v = readMeta(copy, META_KEY);
+				return { outcome: "pass", observed: "copy behavior: pasted copy has meta = " + (v.value !== undefined) + " (value " + v.value + "); copy guid " + (copy.guid !== n.line ? "differs" : "same") + "; meta now set to v2 for the second device" };
+			},
+		},
+		{
+			say: "On a SECOND device or browser, open this workspace, wait 30 seconds, then run \"Diagnostics: continue\" there (not here).",
+			async check(ctx) {
+				const n = ctx.state().notes.Q2;
+				if (n.dev === deviceId()) return { outcome: "untested", observed: "this is the same device as step 3 (device " + n.dev + "): no second device was used, so sync and delay are not measured" };
+				const v = readMeta(await freshLine(ctx, n.line), META_KEY);
+				const secs = Math.round((Date.now() - n.t1) / 1000);
+				return aggregate(ctx, "Q2", 4, "second device: meta = " + v.value + " (expected v2), upper bound for sync delay " + secs + " s since it was set; read path " + n.via + (v.value === "v2" ? "" : " - meta did not arrive"));
+			},
+		},
+	],
+};
+
+// Q3: GUID stays the same across move, indent and an undone delete.
+PROBES.Q3 = {
+	auto: true,
+	async run(ctx) {
+		try {
+			const rec = await testRecord(ctx, "vs3");
+			const a = await testLine(ctx, rec, null, "vs3 a");
+			const b = await testLine(ctx, rec, a, "vs3 b");
+			const c = await testLine(ctx, rec, b, "vs3 c");
+			ctx.state().notes.Q3 = { rec: gid(rec), a: a.guid, b: b.guid, c: c.guid };
+			return { outcome: "untested", observed: "setup: lines a,b,c with guids " + [a.guid, b.guid, c.guid].join(",") + "; manual steps pending" };
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+	steps: [
+		{
+			say: "Open record vs3. Move line \"vs3 b\" above \"vs3 a\", then indent \"vs3 c\" under \"vs3 b\" with Tab.",
+			async check(ctx) {
+				const n = ctx.state().notes.Q3;
+				const got = await Promise.all([n.a, n.b, n.c].map((g) => freshLine(ctx, g)));
+				const same = got.every((l) => l && !!l.guid);
+				return { outcome: same ? "pass" : "fail", observed: "guids found by their old ids after move and indent: " + got.map((l) => !!l).join(",") + "; parent_guid of c " + (got[2] ? got[2].parent_guid : "?") };
+			},
+		},
+		{
+			say: "Delete the line \"vs3 b\" (with its child), then undo (Ctrl+Z / Cmd+Z) until it returns. Then add a line to VS-Diag: Q3 answer: undone",
+			async check(ctx) {
+				if (!(await readAnswer(ctx, "Q3"))) return { outcome: "untested", observed: "delete and undo were not performed (no \"Q3 answer:\" line)" };
+				const n = ctx.state().notes.Q3;
+				const b = await freshLine(ctx, n.b);
+				return aggregate(ctx, "Q3", 2, "after undone delete, line b found under its old guid: " + !!b);
+			},
+		},
+	],
+};
+
+// Q4: does createLineItem set meta and status in the creating call? Control: meta set later on another line.
+PROBES.Q4 = {
+	auto: true,
+	async run(ctx) {
+		try {
+			const rec = await testRecord(ctx, "vs4");
+			const later = await testLine(ctx, rec, null, "vs4 later");
+			await later.setMetaProperty(META_KEY, "m");
+			const control = readMeta(await freshLine(ctx, later.guid), META_KEY).value === "m"; // a cached object does not show a later set
+			const variants = {
+				"properties {key}": { [META_KEY]: "m" },
+				"properties {__mp:{key}}": { __mp: { [META_KEY]: "m" } },
+				"properties {__mp:{key,done}} on a task": { __mp: { [META_KEY]: "m", done: "started" } },
+			};
+			const seen = [];
+			let after = later;
+			let hit = null;
+			for (const [name, props] of Object.entries(variants)) {
+				try {
+					const l = await testLine(ctx, rec, after, "vs4 " + name, name.includes("task") ? "task" : "text", props);
+					after = l;
+					const r = readMeta(l, META_KEY);
+					const fl = await freshLine(ctx, l.guid);
+					const fr = readMeta(fl, META_KEY);
+					const st = fl && typeof fl.getTaskStatus === "function" ? fl.getTaskStatus() : "n/a";
+					seen.push(name + ": returned object meta " + r.value + " via " + r.via + "; fresh object meta " + fr.value + " via " + fr.via + ", status " + st);
+					if (fr.value === "m" && !hit) hit = name;
+				} catch (e) {
+					seen.push(name + ": error " + (e && e.message ? e.message : e));
+				}
+			}
+			return {
+				outcome: !control ? "untested" : hit ? "pass" : "fail",
+				observed: "control (meta set later) readable: " + control + "; " + seen.join(" | ") + (hit ? "" : "; use the #vs-init fallback"),
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q13: SDK calls the plugin UI needs. The author confirms the icon by eye.
+PROBES.Q13 = {
+	auto: true,
+	async run(ctx) {
+		const p = ctx.plugin;
+		const out = [];
+		// Each UI call gets 15 s; a call that never answers is recorded and cannot stall the run.
+		const t = async (name, f) => {
+			try {
+				const v = await Promise.race([Promise.resolve().then(f), sleep(15000).then(() => { throw new Error("no answer in 15 s"); })]);
+				out.push(name + ": " + (v === false ? "returned false" : "ok"));
+				return v !== false;
+			} catch (e) {
+				out.push(name + ": error " + (e && e.message ? e.message : e));
+				return false;
+			}
+		};
+		const oks = [];
+		oks.push(await t("command (this run)", () => true));
+		oks.push(await t("status bar item with icon refresh", () => { p._q13item = p.ui.addStatusBarItem({ label: "VS-Diag test", icon: "refresh", tooltip: "Q13 test item" }); }));
+		oks.push(await t("custom panel type", () => p.ui.registerCustomPanelType("vs-diag-q13", () => {})));
+		oks.push(await t("create panel and open a record in it", async () => {
+			const panel = await p.ui.createPanel();
+			if (!panel) return false;
+			const rec = await ctx.diagRecord();
+			await panel.navigateTo({ type: "edit_panel", rootId: gid(rec), subId: null, workspaceGuid: p.getWorkspaceGuid() });
+			await sleep(500);
+			p.ui.closePanel(panel);
+		}));
+		out.push("save configuration: run last, after all other probes (it may reload this plugin)");
+		const names = Object.getOwnPropertyNames(Object.getPrototypeOf(p.ui)).filter((n) => /prompt|dialog|input|confirm|ask/i.test(n));
+		out.push("prompt-like functions on ui: " + (names.length ? names.join(",") : "none (fallback: custom fields in plugin.json)"));
+		return { outcome: oks.every(Boolean) ? "untested" : "fail", observed: out.join("; ") + (oks.every(Boolean) ? "; icon check pending" : "") };
+	},
+	async last(ctx) {
+		const p = ctx.plugin;
+		const st = ctx.state();
+		st.notes.q13cfg = "pending";
+		await ctx.saveState(st);
+		await ctx.writeLine("Q13.cfg: saving the unchanged configuration now; if the plugin reloads it reports after the reload");
+		const me = await p.data.getPluginByGuid(p.getGuid());
+		const ret = await Promise.race([me.saveConfiguration(me.getConfiguration()), sleep(15000).then(() => "no answer in 15 s")]);
+		await sleep(8000);
+		st.notes.q13cfg = "done";
+		await ctx.saveState(st);
+		await ctx.writeLine("Q13.cfg pass — saveConfiguration returned " + ret + "; plugin was not reloaded within 8 s");
+	},
+	steps: [
+		{
+			say: "Look at the status bar. Add a line to VS-Diag in the form: Q13 answer: yes (a \"VS-Diag test\" item with a refresh icon is shown) or Q13 answer: no.",
+			async check(ctx) {
+				try {
+					if (ctx.plugin._q13item && ctx.plugin._q13item.remove) ctx.plugin._q13item.remove();
+				} catch (_) {}
+				const a = await readAnswer(ctx, "Q13");
+				if (!a) return { outcome: "untested", observed: "no \"Q13 answer:\" line found" };
+				return { outcome: /^yes/i.test(a) ? "pass" : "fail", observed: "icon refresh visible: " + a };
+			},
+		},
+	],
+};
+
+// Q14: does line delete() remove children? Which characters may a hashtag hold?
+PROBES.Q14 = {
+	auto: true,
+	async run(ctx) {
+		try {
+			const rec = await testRecord(ctx, "vs14");
+			const parent = await testLine(ctx, rec, null, "vs14 parent");
+			const c1 = await rec.createLineItem(parent, null, "text", [{ type: "text", text: "vs14 c1" }], null);
+			const c2 = await rec.createLineItem(parent, c1, "text", [{ type: "text", text: "vs14 c2" }], null);
+			for (const c of [c1, c2]) ctx.trackQuiet({ kind: "thymer-line", id: c.guid, recordGuid: gid(rec) });
+			const before = (await rec.getLineItems(false)).filter((l) => l.parent_guid === parent.guid).length; // getChildren() is not a function in this build
+			const ok = await parent.delete();
+			const kids = await Promise.all([c1, c2].map((c) => freshLine(ctx, c.guid)));
+			const par = await freshLine(ctx, parent.guid);
+			const out = ["children before delete: " + before, "delete() returned " + ok, "parent still found: " + !!par, "children found after: " + kids.map((k) => !!k).join(",")];
+			const labels = ["plain", "has space", "a.b", "a-b", "a_b", "a/b", "a:b", "a,b", "1abc", "été", "x!"];
+			const kept = [];
+			const lost = [];
+			let prev = null;
+			for (const lab of labels) {
+				const l = await rec.createLineItem(null, prev, "text", [{ type: "hashtag", text: "#" + lab }], null);
+				if (!l) {
+					lost.push(lab);
+					continue;
+				}
+				prev = l;
+				ctx.trackQuiet({ kind: "thymer-line", id: l.guid, recordGuid: gid(rec) });
+				const back = await freshLine(ctx, l.guid);
+				const segs = back && back.segments ? back.segments : [];
+				const one = segs.length === 1 && segs[0].type === "hashtag" && segs[0].text === "#" + lab;
+				(one ? kept : lost).push(lab);
+			}
+			out.push("hashtag labels kept whole: " + JSON.stringify(kept), "not kept whole: " + JSON.stringify(lost));
+			return { outcome: before === 2 ? "pass" : "untested", observed: out.join("; ") + (before === 2 ? "" : " (control failed: parent did not show 2 children)") };
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+};
+
+// Q15: 1,000 lines, read time, storage across reload, Web Locks.
+PROBES.Q15 = {
+	auto: true,
+	async run(ctx) {
+		try {
+			const rec = await testRecord(ctx, "vs15");
+			let prev = null;
+			for (let i = 0; i < 1000; i++) prev = await testLine(ctx, rec, prev, "vs15 line " + i);
+			const times = [];
+			for (let i = 0; i < 3; i++) {
+				const t0 = performance.now();
+				const n = (await rec.getLineItems(false)).length;
+				times.push({ ms: performance.now() - t0, n });
+			}
+			const token = "q15-" + Math.random().toString(36).slice(2);
+			localStorage.setItem(STORE_KEY + ".q15", token);
+			let locks = "navigator.locks missing";
+			if (typeof navigator !== "undefined" && navigator.locks) locks = "navigator.locks present, request ran: " + (await navigator.locks.request("vs-diag-q15", async () => true));
+			ctx.state().notes.Q15 = { rec: gid(rec), token, warm: times.map((t) => Math.round(t.ms)) };
+			return {
+				outcome: "untested",
+				observed: "device " + navigator.userAgent + "; read 1,000 lines (lines returned " + times[0].n + ") in ms: " + times.map((t) => t.ms.toFixed(1)).join(",") + "; " + locks + "; reload step pending",
+			};
+		} finally {
+			await ctx.saveState(ctx.state());
+		}
+	},
+	steps: [
+		{
+			say: "Reload Thymer (the whole page or app).",
+			async check(ctx) {
+				const n = ctx.state().notes.Q15;
+				const kept = localStorage.getItem(STORE_KEY + ".q15") === n.token;
+				const rec = await ctx.findRecord(n.rec);
+				const t0 = performance.now();
+				const count = (await rec.getLineItems(false)).length;
+				const cold = performance.now() - t0;
+				const locks = typeof navigator !== "undefined" && !!navigator.locks;
+				const ok = kept && locks && cold < 50;
+				return {
+					outcome: ok ? "pass" : "fail",
+					observed: "localStorage persisted: " + kept + "; navigator.locks: " + locks + "; cold read of " + count + " lines: " + cold.toFixed(1) + " ms (limit 50 ms); warm reads ms: " + n.warm.join(",") + "; run this on the slowest supported device too",
+				};
+			},
+		},
+	],
+};
+
+// ---- Fixtures (M0-4) ------------------------------------------------------
+// "Diagnostics: create VS-Test fixtures": Thymer record with 40 task lines (3
+// parent-child pairs) in the test collection; Vikunja project "VS-Test" with 35
+// tasks (30 share a title and due date, 5 carry labels, 3 parent-child pairs).
+// Every created ID is tracked, so "clean up" removes the fixtures.
+FIXTURES.create = async function (ctx) {
+	const st = ctx.state();
+	if (st.notes.fixtures) {
+		await ctx.writeLine("Fixtures already created; run \"Diagnostics: clean up\" first to remake them.");
+		return;
+	}
+	try {
+		await ctx.collection();
+	} catch (e) {
+		let made = null;
+		try {
+			made = await ctx.plugin.data.createCollection();
+		} catch (_) {}
+		if (!made) {
+			await ctx.writeLine("Manual step: create a collection named VS-Test (or set custom.collectionGuid), then run \"Diagnostics: create VS-Test fixtures\" again.");
+			return;
+		}
+		await ctx.writeLine("Collection created by the SDK: set custom.collectionGuid to " + made.getGuid() + " so later commands use it.");
+		return;
+	}
+	if (st.phase === "new") st.phase = "running";
+	try {
+		// Thymer side: 40 task lines; lines 5, 15, 25 each get one child as a parent-child pair.
+		const rec = await testRecord(ctx, "VS-Test tasks");
+		let prev = null;
+		const parents = [];
+		for (let i = 0; i < 37; i++) {
+			prev = await testLine(ctx, rec, prev, "vst task " + i, "task");
+			if ([5, 15, 25].includes(i)) parents.push(prev);
+		}
+		for (const p of parents) await rec.createLineItem(p, null, "task", [{ type: "text", text: "vst child of " + p.guid.slice(0, 4) }], null).then((c) => ctx.trackQuiet({ kind: "thymer-line", id: c.guid, recordGuid: gid(rec) }));
+		// Vikunja side: 35 tasks.
+		const pid = await ensureProject(ctx, "VS-Test");
+		const ids = [];
+		for (let i = 0; i < 30; i++) ids.push((await makeTask(ctx, pid, { title: "vst same title", due_date: "2026-07-15T12:00:00Z" })).id);
+		for (let i = 0; i < 5; i++) {
+			const l = await must(await ctx.vk("PUT", "/api/v1/labels", { title: "vst-label-" + i }), "create label");
+			ctx.trackQuiet({ kind: "vikunja-label", id: l.json.id });
+			const t = await makeTask(ctx, pid, { title: "vst labeled " + i });
+			await must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/labels", { label_id: l.json.id }), "label task");
+			ids.push(t.id);
+		}
+		for (const k of [0, 2, 4]) {
+			await must(await ctx.vk("PUT", "/api/v1/tasks/" + ids[k] + "/relations", { other_task_id: ids[k + 1], relation_kind: "subtask" }), "relation");
+		}
+		st.notes.fixtures = { record: gid(rec), project: pid, tasks: ids.length };
+		await ctx.writeLine("Fixtures created: Thymer record \"VS-Test tasks\" (40 task lines, 3 child lines inside), Vikunja project VS-Test (35 tasks: 30 same title and due date, 5 labeled, 3 parent-child pairs). All IDs recorded for clean up.");
+	} finally {
+		await ctx.saveState(ctx.state());
+	}
+};
+
+for (const q of ["Q1", "Q5", "Q6", "Q7", "Q8", "Q10", "Q11", "Q12"]) PROBES[q].vikunja = true;
+
+class Plugin extends AppPlugin {
+	onLoad() {
+		const cmd = (label, icon, fn) =>
+			this.ui.addCommandPaletteCommand({ label, icon, onSelected: () => this.guard(fn) });
+		cmd("Diagnostics: start", "play", () => this.start());
+		cmd("Diagnostics: continue", "player-track-next", () => this.next());
+		cmd("Diagnostics: clean up", "trash", () => this.cleanUp());
+		cmd("Diagnostics: create VS-Test fixtures", "database", () => this.fixtures());
+		// custom.autorun = "start#1" | "continue#2" | "cleanup#3" | "fixtures#4": runs once per distinct value,
+		// so a script can drive a run by changing the configuration (no palette needed).
+		const auto = this.inputs().autorun;
+		const run = { start: () => this.start(), continue: () => this.next(), cleanup: () => this.cleanUp(), fixtures: () => this.fixtures() }[auto.split("#")[0]];
+		try {
+			if (JSON.parse(localStorage.getItem(STORE_KEY) || "{}").notes.q13cfg === "pending") {
+				const st = this.loadState();
+				st.notes.q13cfg = "done";
+				setTimeout(() => this.guard(async () => { await this.saveState(st); await this.writeLine("Q13.cfg pass — saveConfiguration reloaded the plugin and it started again"); }), 3000);
+			}
+		} catch (_) {}
+		if (run && localStorage.getItem(STORE_KEY + ".autorun") !== auto) {
+			localStorage.setItem(STORE_KEY + ".autorun", auto);
+			setTimeout(() => this.guard(run), 3000);
+		}
+	}
+
+	// Desktop only: thymer://<host>/plugin-action?workspaceGuid=<guid>&action=vs-diag.<name>
+	// runs a command without the palette, so a script can drive a run.
+	onProtocolAction(a) {
+		const map = { "vs-diag.start": () => this.start(), "vs-diag.continue": () => this.next(), "vs-diag.cleanup": () => this.cleanUp(), "vs-diag.fixtures": () => this.fixtures() };
+		if (map[a.action]) this.guard(map[a.action]);
+	}
+
+	// ---- output ---------------------------------------------------------
+
+	// Every line passes the redaction: the token never reaches VS-Diag.
+	redact(text) {
+		let s = String(text);
+		const t = this.tokenValue();
+		if (t) s = s.split(t).join("[token]");
+		return s.replace(/Bearer\s+\S+/g, "Bearer [token]");
+	}
+
+	async writeLine(text) {
+		const rec = await this.diagRecord();
+		const items = await rec.getLineItems(false);
+		const last = items.length ? items[items.length - 1] : null;
+		const line = await rec.createLineItem(null, last, "text", [{ type: "text", text: this.redact(text) }], null);
+		if (!line) throw new Error("createLineItem returned null");
+		return line;
+	}
+
+	async result(q, outcome, observed) {
+		if (!["pass", "fail", "untested"].includes(outcome)) outcome = "untested";
+		const st = this.loadState();
+		st.results[q] = outcome;
+		await this.saveState(st);
+		await this.writeLine(q + " " + outcome + " — " + observed);
+	}
+
+	async guard(fn) {
+		this._reqs = 0; // the request cap applies per command
+		try {
+			await fn();
+		} catch (e) {
+			const msg = "Error: " + (e && e.message ? e.message : e);
+			try {
+				await this.writeLine(msg);
+			} catch (_) {
+				this.ui.addToaster({ title: "Diagnostics", message: this.redact(msg), dismissible: true });
+			}
+		}
+	}
+
+	// ---- inputs ---------------------------------------------------------
+
+	// Q13 fallback: this SDK has no prompt dialog (types.d.ts, commit b77b884),
+	// so address, token and collection come from plugin.json custom fields.
+	inputs() {
+		const cfg = this.getConfiguration() || {};
+		const c = cfg.custom || (cfg.json && cfg.json.custom) || {};
+		return {
+			baseUrl: String(c.baseUrl || "").trim().replace(/\/+$/, ""),
+			token: String(c.token || "").trim(),
+			collectionGuid: String(c.collectionGuid || "").trim(),
+			autorun: String(c.autorun || "").trim(),
+			// Approval by the author: the most Vikunja requests one command may send, and whether the bulk call is allowed.
+			maxRequests: Number(c.maxRequests) || 0,
+			allowBulk: c.allowBulk === true || c.allowBulk === "true",
+		};
+	}
+
+	tokenValue() {
+		try {
+			return this.inputs().token;
+		} catch (_) {
+			return "";
+		}
+	}
+
+	// Design G7: https, or http on a loopback host only.
+	validAddress(url) {
+		let u;
+		try {
+			u = new URL(url);
+		} catch (_) {
+			return false;
+		}
+		if (u.protocol === "https:") return true;
+		return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+	}
+
+	// ---- Thymer access --------------------------------------------------
+
+	async collection() {
+		const { collectionGuid } = this.inputs();
+		const all = await this.data.getAllCollections();
+		const col = all.find((c) => c.getGuid() === collectionGuid) || (collectionGuid ? null : all.find((c) => c.getName() === "VS-Test"));
+		if (!col) throw new Error("Test collection not found: set custom.collectionGuid in plugin.json.");
+		return col;
+	}
+
+	async diagRecord() {
+		const col = await this.collection();
+		let rec = (await col.getAllRecords()).find((r) => r.getName() === DIAG_TITLE);
+		if (rec) return rec;
+		const guid = col.createRecord(DIAG_TITLE);
+		if (!guid) throw new Error("Could not create " + DIAG_TITLE);
+		for (let i = 0; i < 20 && !rec; i++) {
+			rec = (await col.getAllRecords()).find((r) => gid(r) === guid);
+			if (!rec) await new Promise((r) => setTimeout(r, 250));
+		}
+		if (!rec) throw new Error(DIAG_TITLE + " not visible after creation");
+		return rec;
+	}
+
+	async findRecord(guid) {
+		const col = await this.collection();
+		return (await col.getAllRecords()).find((r) => gid(r) === guid) || null;
+	}
+
+	async findLine(recordGuid, lineGuid) {
+		const rec = await this.findRecord(recordGuid);
+		if (!rec) return null;
+		return (await rec.getLineItems(false)).find((l) => l.guid === lineGuid || (l.getGuid && l.getGuid() === lineGuid)) || null;
+	}
+
+	// ---- Vikunja access -------------------------------------------------
+
+	// The token goes only to the configured address. Status 429 and 503 are
+	// retried up to 3 times (2 s, 4 s, 8 s, or Retry-After); each retry is
+	// written to VS-Diag, because rate limiting is itself a finding for the budget.
+	async vk(method, path, body) {
+		const { baseUrl, token } = this.inputs();
+		for (let attempt = 0; ; attempt++) {
+			checkRequestCap(this._reqs = (this._reqs || 0) + 1, this.inputs().maxRequests);
+			const gap = 300 - (Date.now() - (this._lastReq || 0)); // pacing: at most ~3 requests per second
+			if (gap > 0) await new Promise((r) => setTimeout(r, gap));
+			this._lastReq = Date.now();
+			const res = await fetch(baseUrl + path, {
+				method,
+				headers: Object.assign(
+					{ Authorization: "Bearer " + token },
+					body === undefined ? {} : { "Content-Type": "application/json" }
+				),
+				body: body === undefined ? undefined : JSON.stringify(body),
+			});
+			let json = null;
+			try {
+				json = await res.clone().json();
+			} catch (_) {}
+			if ((res.status === 429 || res.status === 503) && attempt < 3) {
+				const wait = Math.min(60, Number(res.headers.get("retry-after")) || 2 << attempt);
+				await this.writeLine("retry " + (attempt + 1) + "/3: " + method + " " + path + " -> " + res.status + (json && json.message ? " " + json.message : "") + "; waiting " + wait + " s");
+				await new Promise((r) => setTimeout(r, wait * 1000));
+				continue;
+			}
+			return { status: res.status, ok: res.ok, json, headers: res.headers };
+		}
+	}
+
+	// ---- state ----------------------------------------------------------
+
+	// State lives in the first line of VS-Diag ("VS-STATE {json}") so a reload or
+	// a second device resumes; localStorage mirrors it.
+	emptyState() {
+		return { phase: "new", step: 0, results: {}, objects: [], notes: {} };
+	}
+
+	loadState() {
+		if (this._state) return this._state;
+		try {
+			const raw = localStorage.getItem(STORE_KEY);
+			this._state = raw ? JSON.parse(raw) : this.emptyState();
+		} catch (_) {
+			this._state = this.emptyState();
+		}
+		return this._state;
+	}
+
+	async readStateFromRecord() {
+		const rec = await this.diagRecord();
+		const first = (await rec.getLineItems(false))[0];
+		const text = first && first.segments ? first.segments.map((s) => s.text || "").join("") : "";
+		if (text.startsWith(STATE_PREFIX)) {
+			this._state = JSON.parse(text.slice(STATE_PREFIX.length));
+			localStorage.setItem(STORE_KEY, JSON.stringify(this._state));
+		}
+		return this.loadState();
+	}
+
+	async saveState(st) {
+		this._state = st;
+		const json = STATE_PREFIX + JSON.stringify(st);
+		localStorage.setItem(STORE_KEY, JSON.stringify(st));
+		const rec = await this.diagRecord();
+		const items = await rec.getLineItems(false);
+		const first = items[0];
+		if (first && first.segments && first.segments.map((s) => s.text || "").join("").startsWith(STATE_PREFIX)) {
+			await first.setSegments([{ type: "text", text: json }]);
+		} else {
+			await rec.createLineItem(null, null, "text", [{ type: "text", text: json }], null);
+		}
+	}
+
+	async track(obj) {
+		const st = this.loadState();
+		st.objects.push(obj);
+		await this.saveState(st);
+	}
+
+	ctx() {
+		return {
+			plugin: this,
+			inputs: this.inputs(),
+			vk: (m, p, b) => this.vk(m, p, b),
+			collection: () => this.collection(),
+			diagRecord: () => this.diagRecord(),
+			findRecord: (g) => this.findRecord(g),
+			findLine: (r, l) => this.findLine(r, l),
+			writeLine: (t) => this.writeLine(t),
+			result: (q, o, t) => this.result(q, o, t),
+			track: (o) => this.track(o),
+			trackQuiet: (o) => this.loadState().objects.push(o),
+			state: () => this.loadState(),
+			saveState: (s) => this.saveState(s),
+		};
+	}
+
+	// ---- commands -------------------------------------------------------
+
+	async start() {
+		const inp = this.inputs();
+		// Empty baseUrl and token = Thymer-only run: the Vikunja probes are skipped and no token is needed.
+		const thymerOnly = !inp.baseUrl && !inp.token;
+		if (!thymerOnly && (!inp.baseUrl || !inp.token)) throw new Error("Set custom.baseUrl and custom.token in plugin.json (or leave both empty for a Thymer-only run).");
+		if (!thymerOnly && !this.validAddress(inp.baseUrl)) throw new Error("Address refused: use https://, or http:// on a loopback host.");
+		if (!thymerOnly) checkBudget(plannedRequests(QUESTIONS.filter((q) => PROBES[q] && PROBES[q].vikunja)), inp.maxRequests);
+		await this.collection();
+		this._state = this.emptyState();
+		this._state.phase = "running";
+		this._state.notes.thymerOnly = thymerOnly;
+		await this.saveState(this._state);
+		await this.writeLine("Diagnostics start " + new Date().toISOString() + (thymerOnly ? " (Thymer-only run)" : " address " + inp.baseUrl));
+		const ctx = this.ctx();
+		for (const q of QUESTIONS) {
+			const p = PROBES[q];
+			if (!p) {
+				await this.result(q, "untested", "no probe implemented yet");
+				continue;
+			}
+			if (!p.auto) continue;
+			if (thymerOnly && p.vikunja) {
+				await this.result(q, "untested", "skipped: Thymer-only run");
+				continue;
+			}
+			try {
+				const before = this._reqs || 0;
+				const r = await p.run(ctx);
+				await this.result(q, r.outcome, r.observed + (p.vikunja ? " [requests " + ((this._reqs || 0) - before) + ", budget " + BUDGET[q] + "]" : ""));
+			} catch (e) {
+				await this.result(q, "fail", "probe error: " + (e && e.message ? e.message : e));
+			}
+		}
+		await this.writeLine("Start finished. Run \"Diagnostics: continue\" for the next manual step.");
+		for (const q of QUESTIONS) if (PROBES[q] && PROBES[q].last && !(thymerOnly && PROBES[q].vikunja)) await PROBES[q].last(ctx);
+	}
+
+	// Reads the next step from the record, so a reload or a second device resumes.
+	async next() {
+		const st = await this.readStateFromRecord();
+		if (st.phase !== "running") throw new Error("No run in progress: run \"Diagnostics: start\".");
+		const ctx = this.ctx();
+		const pending = QUESTIONS.filter((q) => PROBES[q] && PROBES[q].steps && !st.notes["done." + q] && !(st.notes.thymerOnly && PROBES[q].vikunja));
+		if (!pending.length) {
+			await this.writeLine("No manual steps left. Run \"Diagnostics: clean up\".");
+			return;
+		}
+		const q = pending[0];
+		const steps = PROBES[q].steps;
+		const i = st.notes["step." + q] || 0;
+		if (i > 0) {
+			const r = await steps[i - 1].check(ctx);
+			await this.result(i === steps.length ? q : q + "." + i, r.outcome, r.observed);
+		}
+		if (i >= steps.length) {
+			st.notes["done." + q] = true;
+			await this.saveState(st);
+			await this.writeLine(q + " manual steps finished. Run \"Diagnostics: continue\".");
+			return;
+		}
+		st.notes["step." + q] = i + 1;
+		await this.saveState(st);
+		await this.writeLine(q + " step " + (i + 1) + "/" + steps.length + ": " + steps[i].say + " Then run \"Diagnostics: continue\".");
+	}
+
+	async cleanUp() {
+		const st = await this.readStateFromRecord();
+		const ctx = this.ctx();
+		const left = [];
+		for (const o of st.objects.slice().reverse()) {
+			const c = CLEANERS[o.kind];
+			if (!c) {
+				left.push(o.kind + " " + o.id + " (no cleaner)");
+				continue;
+			}
+			try {
+				await c.del(ctx, o);
+				if (await c.exists(ctx, o)) left.push(o.kind + " " + o.id + " (lookup still finds it)");
+			} catch (e) {
+				left.push(o.kind + " " + o.id + " (" + (e && e.message ? e.message : e) + ")");
+			}
+		}
+		st.objects = left.length ? st.objects.filter((o) => left.some((l) => l.startsWith(o.kind + " " + o.id))) : [];
+		if (!left.length) st.phase = "cleaned";
+		await this.saveState(st);
+		await this.writeLine(left.length ? "Clean up incomplete. Not deleted: " + left.join("; ") : "Clean up done: every recorded object answers not found.");
+	}
+
+	async fixtures() {
+		if (!FIXTURES.create) throw new Error("Fixtures not implemented yet (M0-4).");
+		checkBudget(BUDGET.fixtures, this.inputs().maxRequests);
+		await FIXTURES.create(this.ctx());
+	}
+}
