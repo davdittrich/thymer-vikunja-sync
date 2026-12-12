@@ -14,6 +14,7 @@ import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, normalize
  * @typedef {import("./engine.js").RemoteError} RemoteError
  * @typedef {import("./engine.js").ReservedKind} ReservedKind
  * @typedef {import("./engine.js").TaskRemote} TaskRemote
+ * @typedef {TaskRemote & { projects(): Promise<Array<{ id: number, title: string }>> }} VikunjaRemote The port plus the project list the settings panel needs.
  * @typedef {{ class: "insecure", message: string, origin: string, fix: string }} InsecureError
  * @typedef {{ baseUrl: string, token: string, fetch: typeof fetch, origin?: string,
  *   sleep?: (ms: number) => Promise<void>, now?: () => number, random?: () => number,
@@ -174,7 +175,7 @@ function toRemote(t) {
  * One remote per run: the label cache lasts as long as the object. Throws `insecure`
  * for an address that is neither https nor loopback http, before any request.
  * @param {RemoteOptions} o
- * @returns {TaskRemote}
+ * @returns {VikunjaRemote}
  */
 export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS }) {
   const base = normalizeBase(baseUrl, origin);
@@ -291,8 +292,19 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   /** @param {number} id @param {number} parent */
   const addParent = (id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true });
 
-  /** @type {TaskRemote} */
+  /** @type {VikunjaRemote} */
   const remote = {
+    /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
+    async projects() {
+      /** @type {Array<{ id: number, title: string }>} */ const out = [];
+      for (let page = 1; ; page++) {
+        const r = await request("GET", "/projects", { query: [["page", String(page)]] });
+        for (const p of r.body ?? []) if (p.id > 0 && !p.is_archived) out.push({ id: p.id, title: p.title });
+        if (!more(r, page, (r.body ?? []).length)) break;
+      }
+      return out.sort((a, b) => a.title.localeCompare(b.title));
+    },
+
     async check() {
       /** @param {string} result @param {string} [fix] */
       const out = (result, fix) => /** @type {any} */ ({ result, origin, ...(fix ? { fix } : {}) });

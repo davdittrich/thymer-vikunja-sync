@@ -74,13 +74,16 @@ Open the settings from the status bar item or the command
 Each pair has:
 
 * the Thymer collection;
-* the Vikunja project ID (the number in the project URL);
+* the Vikunja project, chosen by name from the projects your token can read
+  (the plugin stores its number). Without a working server address and token
+  the list is empty and the panel asks for the project ID, the number in the
+  project URL;
 * the delete mode: "flag deletions" (default) or "delete" (see
   [Deletions](#deletions));
 * the preferred side for conflicts: none (default), Thymer or Vikunja (see
   [Conflicts](#conflicts));
 * a state, "active" or "inactive". A new pair is inactive. Inactive pairs do
-  not sync until you run **Activate pair**.
+  not sync until you choose **Activate** on the pair.
 
 One collection pairs with one project, and the reverse. Choose **Save** to
 keep the settings. Saving the shared configuration reloads the plugin. Use
@@ -89,7 +92,8 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
 ## First run: Activate pair
 
 1. Add a pair in the settings and save.
-2. Run `Vikunja Sync: Activate pair`.
+2. Choose **Activate** next to the pair in the settings. (The command
+   `Vikunja Sync: Activate pair` does the same.)
 3. If the collection has no target record yet, the plugin picks the record
    for tasks that come from Vikunja. Open a record of the collection in a
    panel first, and the plugin offers to use it (its lines stay). Otherwise it

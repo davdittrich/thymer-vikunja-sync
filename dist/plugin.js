@@ -1761,6 +1761,16 @@ var plugins = (() => {
     const setLabels2 = /* @__PURE__ */ __name((id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } }), "setLabels");
     const addParent = /* @__PURE__ */ __name((id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true }), "addParent");
     const remote = {
+      /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
+      async projects() {
+        const out = [];
+        for (let page = 1; ; page++) {
+          const r = await request("GET", "/projects", { query: [["page", String(page)]] });
+          for (const p of r.body ?? []) if (p.id > 0 && !p.is_archived) out.push({ id: p.id, title: p.title });
+          if (!more(r, page, (r.body ?? []).length)) break;
+        }
+        return out.sort((a, b) => a.title.localeCompare(b.title));
+      },
       async check() {
         const out = /* @__PURE__ */ __name((result, fix) => (
           /** @type {any} */
@@ -2173,7 +2183,7 @@ var plugins = (() => {
         this.held.delete(pair.id);
       }
     }
-    /** @returns {{ remote: TaskRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
+    /** @returns {{ remote: VikunjaRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
     makeRemote() {
       const auth = readAuth();
       if (!auth) return { error: "Set the server address and token in the settings first." };
@@ -2245,8 +2255,9 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       }
       return null;
     }
-    async activate() {
-      const pair = this.pairsFor().find((p) => !p.active);
+    /** @param {string} [pairId] The pair of the settings button; the command takes the first inactive pair of the open collection. */
+    async activate(pairId) {
+      const pair = pairId ? this.cfg.pairs.find((p) => p.id === pairId && !p.active) : this.pairsFor().find((p) => !p.active);
       if (!pair) return this.show("Every pair is already active.");
       if (!(await this.store.roles(pair)).target.length) {
         const open = await this.openFreeRecord(pair);
@@ -2327,18 +2338,31 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
         /** @type {HTMLInputElement} */
         h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" })
       );
+      const projects = await this.loadProjects();
       const rows = h("div");
       const draw = /* @__PURE__ */ __name(() => {
         rows.replaceChildren(...draft.pairs.map((p) => h(
           "div",
           { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
           select(cols.map((c) => [c.getGuid(), c.getName()]), p.collectionGuid, (v) => p.collectionGuid = v),
-          input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => p.projectId = Number(v)),
+          // The stored value stays the numeric ID; the names only help to pick it.
+          projects.length ? select([...projects.some((x) => x.id === p.projectId) ? [] : [
+            /** @type {[string, string]} */
+            [String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"]
+          ], ...projects.map((x) => (
+            /** @type {[string, string]} */
+            [String(x.id), x.title]
+          ))], String(p.projectId), (v) => p.projectId = Number(v)) : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => p.projectId = Number(v)),
           select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => p.deleteMode = /** @type {Pair["deleteMode"]} */
           v),
           select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => p.prefer = /** @type {Pair["prefer"]} */
           v),
           h("span", { textContent: p.active ? " active " : " inactive " }),
+          ...p.active ? [] : [h("button", { textContent: "Activate", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
+            const saved = this.cfg.pairs.find((x) => x.id === p.id);
+            if (!saved || JSON.stringify(saved) !== JSON.stringify(p)) return this.show("Save the settings first, then activate the pair.");
+            await this.activate(p.id);
+          }), "onclick") })],
           h("button", { textContent: "Remove", onclick: /* @__PURE__ */ __name(() => {
             draft.pairs = draft.pairs.filter((x) => x !== p);
             draw();
@@ -2364,6 +2388,16 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
         }), "onclick") }),
         h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") })
       );
+    }
+    /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
+    async loadProjects() {
+      const made = this.makeRemote();
+      if ("error" in made) return [];
+      try {
+        return await made.remote.projects();
+      } catch {
+        return [];
+      }
     }
     /** @param {Config} draft @param {string} typedToken */
     async saveSettings(draft, typedToken) {

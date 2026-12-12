@@ -17,7 +17,7 @@ import { createRemote } from "./src/vikunja.js";
  * @typedef {import("./src/engine.js").Report} Report
  * @typedef {import("./src/engine.js").PlannedWrite} PlannedWrite
  * @typedef {import("./src/engine.js").TaskStore} TaskStore
- * @typedef {import("./src/engine.js").TaskRemote} TaskRemote
+ * @typedef {import("./src/vikunja.js").VikunjaRemote} VikunjaRemote
  * @typedef {import("./src/schedule.js").RunKind} RunKind
  * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
  * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
@@ -291,7 +291,7 @@ export class Plugin extends AppPlugin {
     }
   }
 
-  /** @returns {{ remote: TaskRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
+  /** @returns {{ remote: VikunjaRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
   makeRemote() {
     const auth = readAuth();
     if (!auth) return { error: "Set the server address and token in the settings first." };
@@ -367,8 +367,9 @@ export class Plugin extends AppPlugin {
     return null;
   }
 
-  async activate() {
-    const pair = this.pairsFor().find((p) => !p.active);
+  /** @param {string} [pairId] The pair of the settings button; the command takes the first inactive pair of the open collection. */
+  async activate(pairId) {
+    const pair = pairId ? this.cfg.pairs.find((p) => p.id === pairId && !p.active) : this.pairsFor().find((p) => !p.active);
     if (!pair) return this.show("Every pair is already active.");
     if (!(await this.store.roles(pair)).target.length) {
       // The record open in the active panel can become the target; otherwise a new one is created.
@@ -448,14 +449,23 @@ export class Plugin extends AppPlugin {
       return el;
     };
     const token = /** @type {HTMLInputElement} */ (h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" }));
+    const projects = await this.loadProjects();
     const rows = h("div");
     const draw = () => {
       rows.replaceChildren(...draft.pairs.map((p) => h("div", { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
         select(cols.map((c) => [c.getGuid(), c.getName()]), p.collectionGuid, (v) => (p.collectionGuid = v)),
-        input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => (p.projectId = Number(v))),
+        // The stored value stays the numeric ID; the names only help to pick it.
+        projects.length
+          ? select([...(projects.some((x) => x.id === p.projectId) ? [] : [/** @type {[string, string]} */ ([String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"])]), ...projects.map((x) => /** @type {[string, string]} */ ([String(x.id), x.title]))], String(p.projectId), (v) => (p.projectId = Number(v)))
+          : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => (p.projectId = Number(v))),
         select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => (p.deleteMode = /** @type {Pair["deleteMode"]} */ (v))),
         select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => (p.prefer = /** @type {Pair["prefer"]} */ (v))),
         h("span", { textContent: p.active ? " active " : " inactive " }),
+        ...(p.active ? [] : [h("button", { textContent: "Activate", onclick: () => void this.guard(async () => {
+          const saved = this.cfg.pairs.find((x) => x.id === p.id);
+          if (!saved || JSON.stringify(saved) !== JSON.stringify(p)) return this.show("Save the settings first, then activate the pair.");
+          await this.activate(p.id);
+        }) })]),
         h("button", { textContent: "Remove", onclick: () => { draft.pairs = draft.pairs.filter((x) => x !== p); draw(); } }),
       )));
     };
@@ -472,6 +482,17 @@ export class Plugin extends AppPlugin {
       h("button", { textContent: "Save", onclick: () => void this.guard(async () => { await this.saveSettings(draft, token.value); token.value = ""; }) }),
       h("button", { textContent: "Test connection", onclick: () => void this.guard(() => this.testConnection()) }),
     );
+  }
+
+  /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
+  async loadProjects() {
+    const made = this.makeRemote();
+    if ("error" in made) return [];
+    try {
+      return await made.remote.projects();
+    } catch {
+      return [];
+    }
   }
 
   /** @param {Config} draft @param {string} typedToken */

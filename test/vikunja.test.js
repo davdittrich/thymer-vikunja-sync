@@ -103,7 +103,7 @@ function fakeServer(o = {}) {
     const { method, path, body } = e;
     /** @type {RegExpExecArray | null} */ let m;
     if (method === "GET" && path === "/info") return json({ version: o.version ?? "v2.8.0" });
-    if (method === "GET" && path === "/projects") return json([{ id: 1, title: "P" }]);
+    if (method === "GET" && path === "/projects") return json([{ id: 1, title: "P" }, { id: -2, title: "Upcoming" }, { id: 3, title: "Old", is_archived: true }, { id: 2, title: "A" }]);
     if (method === "GET" && path === "/tasks") return listTasks(e);
     if (method === "GET" && path === "/labels") {
       const all = [...labels.values()];
@@ -271,6 +271,11 @@ describe("Vikunja adapter: check", () => {
       eq(s.log.filter((e) => e.path === "/projects").length, requests);
     });
   }
+
+  it("projects() lists real, open projects by title, for the settings picker (bj6.10)", async () => {
+    const r = /** @type {any} */ (make(fakeServer()).remote);
+    deep(await r.projects(), [{ id: 2, title: "A" }, { id: 1, title: "P" }]);
+  });
 
   it("G6: the auth fix names every token permission group the sync uses (bj6.8)", async () => {
     const c = await make(fakeServer({ onRequest: statusOn("/projects", 401) })).remote.check();
