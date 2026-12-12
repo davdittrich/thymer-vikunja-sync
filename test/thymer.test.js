@@ -65,8 +65,8 @@ function fakeSdk() {
   /** @type {Array<{ type: string, parent: string | null, props: any, segments: any }>} */ const created = [];
   /** @type {{ afterMove: null | ((raw: Raw) => void) }} */
   const hooks = { afterMove: null };
-  /** Read counts: a full scan is one getAllRecords. */
-  const reads = { getAllRecords: 0, getLineItems: 0 };
+  /** Read counts: a full scan is one getAllRecords; lineSnapshots counts the line views getLineItems builds (its real cost). */
+  const reads = { getAllRecords: 0, getLineItems: 0, lineSnapshots: 0 };
 
   /** @param {string} rec @param {string | null} parent */
   const kidsOf = (rec, parent) => {
@@ -136,7 +136,12 @@ function fakeSdk() {
   function makeRec(guid, r) {
     return {
       guid, getName: () => r.name,
-      getLineItems: async () => (reads.getLineItems++, flat(guid)).map((g) => view(/** @type {Raw} */ (lines.get(g)))),
+      getLineItems: async () => {
+        reads.getLineItems++;
+        const all = flat(guid);
+        reads.lineSnapshots += all.length;
+        return all.map((g) => view(/** @type {Raw} */ (lines.get(g))));
+      },
       createLineItem: async (/** @type {any} */ parent, /** @type {any} */ after, /** @type {string} */ type, /** @type {any} */ segments, /** @type {any} */ props) =>
         write("createLineItem", null, () => {
           created.push({ type, parent: parent ? parent.guid : null, props, segments });
@@ -702,6 +707,22 @@ describe("Thymer adapter: setMeta and park", () => {
     w.t.inject("setSegments", false);
     await assert.rejects(w.store.park(g, "duplicate"), (/** @type {any} */ e) => isStore(e));
   });
+
+  it("bj6.92: park writes the tag before it clears the meta, so a failed meta write keeps the tag and a failed tag write keeps the meta", async () => {
+    const w = await world();
+    const t = task();
+    const meta = JSON.stringify({ v: 1, vikunjaId: 1, base: t });
+    const g = w.t.addLine(w.target, { segments: [tx("A")], props: { [META]: meta } });
+    w.t.inject("setMetaProperty", false);
+    await assert.rejects(w.store.park(g, "deleted"), (/** @type {any} */ e) => isStore(e) && e.op === "park");
+    assert.deepEqual((await row(w, g)).reserved, ["deleted"]);
+    w.t.inject("setMetaProperty", undefined);
+    const h = w.t.addLine(w.target, { segments: [tx("B")], props: { [META]: meta } });
+    w.t.inject("setSegments", false);
+    await assert.rejects(w.store.park(h, "deleted"), (/** @type {any} */ e) => isStore(e) && e.op === "park");
+    assert.equal(w.t.raw(h).props[META], meta);
+    assert.deepEqual(writesTo(w, h), ["setSegments"]);
+  });
 });
 
 describe("Thymer adapter: remove", () => {
@@ -1002,6 +1023,62 @@ describe("Thymer adapter under the engine", () => {
     assert.equal(r.counts.created, 200);
     assert.ok(w.t.reads.getAllRecords <= 3, `getAllRecords ${w.t.reads.getAllRecords}`);
     assert.ok(w.t.reads.getLineItems <= 250, `getLineItems ${w.t.reads.getLineItems}`);
+  });
+
+  it("bj6.95: first-sync creates read line snapshots linearly: 2x tasks cost <= 2.5x, and 250 creates read the record <= 20 times", async () => {
+    /** @param {number} n */
+    const run = async (n) => {
+      const w = await world();
+      const e = engine(w);
+      for (let i = 0; i < n; i++) e.remote.seed(1, task({ title: `R${i}` }));
+      w.t.reads.getLineItems = 0;
+      w.t.reads.lineSnapshots = 0;
+      const r = await e.go();
+      assert.equal(r.halted, undefined);
+      assert.equal(r.counts.created, n);
+      return { snaps: w.t.reads.lineSnapshots, calls: w.t.reads.getLineItems };
+    };
+    const a = await run(250);
+    const b = await run(500);
+    assert.ok(b.snaps / a.snaps <= 2.5, `snapshots ${a.snaps} -> ${b.snaps} (${(b.snaps / a.snaps).toFixed(2)}x)`);
+    assert.ok(a.calls <= 20, `getLineItems calls ${a.calls}`);
+  });
+
+  it("bj6.95: creates of one run keep order: top-level lines and children append after their earlier siblings", async () => {
+    const w = await world();
+    const first = await w.store.create(w.pair, task({ title: "1", description: "n" }), { v: 1, vikunjaId: 1, base: task() }, null);
+    const second = await w.store.create(w.pair, task({ title: "2" }), { v: 1, vikunjaId: 2, base: task() }, null);
+    const c1 = await w.store.create(w.pair, task({ title: "c1" }), { v: 1, vikunjaId: 3, base: task() }, first);
+    const c2 = await w.store.create(w.pair, task({ title: "c2" }), { v: 1, vikunjaId: 4, base: task() }, first);
+    const third = await w.store.create(w.pair, task({ title: "3" }), { v: 1, vikunjaId: 5, base: task() }, null);
+    assert.deepEqual(w.t.kids(w.target).slice(1), [first, second, third]);
+    const under = w.t.kids(w.target, first);
+    assert.deepEqual(under.map((g) => w.t.raw(g).type), ["text", "task", "task"]); // the note line stays first
+    assert.deepEqual(under.slice(1), [c1, c2]);
+  });
+
+  it("bj6.95: a remove or a move between creates drops the cached tail, so the next create follows the lines that are left", async () => {
+    const w = await world();
+    const m = () => ({ v: 1, vikunjaId: 1, base: task() });
+    const a = await w.store.create(w.pair, task({ title: "A" }), m(), null);
+    const b = await w.store.create(w.pair, task({ title: "B" }), m(), null);
+    await w.store.remove(b);
+    const c = await w.store.create(w.pair, task({ title: "C" }), m(), null);
+    assert.deepEqual(w.t.kids(w.target).slice(1), [a, c]);
+    const d = await w.store.create(w.pair, task({ title: "D" }), m(), null);
+    assert.equal(await w.store.update(d, {}, task({ title: "D" }), a), "done");
+    const e = await w.store.create(w.pair, task({ title: "E" }), m(), a);
+    assert.deepEqual(w.t.kids(w.target, a), [d, e]);
+  });
+
+  it("bj6.95: a new run reads the record again, so a line added between runs is the sibling the next create follows", async () => {
+    const w = await world();
+    await w.store.create(w.pair, task({ title: "1" }), { v: 1, vikunjaId: 1, base: task() }, null);
+    const outside = w.t.addLine(w.target);
+    await w.store.list(w.pair);
+    const next = await w.store.create(w.pair, task({ title: "2" }), { v: 1, vikunjaId: 2, base: task() }, null);
+    assert.equal(w.t.kids(w.target).at(-1), next);
+    assert.equal(w.t.kids(w.target).at(-2), outside);
   });
 
   it("bj6.37: a line with a #vs-init-<id> hashtag stays unlinked; the task of that id keeps its title", async () => {

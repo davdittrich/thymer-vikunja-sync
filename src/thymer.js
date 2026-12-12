@@ -342,6 +342,9 @@ export function createTaskStore(sdk) {
     return claims(all, pair, role)[0];
   }
 
+  /** The lines of each record `create` appends to, read once per run and extended by this run's own creates, so N creates cost one read, not N (bj6.95). `list` and every other line write drop it: a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, lines: PluginLineItem[] }>} */
+  const tails = new Map();
+
   /** @param {Pair} pair @param {LogKind} kind */
   async function logHolder(pair, kind) {
     const role = kind === "tombstone" ? "tombstones" : "conflicts";
@@ -351,6 +354,7 @@ export function createTaskStore(sdk) {
   const store = /** @satisfies {TaskStore} */ ({
     async list(pair) {
       workspace = null;
+      tails.clear();
       /** @type {LocalTask[]} */ const out = [];
       for (const s of await scanPair(pair)) {
         if (!inScope(s)) continue;
@@ -380,27 +384,32 @@ export function createTaskStore(sdk) {
     async create(pair, task, meta, parentGuid, recordGuid) {
       let parent = null;
       let rec;
-      let lines;
+      let tail;
       if (parentGuid) {
         parent = await fresh("create", parentGuid);
         rec = parent.getRecord();
-        lines = await rec.getLineItems(false);
+        tail = tails.get(rec.guid) ?? { rec, lines: await rec.getLineItems(false) };
       } else {
-        // a restore names its record and may need a scan; every other top-level create reads only the target record
-        const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : undefined) ?? (await claimed(pair, "target"));
+        // a restore names its record and may need a scan; every other top-level create reads only the target record, once per run
+        const cached = recordGuid ? undefined : tails.get(known.get(pair.id)?.target[0] ?? "");
+        const home = cached ?? (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : undefined) ?? (await claimed(pair, "target"));
         if (!home) throw storeError("create", "target record missing");
         rec = home.rec;
-        lines = home.lines;
+        tail = { rec, lines: home.lines };
       }
+      tails.set(rec.guid, tail);
+      const lines = tail.lines;
       const after = lastChild(lines, parent ? parent.guid : null);
       const line = await put(rec, parent, after, "task", taskSegments(task, sdk.DateTime), { [META_KEY]: JSON.stringify(meta) });
       ok("create", [line]);
       const made = /** @type {PluginLineItem} */ (line);
+      lines.push(made);
       if (task.done) ok("create", [await made.setTaskStatus("done")]);
       /** @type {PluginLineItem | null} */ let prev = null;
       for (const text of noteTexts(task.description)) {
         prev = await put(rec, made, prev, "text", noteSegments(text), null);
         ok("create", [prev]);
+        lines.push(/** @type {PluginLineItem} */ (prev));
       }
       return made.guid;
     },
@@ -431,6 +440,7 @@ export function createTaskStore(sdk) {
       if (changed.title !== undefined) segments = setTitle(segments, changed.title);
       if (changed.start !== undefined || changed.due !== undefined) segments = setDates(segments, changed.start !== undefined ? changed.start : now.start, changed.due !== undefined ? changed.due : now.due, sdk.DateTime);
       if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
+      if (move || changed.description !== undefined) tails.clear(); // moves and note edits reshape the cached tails
       /** @type {Promise<unknown>[]} */ const jobs = [];
       if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
       const status = line.getTaskStatus();
@@ -468,13 +478,13 @@ export function createTaskStore(sdk) {
       const next = kind === null
         ? without(segments, (s) => s.type === "hashtag" && reservedKind(tagName(s)) !== null)
         : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
-      const jobs = [];
-      if (!same(next, segments)) jobs.push(line.setSegments(/** @type {any} */ (next)));
-      if (kind !== null) jobs.push(line.setMetaProperty(META_KEY, null));
-      ok("park", await Promise.all(jobs));
+      // Sequential: the tag first, so a failed meta write leaves the tag, never a line with neither (a duplicate on the next run, bj6.92).
+      if (!same(next, segments)) ok("park", [await line.setSegments(/** @type {any} */ (next))]);
+      if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
     },
 
     async remove(guid) {
+      tails.clear();
       const line = await fresh("remove", guid);
       const rec = line.getRecord();
       const lines = await rec.getLineItems(false);
