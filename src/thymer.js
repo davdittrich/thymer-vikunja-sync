@@ -10,7 +10,7 @@
 //  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
 //    `getLineItems(false)` and `parent_guid`.
 
-import { normalize } from "./engine.js";
+import { normalize, sameTask } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").Task} Task
@@ -411,7 +411,7 @@ export function createTaskStore(sdk) {
       const { task: read } = readLine(sdk, line, notes);
       const now = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
       const want = normalize(expect);
-      if (JSON.stringify([now.title, now.done, now.due, now.start, now.labels, now.description]) !== JSON.stringify([want.title, want.done, want.due, want.start, want.labels, want.description])) return "stale";
+      if (!sameTask(now, want, false)) return "stale";
       let segments = /** @type {Seg[]} */ (line.segments);
       if (changed.title !== undefined) segments = setTitle(segments, changed.title);
       if (changed.start !== undefined || changed.due !== undefined) segments = setDates(segments, changed.start !== undefined ? changed.start : now.start, changed.due !== undefined ? changed.due : now.due, sdk.DateTime);

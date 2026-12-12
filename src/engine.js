@@ -101,10 +101,11 @@ export const RETRY_AFTER_CAP_MS = 60_000;
 export const META_VERSION = 1;
 export const TESTED_VERSION = "v2.8.0";
 
-const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
+// The shared rules (bj6.21): vikunja.js, thymer.js and test/fakes.js import these, never copy them.
+export const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
 
 /** @param {unknown} a @param {unknown} b */
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** @param {object} o */
 const has = (o) => Object.keys(o).length > 0;
 /** @param {any} o @param {string} k @param {unknown} v */
@@ -112,9 +113,9 @@ const put = (o, k, v) => {
   o[k] = v;
 };
 /** @param {unknown} e @returns {e is RemoteError | StoreError} */
-const isTyped = (e) => typeof e === "object" && e !== null && typeof (/** @type {any} */ (e).class) === "string";
+export const isTyped = (e) => typeof e === "object" && e !== null && typeof (/** @type {any} */ (e).class) === "string";
 /** @param {number} ms */
-const timer = (ms) => new Promise((r) => setTimeout(r, ms));
+export const timer = (ms) => new Promise((r) => setTimeout(r, ms));
 /** @param {Task} t */
 const keyOf = (t) => JSON.stringify([t.title, t.due]);
 /** @template K, V @param {V[]} xs @param {(x: V) => K} f */
@@ -172,7 +173,7 @@ export function newCache() {
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0 });
 
 /** @param {string} host */
-const isLoopback = (host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]";
+export const isLoopback = (host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]";
 /** @param {unknown} n @param {number} lo @param {number} hi */
 const inRange = (n, lo, hi) => typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi;
 
@@ -1073,7 +1074,7 @@ async function run(pair, deps, opts, rep) {
   }
 }
 
-/** @param {Task} a @param {Task} b */
-function sameTask(a, b) {
-  return FIELDS.every((f) => same(a[f], b[f]));
+/** Equal in every field; `withParent` false skips `parent`. @param {Task} a @param {Task} b @param {boolean} [withParent] */
+export function sameTask(a, b, withParent = true) {
+  return FIELDS.every((f) => (f === "parent" && !withParent) || same(a[f], b[f]));
 }

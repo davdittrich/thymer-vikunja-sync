@@ -6,12 +6,12 @@
  * @typedef {{ visible: boolean, now: number, lastFull: number | null, fullMinutes: number,
  *   running: RunKind | null, pending: RunKind | null, authHalt: boolean, active: boolean }} ScheduleState
  *   One pair's state. `now` is epoch ms; the caller reads the clock.
- * @typedef {Pick<import("./engine.js").Report, "kind" | "mode" | "errors" | "halted" | "watermark">} FinishedReport
+ * @typedef {Pick<import("./engine.js").Report, "kind" | "mode" | "errors" | "halted">} FinishedReport
  * @typedef {{ type: "load" | "focus" | "visible" | "hidden" | "tick" | "token" }
  *   | { type: "command", kind?: RunKind }
  *   | { type: "finished", report: FinishedReport }} ScheduleEvent
  * @typedef {{ run?: RunKind, pending: RunKind | null,
- *   persist?: { watermark?: string, lastFull?: number }, halt?: "auth" | null }} Decision
+ *   persist?: { lastFull: number }, halt?: "auth" | null }} Decision
  *   `run`: start this run now. `pending`: the pending run afterwards. `persist`: values to
  *   save. `halt`: "auth" starts the auth halt, null ends it.
  */
@@ -43,10 +43,7 @@ export function decide(state, event) {
     }
     // Only an apply run without errors and without a halt has processed what it read.
     if (!finished.errors.length && !finished.halted && finished.mode === "apply") {
-      persist = {};
-      if (finished.watermark !== undefined) persist.watermark = finished.watermark;
-      if (finished.kind === "full") persist.lastFull = lastFull = state.now;
-      if (!Object.keys(persist).length) persist = undefined;
+      if (finished.kind === "full") persist = { lastFull: (lastFull = state.now) };
     }
   }
 

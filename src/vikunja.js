@@ -6,7 +6,7 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, normalize } from "./engine.js";
+import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, isLoopback, isTyped, normalize, same, sameTask, timer } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").Task} Task
@@ -39,7 +39,6 @@ const isLabel = (title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLo
 // Linear time on hostile text: a guid stops at white space or `<` (so a match never spans a second marker start), and at `[` in the token.
 const COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
 const TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s[]+)\](?:\s*<\/p>)?\s*$/;
-const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
 
 const FIX = {
   auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete.",
@@ -48,16 +47,6 @@ const FIX = {
   missing: "A required endpoint was not found. Check that the address is the Vikunja root (the part before /api/v1) and that Vikunja is up to date.",
 };
 
-/** @param {string} h */
-const isLoopback = (h) => h === "localhost" || /^127(\.\d{1,3}){3}$/.test(h) || h === "[::1]";
-/** @param {number} ms */
-const timer = (ms) => new Promise((r) => setTimeout(r, ms));
-/** @param {unknown} a @param {unknown} b */
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-/** @param {Task} a @param {Task} b */
-const sameTask = (a, b) => FIELDS.every((f) => same(a[f], b[f]));
-/** @param {unknown} e @returns {e is RemoteError} */
-const isRemoteError = (e) => typeof e === "object" && e !== null && typeof (/** @type {any} */ (e).class) === "string";
 /** @param {string} s */
 const version = (s) => /(\d+)\.(\d+)\.(\d+)/.exec(s)?.slice(1).map(Number) ?? null;
 
@@ -336,11 +325,12 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         const older = have !== null && at >= 0 && /** @type {number} */ (have[at]) < /** @type {number} */ (tested[at]);
         return { ...out("ok"), ...(typeof v === "string" ? { version: v } : {}), ...(older ? { warning: `Vikunja ${v} is older than ${TESTED_VERSION}, the newest version this plugin was tested with.` } : {}) };
       } catch (e) {
-        if (!isRemoteError(e)) throw e;
-        const fix = e.class === "network"
+        if (!isTyped(e)) throw e;
+        const re = /** @type {RemoteError} */ (e); // this adapter throws no StoreError
+        const fix = re.class === "network"
           ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.`
-          : FIX[e.class];
-        return out(e.class, fix);
+          : FIX[re.class];
+        return out(re.class, fix);
       }
     },
 
@@ -361,7 +351,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
           try {
             r = await request("GET", "/tasks", { query: [["filter", filter], ["sort_by", "updated"], ["sort_by", "id"], ["order_by", "asc"], ["order_by", "asc"], ["per_page", String(PAGE)]] });
           } catch (e) {
-            if (cur !== null && compositeOk && isRemoteError(e) && e.status === 400) {
+            if (cur !== null && compositeOk && isTyped(e) && /** @type {RemoteError} */ (e).status === 400) {
               compositeOk = false; // the server does not take the composite filter: page by `updated >=`
               continue;
             }
@@ -394,7 +384,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       try {
         return (await getRaw(id)).project_id === projectId ? "in-scope" : "elsewhere";
       } catch (e) {
-        if (isRemoteError(e) && e.class === "missing") return "gone";
+        if (isTyped(e) && e.class === "missing") return "gone";
         throw e;
       }
     },

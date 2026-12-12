@@ -19,8 +19,10 @@ const NOW = 1_800_000_000_000;
 const st = (o = {}) => ({ visible: true, now: NOW, lastFull: NOW - 10 * MIN, fullMinutes: 60, running: null, pending: null, authHalt: false, active: true, ...o });
 /** A due state: the last full run was an hour ago. @param {Partial<ScheduleState>} [o] */
 const due = (o = {}) => st({ lastFull: NOW - 60 * MIN, ...o });
+/** A real report carries a watermark; `decide` must ignore it (bj6.30). */
+const withWatermark = { watermark: "2026-12-12T10:00:00Z" };
 /** @param {Partial<FinishedReport>} [o] @returns {{ type: "finished", report: FinishedReport }} */
-const done = (o = {}) => ({ type: "finished", report: { kind: "full", mode: "apply", errors: [], watermark: "2026-12-12T10:00:00Z", ...o } });
+const done = (o = {}) => ({ type: "finished", report: { kind: "full", mode: "apply", errors: [], ...withWatermark, ...o } });
 const authErr = /** @type {const} */ ({ class: "auth", status: 401, message: "401" });
 const netErr = /** @type {const} */ ({ class: "network", message: "down" });
 
@@ -100,7 +102,7 @@ describe("Schedule: coalescing", () => {
     assert.deepEqual(decide(st({ running: "full", pending: "full" }), { type: "focus" }), { pending: "full" });
   });
   it("a finished run starts the pending run and clears it", () => {
-    const d = decide(st({ pending: "incremental" }), done({ kind: "incremental", mode: "apply", watermark: undefined }));
+    const d = decide(st({ pending: "incremental" }), done({ kind: "incremental", mode: "apply" }));
     assert.equal(d.run, "incremental");
     assert.equal(d.pending, null);
   });
@@ -113,16 +115,16 @@ describe("Schedule: coalescing", () => {
     assert.equal(d.run, "full");
   });
   it("a finished run with nothing pending starts nothing", () => {
-    assert.deepEqual(decide(st(), done({ kind: "incremental", watermark: undefined })).run, undefined);
+    assert.deepEqual(decide(st(), done({ kind: "incremental" })).run, undefined);
   });
 });
 
 describe("Schedule: persist", () => {
-  it("an error-free full apply report saves the watermark and lastFull", () => {
-    assert.deepEqual(decide(st(), done()).persist, { watermark: "2026-12-12T10:00:00Z", lastFull: NOW });
+  it("an error-free full apply report saves lastFull, never the watermark (it stays in memory, bj6.30)", () => {
+    assert.deepEqual(decide(st(), done()).persist, { lastFull: NOW });
   });
-  it("an error-free incremental apply report saves the watermark only", () => {
-    assert.deepEqual(decide(st(), done({ kind: "incremental" })).persist, { watermark: "2026-12-12T10:00:00Z" });
+  it("an error-free incremental apply report saves nothing, whatever its watermark", () => {
+    assert.equal(decide(st(), done({ kind: "incremental" })).persist, undefined);
   });
   it("a report with an error saves nothing", () => {
     assert.equal(decide(st(), done({ errors: [netErr] })).persist, undefined);
@@ -136,17 +138,11 @@ describe("Schedule: persist", () => {
   it("a dry run saves nothing: it read, it did not process", () => {
     assert.equal(decide(st(), done({ mode: "dry" })).persist, undefined);
   });
-  it("a full report without a watermark saves lastFull only", () => {
-    assert.deepEqual(decide(st(), done({ watermark: undefined })).persist, { lastFull: NOW });
-  });
-  it("saves nothing when there is nothing to save", () => {
-    assert.equal(decide(st(), done({ kind: "incremental", watermark: undefined })).persist, undefined);
-  });
 });
 
 describe("Schedule: auth halt", () => {
   it("an auth error halts, drops the pending run and starts nothing", () => {
-    assert.deepEqual(decide(st({ pending: "full" }), done({ errors: [authErr], halted: "error", watermark: undefined })), { pending: null, halt: "auth" });
+    assert.deepEqual(decide(st({ pending: "full" }), done({ errors: [authErr], halted: "error" })), { pending: null, halt: "auth" });
   });
   it("an auth error among other errors halts too", () => {
     assert.equal(decide(st(), done({ errors: [netErr, authErr], halted: "error" })).halt, "auth");

@@ -541,7 +541,9 @@ run:
 *   the two sides now agree (edited by hand): remove the entry.
 
 With a preferred side, losing values are written as plain history lines,
-newest 500 per pair. Open conflicts are never removed automatically. "Open
+newest 500 per pair. An open conflict leaves the log only when you pick a side,
+when the two sides agree, or when a preferred side settles it (the history keeps
+both values). "Open
 conflict log" opens the record.
 
 ### First run
@@ -606,7 +608,7 @@ matches are parked `unmatched` on both sides (see
 | --- | --- | --- |
 | Pairs, delete mode, preferred side, intervals, server address, active flag | shared plugin configuration | all devices need it; no secret |
 | Token with its server address | device storage | secret; bound to the address |
-| Watermark, last full run, instance ID | device storage | per device; losing them costs one full run |
+| Last full run, instance ID | device storage | per device; losing them costs one full run |
 | Vikunja ID and merge base | meta property on each task line | travels with the task |
 | Thymer GUID | marker on each Vikunja task | travels with the task |
 | Record role (target, conflicts, tombstones) and lease | meta properties on records | shared; found by role, the lowest GUID winning if two claim one role |
@@ -642,7 +644,7 @@ device, copy and paste, undo, or mobile run was possible.
 | Q3 | partial | GUIDs stayed the same after a move and an indent (through MCP). Delete and undo were not run | Gate stays open for deletion until the undo is run |
 | Q4 | pass (meta); status not set | `createLineItem` with `properties {key: value}` set the meta, readable on a fresh line, right after the call. The `{__mp:{...}}` form also worked. A task made that way had status `none` | Create the line with meta in the call; set task status with `setTaskStatus` afterwards |
 | Q13 | partial | Command, status bar item (icon `refresh` accepted without error), custom panel type, creating a panel and opening a record in it all worked. `saveConfiguration` reloaded the plugin and it restarted cleanly. The SDK has no prompt dialog. Whether the `refresh` icon looks right was not checked by eye | Take address, token and collection from the `custom` fields (file 17 fallback); icon unverified |
-| Q14 | pass (behavior recorded) | `delete()` on a parent with children returned `false` and removed nothing; the children survived. Hashtag text kept whole: `plain`, `a-b`, `a/b`, `1abc`, `été`. Not kept whole: a space, `.`, `_`, `:`, `,`, `!` | Delete or move children first (already planned). Label to hashtag: keep letters, digits, `-` and `/`; map the rest |
+| Q14 | pass (behavior recorded) | `delete()` on a parent with children returned `false` and removed nothing; the children survived. Hashtag text kept whole: `plain`, `a-b`, `a/b`, `1abc`, `été`. Not kept whole: a space, `.`, `_`, `:`, `,`, `!` | Delete or move children first (already planned). Label to hashtag: a label is synced only when its title holds letters, digits, `-` and `/`; any other label stays on the task in Vikunja and is not synced (decided 2026-12-12) |
 | Q15 | pass on this device | 1,000 lines read in 2–3 ms warm and 3.5 ms cold after a restart (Linux desktop app, Thymer 1.0.20, Electron 43.4.1). `localStorage` persisted across the restart. `navigator.locks` exists and ran. The slowest supported device was not tested | Per-run scan and locks as designed |
 
 Request budget note: about 550 requests in a few minutes, with 120-task
@@ -1434,7 +1436,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 
 *   **Type / Scope**: Pure run-scheduling decisions; no SDK, no timers.
 *   **Proposed Changes**: `decide(state, event) → { run?: "full" |
-    "incremental", pending, persist?: { watermark, lastFull }, halt? }`.
+    "incremental", pending, persist?: { lastFull }, halt? }`.
     `state`: visibility, `lastFull`, `fullMinutes`, the running and the
     pending run, the auth halt, the pair's active flag. `event`: load,
     focus, visible, hidden, tick, a command, a finished run (with its

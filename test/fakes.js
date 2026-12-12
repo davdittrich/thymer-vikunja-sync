@@ -17,24 +17,13 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
+import { FIELDS, sameTask } from "../src/engine.js";
 import { readMeta } from "../src/thymer.js";
 
-const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent"]);
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
 
 /** @param {unknown} x */
 const clone = (x) => (x === undefined ? x : structuredClone(x));
-/** @param {unknown} a @param {unknown} b */
-const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-
-/**
- * @param {Task} a
- * @param {Task} b
- * @param {boolean} withParent
- */
-function sameTask(a, b, withParent) {
-  return FIELDS.every((f) => (f === "parent" && !withParent) || eq(a[f], b[f]));
-}
 
 /** @param {Partial<Task>} [over] @returns {Task} */
 export function task(over = {}) {

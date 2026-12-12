@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { audit, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
+import { audit, BREAKER, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 import { remoteContract, storeContract } from "./contract.js";
 
@@ -844,6 +844,53 @@ describe("engine", () => {
     eq(w.remote.writes, 0); // the cycle's tasks sync without the parent link
   });
 
+  describe("bj6.34: boundary of the data-loss guards", () => {
+    /** Ten linked tasks (so the limit is BREAKER(10) = 3), then `gone` of them are deleted in Vikunja. @param {number} gone */
+    async function afterDeletions(gone) {
+      const w = await world();
+      const rows = [];
+      for (let i = 0; i < 10; i++) rows.push(link(w, { title: `t${i}` }));
+      await run(w);
+      for (const x of rows.slice(0, gone)) w.remote.deleteTask(x.id);
+      reset(w);
+      return { w, r: await run(w) };
+    }
+    const N = BREAKER(10);
+
+    it("Breaker: exactly N risky writes run", async () => {
+      eq(N, 3);
+      const { w, r } = await afterDeletions(N);
+      eq(r.halted, undefined);
+      eq(r.breaker, undefined);
+      assert.ok(w.store.writes > 0, "the writes ran");
+    });
+
+    it("Breaker: N + 1 risky writes halt with no write", async () => {
+      const { w, r } = await afterDeletions(N + 1);
+      eq(r.halted, "breaker");
+      eq(r.breaker?.length, N + 1);
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("a run with an error moves neither the cache nor the watermark", async () => {
+      const w = await world();
+      const a = link(w, { title: "A" });
+      const b = link(w, { title: "B" });
+      await run(w);
+      const links = new Map(w.deps.cache.knownLinks);
+      const watermark = w.deps.cache.watermark;
+      assert.ok(watermark);
+      w.remote.edit(a.id, { title: "A2" }); // a later `updated`: a run without the gate would move the watermark
+      w.remote.seed(1, task({ title: "New" })); // and a task a run without the gate would add to knownLinks
+      w.store.edit(b.guid, { title: "B2" });
+      w.remote.fault({ op: "update", from: 1, error: "network" });
+      const r = await run(w);
+      eq(r.halted, "error");
+      eq(w.deps.cache.watermark, watermark);
+      deep(w.deps.cache.knownLinks, links);
+    });
+  });
+
   describe("bj6.38: an incremental write to an assumed pair reads the real task first", () => {
     /** Five tasks on three pages; task 0 has a Vikunja parent in another project, unknown to Thymer. */
     async function setup() {
@@ -1220,13 +1267,15 @@ describe("engine", () => {
       await halts((w) => { w.config.baseUrl = "http://v.example"; w.deps.authBaseUrl = "http://v.example"; });
     });
     it("a loopback address over plain HTTP is accepted", async () => {
-      const w = await world();
-      w.config.baseUrl = "http://localhost:3456";
-      w.deps.authBaseUrl = "http://localhost:3456";
-      w.store.seed(w.target, task({ title: "A" }));
-      const r = await run(w);
-      eq(r.halted, undefined);
-      eq(r.counts.created, 1);
+      for (const host of ["localhost:3456", "127.0.0.1:3456", "127.5.5.5", "[::1]:3456"]) {
+        const w = await world();
+        w.config.baseUrl = `http://${host}`;
+        w.deps.authBaseUrl = `http://${host}`;
+        w.store.seed(w.target, task({ title: "A" }));
+        const r = await run(w);
+        eq(r.halted, undefined, host);
+        eq(r.counts.created, 1, host);
+      }
     });
     it("meta version 2", async () => {
       await halts((w) => {

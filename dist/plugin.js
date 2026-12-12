@@ -991,8 +991,8 @@ var plugins = (() => {
     }
   }
   __name(run, "run");
-  function sameTask(a, b) {
-    return FIELDS.every((f) => same(a[f], b[f]));
+  function sameTask(a, b, withParent = true) {
+    return FIELDS.every((f) => f === "parent" && !withParent || same(a[f], b[f]));
   }
   __name(sameTask, "sameTask");
 
@@ -1017,10 +1017,7 @@ var plugins = (() => {
         pending = null;
       }
       if (!finished.errors.length && !finished.halted && finished.mode === "apply") {
-        persist = {};
-        if (finished.watermark !== void 0) persist.watermark = finished.watermark;
-        if (finished.kind === "full") persist.lastFull = lastFull = state.now;
-        if (!Object.keys(persist).length) persist = void 0;
+        if (finished.kind === "full") persist = { lastFull: lastFull = state.now };
       }
     }
     const isDue = lastFull === null || state.now - lastFull >= state.fullMinutes * 6e4;
@@ -1390,7 +1387,7 @@ var plugins = (() => {
           const { task: read } = readLine(sdk, line, notes);
           const now = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
           const want = normalize(expect);
-          if (JSON.stringify([now.title, now.done, now.due, now.start, now.labels, now.description]) !== JSON.stringify([want.title, want.done, want.due, want.start, want.labels, want.description])) return "stale";
+          if (!sameTask(now, want, false)) return "stale";
           let segments = (
             /** @type {Seg[]} */
             line.segments
@@ -1579,22 +1576,12 @@ var plugins = (() => {
   var isLabel = /* @__PURE__ */ __name((title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLowerCase()) && !FOREIGN.test(title), "isLabel");
   var COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
   var TOKEN_TAIL = /(?:<p>\s*)?\[thymer:([^\]\s[]+)\](?:\s*<\/p>)?\s*$/;
-  var FIELDS2 = (
-    /** @type {const} */
-    ["title", "done", "due", "start", "labels", "description", "parent"]
-  );
   var FIX = {
     auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete.",
     rate: "The server asked the plugin to slow down. Wait a minute, then try again.",
     server: "The server answered with an error. Check the Vikunja server log, then try again.",
     missing: "A required endpoint was not found. Check that the address is the Vikunja root (the part before /api/v1) and that Vikunja is up to date."
   };
-  var isLoopback2 = /* @__PURE__ */ __name((h2) => h2 === "localhost" || /^127(\.\d{1,3}){3}$/.test(h2) || h2 === "[::1]", "isLoopback");
-  var timer2 = /* @__PURE__ */ __name((ms) => new Promise((r) => setTimeout(r, ms)), "timer");
-  var same2 = /* @__PURE__ */ __name((a, b) => JSON.stringify(a) === JSON.stringify(b), "same");
-  var sameTask2 = /* @__PURE__ */ __name((a, b) => FIELDS2.every((f) => same2(a[f], b[f])), "sameTask");
-  var isRemoteError = /* @__PURE__ */ __name((e) => typeof e === "object" && e !== null && typeof /** @type {any} */
-  e.class === "string", "isRemoteError");
   var version = /* @__PURE__ */ __name((s) => /(\d+)\.(\d+)\.(\d+)/.exec(s)?.slice(1).map(Number) ?? null, "version");
   function insecure(message, origin) {
     return { class: "insecure", message, origin, fix: "Use an https:// address. Plain http:// is accepted only for localhost, 127.x.x.x and [::1]." };
@@ -1607,7 +1594,7 @@ var plugins = (() => {
     } catch {
       throw insecure("the server address is not a valid URL", origin);
     }
-    if (!(u.protocol === "https:" || u.protocol === "http:" && isLoopback2(u.hostname))) throw insecure("the server address must use https (plain http only to loopback)", origin);
+    if (!(u.protocol === "https:" || u.protocol === "http:" && isLoopback(u.hostname))) throw insecure("the server address must use https (plain http only to loopback)", origin);
     return (u.origin + u.pathname).replace(/\/+$/, "");
   }
   __name(normalizeBase, "normalizeBase");
@@ -1694,7 +1681,7 @@ var plugins = (() => {
     };
   }
   __name(toRemote, "toRemote");
-  function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer2, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS }) {
+  function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS }) {
     const base = normalizeBase(baseUrl, origin);
     const api = `${base}/api/v1`;
     const baseOrigin = new URL(base).origin;
@@ -1840,9 +1827,13 @@ var plugins = (() => {
           tested[at];
           return { ...out("ok"), ...typeof v === "string" ? { version: v } : {}, ...older ? { warning: `Vikunja ${v} is older than ${TESTED_VERSION}, the newest version this plugin was tested with.` } : {} };
         } catch (e) {
-          if (!isRemoteError(e)) throw e;
-          const fix = e.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.` : FIX[e.class];
-          return out(e.class, fix);
+          if (!isTyped(e)) throw e;
+          const re = (
+            /** @type {RemoteError} */
+            e
+          );
+          const fix = re.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Behind a proxy, see the README, CORS.` : FIX[re.class];
+          return out(re.class, fix);
         }
       },
       async list(projectId, o = {}) {
@@ -1860,7 +1851,8 @@ var plugins = (() => {
             try {
               r = await request("GET", "/tasks", { query: [["filter", filter], ["sort_by", "updated"], ["sort_by", "id"], ["order_by", "asc"], ["order_by", "asc"], ["per_page", String(PAGE)]] });
             } catch (e) {
-              if (cur !== null && compositeOk && isRemoteError(e) && e.status === 400) {
+              if (cur !== null && compositeOk && isTyped(e) && /** @type {RemoteError} */
+              e.status === 400) {
                 compositeOk = false;
                 continue;
               }
@@ -1900,7 +1892,7 @@ var plugins = (() => {
         try {
           return (await getRaw(id)).project_id === projectId ? "in-scope" : "elsewhere";
         } catch (e) {
-          if (isRemoteError(e) && e.class === "missing") return "gone";
+          if (isTyped(e) && e.class === "missing") return "gone";
           throw e;
         }
       },
@@ -1919,7 +1911,7 @@ var plugins = (() => {
       async update(id, changed, expect, markerGuid) {
         const raw = await getRaw(id);
         const cur = toRemote(raw);
-        if (!sameTask2(cur.task, expect)) return "stale";
+        if (!sameTask(cur.task, expect)) return "stale";
         const body = { ...raw };
         const put2 = /* @__PURE__ */ __name((key, value) => void (body[key] = value), "put");
         if (changed.title !== void 0 && changed.title !== cur.task.title) put2("title", changed.title);
@@ -1929,13 +1921,13 @@ var plugins = (() => {
         const marker = markerGuid === void 0 ? cur.markerGuid : markerGuid;
         if (changed.description !== void 0 && changed.description !== cur.task.description) put2("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
         else if (marker !== cur.markerGuid) put2("description", withMarker(String(raw.description ?? ""), marker));
-        if (!same2(body, raw)) await request("POST", `/tasks/${id}`, { body });
+        if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []
         );
         const dropMarkerLabel = markerGuid !== void 0 && rawLabels.some((l) => MARKER_LABEL.test(l.title));
-        const relabel = changed.labels !== void 0 && !same2(changed.labels, cur.task.labels);
+        const relabel = changed.labels !== void 0 && !same(changed.labels, cur.task.labels);
         if (relabel || dropMarkerLabel) {
           const keep = rawLabels.filter((l) => !(markerGuid !== void 0 && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
           const ids = keep.map((l) => l.id);
@@ -1966,7 +1958,7 @@ var plugins = (() => {
           const description = withMarker(String(raw.description ?? ""), null);
           if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
         }
-        if (!same2(ids, rawLabels.map((l) => l.id))) await setLabels2(id, ids);
+        if (!same(ids, rawLabels.map((l) => l.id))) await setLabels2(id, ids);
       },
       async remove(id) {
         await request("DELETE", `/tasks/${id}`);
@@ -2487,11 +2479,11 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       return new Promise((resolve) => {
         let toaster;
         const end = /* @__PURE__ */ __name((v) => {
-          clearTimeout(timer3);
+          clearTimeout(timer2);
           toaster?.destroy();
           resolve(v);
         }, "end");
-        const timer3 = setTimeout(() => end(false), ASK_MS);
+        const timer2 = setTimeout(() => end(false), ASK_MS);
         toaster = this.ui.addToaster({ title, message: redact(message), dismissible: true, primaryLabel, cancelLabel: "Cancel", onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
       });
     }
