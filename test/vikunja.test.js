@@ -226,8 +226,8 @@ function make(server, o = {}) {
 const seedMany = (n, projectId, s) => Array.from({ length: n }, (_, i) => s.seed(projectId, { title: `t${i}`, done: i % 5 === 0 }));
 
 /** An `onRequest` hook that answers one path with a fixed status. */
-const statusOn = (/** @type {string} */ path, /** @type {number} */ status, /** @type {Record<string, string>} */ headers = {}) => (/** @type {{ path: string }} */ e) =>
-  e.path === path ? new Response(JSON.stringify({ message: "x" }), { status, headers }) : undefined;
+const statusOn = (/** @type {string} */ path, /** @type {number} */ status, /** @type {Record<string, string>} */ headers = {}, /** @type {string} */ message = "x") => (/** @type {{ path: string }} */ e) =>
+  e.path === path ? new Response(JSON.stringify({ message }), { status, headers }) : undefined;
 
 // ---------------------------------------------------------------- G6
 
@@ -317,6 +317,11 @@ describe("Vikunja adapter: token and origin", () => {
       await assert.rejects(make(s).remote.get(1), (/** @type {any} */ e) => e.class === "auth" && e.status === status);
       eq(s.log.length, 1);
     }
+  });
+
+  it("bj6.110: an empty token leaves the error text readable", async () => {
+    const s = fakeServer({ onRequest: statusOn("/projects", 401, {}, "bad token") });
+    await assert.rejects(make(s, { extra: { token: "" } }).remote.projects(), (/** @type {any} */ e) => e.message === "GET /projects: HTTP 401: bad token");
   });
 
   it("G7: the token is in no error text", async () => {
@@ -1240,6 +1245,24 @@ describe("Vikunja adapter: audit fixes", () => {
     eq(r.tasks.length, 3);
     eq(r.needsFull, false);
     // HEAD sent 1 (count >= PAGE ended it); bj6.52 needs the next page (the server may clamp per_page): page, rejected composite, repeat; no full listing follows
+    eq(s.calls("GET", /^\/tasks$/).length, 3);
+  });
+
+  it("bj6.117: one task, no header, composite filter rejected: needsFull is false", async () => {
+    const s = fakeServer({ noHeaders: true, composite: false });
+    seedMany(1, 1, s);
+    const r = await make(s).remote.list(1, { since: fmt(1_700_000_000) });
+    eq(r.tasks.length, 1);
+    eq(r.needsFull, false);
+  });
+
+  it("bj6.117: a server that clamps pages to 20 with 25 tasks tied in one second: needsFull stays true, a repeating page still stops", async () => {
+    const s = fakeServer({ pageSize: 20, noHeaders: true, composite: false, tick: 0 });
+    seedMany(25, 1, s);
+    s.log.length = 0;
+    const r = await make(s).remote.list(1, { since: /** @type {string} */ (s.raw(1).updated) });
+    eq(r.tasks.length, 20);
+    eq(r.needsFull, true); // the 5 tasks past the clamp are unseen: only a full listing finds them
     eq(s.calls("GET", /^\/tasks$/).length, 3);
   });
 

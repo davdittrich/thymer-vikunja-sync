@@ -199,7 +199,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   const api = `${base}/api/v1`;
   const baseOrigin = new URL(base).origin;
   /** @param {unknown} s */
-  const redact = (s) => String(s).split(token).join("***");
+  const redact = (s) => (token ? String(s).split(token).join("***") : String(s)); // an empty token would split between every character
   /** @param {RemoteError["class"]} cls @param {number | undefined} status @param {string} message @returns {RemoteError} */
   const fail = (cls, status, message) => ({ class: cls, ...(status === undefined ? {} : { status }), message: redact(message) });
 
@@ -396,7 +396,9 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
           pages++;
           const rows = arr(r, "GET /tasks");
           if (rows.length && rows.every((t) => found.has(t.id))) {
-            needsFull = rows.length >= prev; // a page of tasks all seen: ties beyond a page; only a full listing is complete. A shorter page is the repeat of the last rows: the end (no header, bj6.90)
+            // a page of tasks all seen: ties beyond a page; only a full listing is complete. A shorter page is the repeat of the last rows: the end (no header, bj6.90).
+            // shortcut: with no header and no composite filter, k>=2 tasks written in the same second still give prev === k and needsFull true; the page cap is unknown, so that cannot be told from a clamped page. A single row cannot be a clamped page (bj6.117).
+            needsFull = rows.length > 1 && rows.length >= prev;
             break;
           }
           prev = rows.length;
