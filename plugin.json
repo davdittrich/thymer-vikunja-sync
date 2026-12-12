@@ -1,0 +1,12 @@
+{
+	"ver": 1,
+	"name": "Vikunja Sync",
+	"icon": "refresh",
+	"description": "Two-way sync of Thymer tasks with a Vikunja project. No duplicates, no lost tasks.",
+	"custom": {
+		"baseUrl": "",
+		"intervalMinutes": 5,
+		"fullMinutes": 60,
+		"pairs": []
+	}
+}

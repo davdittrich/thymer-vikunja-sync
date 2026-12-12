@@ -1,0 +1,524 @@
+// @ts-check
+// Thymer app plugin entry (design file 1): UI, timers and device storage only. Every run
+// decision comes from schedule.decide, every sync decision from engine.sync. The SDK-dependent
+// code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
+// "unverified SDK call".
+
+import { audit, newCache, sync } from "./src/engine.js";
+import { decide } from "./src/schedule.js";
+import { createTaskStore, findRole } from "./src/thymer.js";
+import { createRemote } from "./src/vikunja.js";
+
+/**
+ * @typedef {import("./src/engine.js").Pair} Pair
+ * @typedef {import("./src/engine.js").Config} Config
+ * @typedef {import("./src/engine.js").Deps} Deps
+ * @typedef {import("./src/engine.js").Cache} Cache
+ * @typedef {import("./src/engine.js").Report} Report
+ * @typedef {import("./src/engine.js").PlannedWrite} PlannedWrite
+ * @typedef {import("./src/engine.js").TaskStore} TaskStore
+ * @typedef {import("./src/engine.js").TaskRemote} TaskRemote
+ * @typedef {import("./src/schedule.js").RunKind} RunKind
+ * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
+ * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
+ * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason">>} RunReport
+ * @typedef {{ baseUrl: string, token: string }} Auth
+ * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean }} PairState
+ */
+
+const KEY = "davdittrich.vikunja-sync";
+const AUTH_KEY = `${KEY}.auth`;
+const INSTANCE_KEY = `${KEY}.instance`;
+const PANEL_ID = "settings";
+const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stall the plugin
+const ASK_MS = 120_000;
+const LOAD_DELAY_MS = 3_000; // diagnostics/plugin.js:929 started its autorun 3 s after onLoad
+const HALTS = /** @type {Record<string, string>} */ ({
+  lease: "lease held by another device",
+  breaker: "deletion breaker: run Sync now to confirm",
+  inactive: "pair is inactive: run Activate pair",
+  "target-missing": "target record missing: run Activate pair",
+  "plan-changed": "the plan changed",
+});
+
+/** @param {string} id */
+const watermarkKey = (id) => `${KEY}.watermark.${id}`;
+/** @param {string} id */
+const lastFullKey = (id) => `${KEY}.lastFull.${id}`;
+/** @param {unknown} e @returns {string} */
+const describe = (e) => (e && typeof e === "object" && "message" in e ? String(e.message) : String(e));
+
+/**
+ * @template T
+ * @param {Promise<T> | T} p @param {string} what @returns {Promise<T>}
+ */
+function withTimeout(p, what) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${what}: no answer in ${UI_TIMEOUT_MS / 1000} s`)), UI_TIMEOUT_MS);
+    Promise.resolve(p).then(
+      (v) => (clearTimeout(t), resolve(v)),
+      (e) => (clearTimeout(t), reject(e)),
+    );
+  });
+}
+
+/** @returns {Auth | null} The token and the address it is bound to; device storage only. */
+function readAuth() {
+  try {
+    const a = JSON.parse(localStorage.getItem(AUTH_KEY) ?? "null");
+    return a && typeof a.baseUrl === "string" && typeof a.token === "string" && a.token ? { baseUrl: a.baseUrl, token: a.token } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The one place a message loses the token before it reaches the status bar or a toaster. @param {string} text */
+function redact(text) {
+  const t = readAuth()?.token;
+  return t ? text.split(t).join("***") : text;
+}
+
+/** @returns {string} One random ID per device, made once. */
+function instanceId() {
+  let id = localStorage.getItem(INSTANCE_KEY);
+  if (!id) {
+    id = globalThis.crypto.randomUUID(); // unverified SDK call: crypto.randomUUID in the plugin sandbox
+    localStorage.setItem(INSTANCE_KEY, id);
+  }
+  return id;
+}
+
+/** @param {string} id @returns {number | null} */
+function readLastFull(id) {
+  const n = Number(localStorage.getItem(lastFullKey(id)));
+  return n > 0 ? n : null;
+}
+
+/** @param {PluginConfiguration | null | undefined} conf @returns {Config} */
+function readConfig(conf) {
+  const c = conf?.custom ?? {};
+  return {
+    baseUrl: typeof c.baseUrl === "string" ? c.baseUrl : "",
+    intervalMinutes: c.intervalMinutes ?? 5,
+    fullMinutes: c.fullMinutes ?? 60,
+    pairs: Array.isArray(c.pairs) ? c.pairs : [],
+  };
+}
+
+/** @param {PlannedWrite[]} plan */
+function planText(plan) {
+  /** @type {Map<string, number>} */ const n = new Map();
+  for (const w of plan) {
+    const k = `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}`;
+    n.set(k, (n.get(k) ?? 0) + 1);
+  }
+  return plan.length ? [...n].map(([k, v]) => `${v} ${k}`).join(", ") : "nothing to write";
+}
+
+/** @param {RunReport} r @returns {string} */
+function describeReport(r) {
+  const e = r.errors[0];
+  if (e) return `Sync failed (${e.class}): ${e.message}`;
+  if (r.halted === "config") return `Configuration problem: ${r.reason ?? "invalid"}`;
+  if (r.halted) return HALTS[r.halted] ?? `halted: ${r.halted}`;
+  const counts = Object.entries(r.counts ?? {}).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(", ");
+  return `${r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}`;
+}
+
+/** @param {string} tag @param {Record<string, any>} [props] @param {...(Node | string)} kids */
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  Object.assign(el, props);
+  el.append(...kids);
+  return el;
+}
+
+export class Plugin extends AppPlugin {
+  /** @type {Config} */ cfg = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pairs: [] };
+  instance = "";
+  store = /** @type {TaskStore} */ (/** @type {unknown} */ (null));
+  /** @type {Map<string, PairState>} */ pairs = new Map();
+  /** @type {Map<string, Cache>} */ caches = new Map();
+  /** @type {Set<string>} in-window run flags, the fallback when Web Locks are missing */ held = new Set();
+  /** Runs of all pairs go one after another. @type {Promise<unknown>} */ chain = Promise.resolve();
+  /** @type {Array<() => void>} */ cleanup = [];
+  /** @type {PluginStatusBarItem | null} */ bar = null;
+  lastText = "not synced yet";
+  warning = "";
+
+  onLoad() {
+    this.cfg = readConfig(this.getConfiguration());
+    this.instance = instanceId();
+    // unverified SDK call: the bare global DateTime in the plugin scope (the SDK docs use it bare)
+    this.store = createTaskStore({ data: this.data, DateTime });
+    this.bar = this.ui.addStatusBarItem({ label: "Vikunja", icon: "refresh", tooltip: "Vikunja Sync", onClick: () => this.guard(() => this.openSettings()) }); // Q13: verified
+    this.ui.registerCustomPanelType(PANEL_ID, (panel) => void this.guard(() => this.renderSettings(panel))); // Q13: registration verified
+    /** @type {Array<[string, string, () => Promise<void>]>} */
+    const commands = [
+      ["Vikunja Sync: Sync now", "refresh", () => this.eachPair((p) => this.syncNow(p, false))],
+      ["Vikunja Sync: Dry run", "eye", () => this.eachPair((p) => this.dryRun(p))],
+      ["Vikunja Sync: Activate pair", "player-play", () => this.activate()],
+      ["Vikunja Sync: Audit", "list-check", () => this.eachPair((p) => this.audit(p))],
+      ["Vikunja Sync: Test connection", "plug", () => this.testConnection()],
+      ["Vikunja Sync: Open conflict log", "alert-triangle", () => this.openLog("conflicts")],
+      ["Vikunja Sync: Restore deleted task", "restore", () => this.openLog("tombstones")],
+      ["Vikunja Sync: Settings", "settings", () => this.openSettings()],
+    ];
+    for (const [label, icon, fn] of commands) {
+      const cmd = this.ui.addCommandPaletteCommand({ label, icon, onSelected: () => void this.guard(fn) }); // Q13: the command call is verified
+      this.cleanup.push(() => cmd.remove());
+    }
+    // unverified SDK calls: DOM focus and visibilitychange events inside the plugin sandbox
+    const onVisibility = () => this.all({ type: document.visibilityState === "visible" ? "visible" : "hidden" });
+    const onFocus = () => this.all({ type: "focus" });
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
+    const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 60_000);
+    const load = setTimeout(() => {
+      void this.checkVersion();
+      this.all({ type: "load" });
+    }, LOAD_DELAY_MS);
+    this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
+  }
+
+  onUnload() {
+    for (const fn of this.cleanup.splice(0)) fn();
+    this.bar?.remove();
+    this.bar = null;
+  }
+
+  // ---- scheduling: every event goes through schedule.decide ------------------
+
+  /** @param {string} id @returns {PairState} */
+  pairState(id) {
+    let s = this.pairs.get(id);
+    if (!s) this.pairs.set(id, (s = { running: null, pending: null, authHalt: false }));
+    return s;
+  }
+
+  /** @param {ScheduleEvent} ev */
+  all(ev) {
+    for (const pair of this.cfg.pairs) {
+      const d = this.dispatch(pair, ev);
+      if (d.run) this.autoRun(pair, d.run);
+    }
+  }
+
+  /** An automatic run: apply mode, no initial matching, no breaker confirmation. @param {Pair} pair @param {RunKind} kind */
+  autoRun(pair, kind) {
+    return this.exec(pair, kind, (deps) => sync(pair, deps, { mode: "apply", kind, allowInitialMatch: false, confirmBreaker: false }), false);
+  }
+
+  /** @param {Pair} pair @param {ScheduleEvent} ev */
+  dispatch(pair, ev) {
+    const s = this.pairState(pair.id);
+    const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active }, ev);
+    s.pending = d.pending;
+    if (d.halt !== undefined) s.authHalt = d.halt === "auth";
+    if (d.persist?.watermark !== undefined) localStorage.setItem(watermarkKey(pair.id), d.persist.watermark);
+    if (d.persist?.lastFull !== undefined) localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
+    if (d.halt === "auth") this.setStatus("Token rejected: syncing stops until the token changes");
+    return d;
+  }
+
+  // ---- one run -------------------------------------------------------------------
+
+  /**
+   * One run of one pair: lock, a new remote, the engine call, then the finished event.
+   * @template {RunReport} R
+   * @param {Pair} pair @param {RunKind} kind @param {(deps: Deps) => Promise<R>} body @param {boolean} loud
+   * @returns {Promise<R | null>}
+   */
+  exec(pair, kind, body, loud) {
+    const s = this.pairState(pair.id);
+    s.running = kind;
+    const job = this.chain.then(async () => {
+      /** @type {R | null} */ let report = null;
+      try {
+        report = await this.locked(pair, async () => {
+          const made = this.makeRemote();
+          if ("error" in made) {
+            this.setStatus(made.error);
+            if (loud) this.show(made.error);
+            return null;
+          }
+          return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, config: this.cfg, authBaseUrl: made.auth.baseUrl });
+        });
+      } catch (e) {
+        this.setStatus(describe(e));
+        if (loud) this.show(describe(e));
+      } finally {
+        s.running = null;
+      }
+      if (report) {
+        this.setStatus(describeReport(report));
+        const d = this.dispatch(pair, { type: "finished", report });
+        if (d.run) this.autoRun(pair, d.run);
+      }
+      return report;
+    });
+    this.chain = job.catch(() => null);
+    return job;
+  }
+
+  /** A command run: decide first (a busy or halted pair refuses), then one engine call. @template {RunReport} R @param {Pair} pair @param {(deps: Deps) => Promise<R>} body */
+  async runCommand(pair, body) {
+    const d = this.dispatch(pair, { type: "command" });
+    if (!d.run) {
+      this.show(this.pairState(pair.id).authHalt ? "Syncing is stopped: the token was rejected. Change the token first." : "A run is going for this pair. Try again when it ends.");
+      return null;
+    }
+    const report = await this.exec(pair, d.run, body, true);
+    if (report && (report.counts || report.errors.length)) this.show(describeReport(report));
+    return report;
+  }
+
+  /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. @template T @param {Pair} pair @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
+  async locked(pair, fn) {
+    if (globalThis.navigator?.locks) {
+      // unverified SDK call: the `ifAvailable` option (Q15 ran only the plain request)
+      const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => (lock ? fn() : "held"));
+      if (r === "held") this.setStatus("Another window runs this pair");
+      return r === "held" ? null : r;
+    }
+    if (this.held.has(pair.id)) return null;
+    this.held.add(pair.id);
+    try {
+      return await fn();
+    } finally {
+      this.held.delete(pair.id);
+    }
+  }
+
+  /** @returns {{ remote: TaskRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
+  makeRemote() {
+    const auth = readAuth();
+    if (!auth) return { error: "Set the server address and token in the settings first." };
+    try {
+      return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: (input, init) => globalThis.fetch(input, init), origin: globalThis.location?.origin ?? "" }), auth };
+    } catch (e) {
+      const fix = e && typeof e === "object" && "fix" in e ? ` ${String(e.fix)}` : "";
+      return { error: `${describe(e)}${fix}` };
+    }
+  }
+
+  /** @param {string} id */
+  cacheOf(id) {
+    let c = this.caches.get(id);
+    if (!c) this.caches.set(id, (c = newCache()));
+    return c;
+  }
+
+  // ---- commands ------------------------------------------------------------------
+
+  /** The pair of the open collection, else every pair. @returns {Pair[]} */
+  pairsFor() {
+    // unverified SDK call: getActivePanel().getActiveCollection().getGuid()
+    const guid = this.ui.getActivePanel()?.getActiveCollection()?.getGuid();
+    const own = this.cfg.pairs.filter((p) => p.collectionGuid === guid);
+    if (!this.cfg.pairs.length) this.show("Add a pair in the settings first.");
+    return own.length ? own : this.cfg.pairs;
+  }
+
+  /** @param {(p: Pair) => Promise<void>} fn */
+  async eachPair(fn) {
+    for (const p of this.pairsFor()) await fn(p);
+  }
+
+  /** @param {Pair} pair @param {boolean} confirmBreaker */
+  async syncNow(pair, confirmBreaker) {
+    const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker }));
+    if (r?.halted === "breaker" && !confirmBreaker) {
+      const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.ref}`).join("\n");
+      if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:\n${list}`, "Confirm")) await this.syncNow(pair, true);
+    }
+  }
+
+  /** @param {Pair} pair */
+  async dryRun(pair) {
+    const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }));
+    if (r?.plan && !r.halted) this.show(`Plan: ${planText(r.plan)}`);
+  }
+
+  /** @param {Pair} pair */
+  async audit(pair) {
+    const r = await this.runCommand(pair, async (deps) => {
+      try {
+        const a = await audit(pair, deps);
+        this.show(`Audit of project ${pair.projectId}: ${a.linkedPairs} linked, ${a.localCount} in Thymer, ${a.remoteCount} in Vikunja, ${a.doubleClaims.length} double claims, ${a.unlinked.length} unlinked, parked ${a.parked.local}/${a.parked.remote}${a.roleConflicts.length ? `, role conflicts: ${a.roleConflicts.length}` : ""}`);
+        return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [] });
+      } catch (e) {
+        if (!(e && typeof e === "object" && "class" in e)) throw e;
+        return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [e] });
+      }
+    });
+    return void r;
+  }
+
+  async activate() {
+    const pair = this.pairsFor().find((p) => !p.active);
+    if (!pair) return this.show("Every pair is already active.");
+    // The adapter can create the target record, not adopt an existing one (see the task report).
+    if (!(await this.store.roles(pair)).target.length) {
+      const name = `Vikunja: project ${pair.projectId}`;
+      if (!(await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create"))) return;
+      await this.store.ensureRecords(pair, { createTarget: name });
+    }
+    let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
+    const again = (/** @type {Report | null} */ x) => !!x && !x.errors.length && (x.halted === "plan-changed" || (x.mode === "dry" && !x.halted));
+    while (r && again(r)) {
+      const plan = r.plan ?? [];
+      if (!(await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.`, "Confirm"))) return;
+      r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
+    }
+    if (!r || r.errors.length || r.halted) return;
+    await this.saveConfig({ ...this.cfg, pairs: this.cfg.pairs.map((p) => (p.id === pair.id ? { ...p, active: true } : p)) });
+  }
+
+  async testConnection() {
+    const made = this.makeRemote();
+    if ("error" in made) return this.show(made.error);
+    const c = await made.remote.check();
+    this.warning = c.warning ?? "";
+    this.setStatus(this.lastText);
+    this.show(c.result === "ok" ? `Connection ok (Vikunja ${c.version ?? "unknown"}). ${c.warning ?? ""}` : `${c.result === "network" ? "Network or CORS problem" : c.result}. Origin: ${c.origin}. ${c.fix ?? ""}`);
+  }
+
+  /** The version warning at plugin load. */
+  async checkVersion() {
+    const made = this.makeRemote();
+    if ("error" in made) return;
+    this.warning = (await made.remote.check()).warning ?? "";
+    this.setStatus(this.lastText);
+  }
+
+  /** @param {"conflicts" | "tombstones"} kind */
+  async openLog(kind) {
+    const pair = this.pairsFor()[0];
+    if (!pair) return;
+    const guid = await findRole(this.data, pair, kind);
+    if (!guid) return this.show("The record does not exist yet. Run Activate pair first.");
+    const panel = await withTimeout(this.ui.createPanel(), "createPanel"); // Q13: verified
+    if (!panel) return this.show("Thymer made no panel.");
+    await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo"); // Q13: verified
+  }
+
+  // ---- settings ----------------------------------------------------------------------
+
+  async openSettings() {
+    const panel = (await withTimeout(this.ui.createPanel(), "createPanel")) ?? this.ui.getActivePanel(); // Q13: createPanel verified
+    if (!panel) return this.show("Thymer made no panel.");
+    panel.navigateToCustomType(PANEL_ID); // unverified SDK call: navigateToCustomType
+  }
+
+  /** @param {PluginPanel} panel */
+  async renderSettings(panel) {
+    const root = panel.getElement();
+    if (!root) return;
+    const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
+    /** @type {Config} */
+    const draft = JSON.parse(JSON.stringify(this.cfg));
+    const auth = readAuth();
+    const field = (/** @type {string} */ label, /** @type {HTMLElement} */ input) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input);
+    const input = (/** @type {Record<string, any>} */ props, /** @type {(v: string) => void} */ on) => {
+      const el = /** @type {HTMLInputElement} */ (h("input", props));
+      el.oninput = () => on(el.value);
+      return el;
+    };
+    const select = (/** @type {Array<[string, string]>} */ options, /** @type {string} */ value, /** @type {(v: string) => void} */ on) => {
+      const el = /** @type {HTMLSelectElement} */ (h("select", {}, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value }))));
+      el.onchange = () => on(el.value);
+      return el;
+    };
+    const token = /** @type {HTMLInputElement} */ (h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" }));
+    const rows = h("div");
+    const draw = () => {
+      rows.replaceChildren(...draft.pairs.map((p) => h("div", { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
+        select(cols.map((c) => [c.getGuid(), c.getName()]), p.collectionGuid, (v) => (p.collectionGuid = v)),
+        input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID" }, (v) => (p.projectId = Number(v))),
+        select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => (p.deleteMode = /** @type {Pair["deleteMode"]} */ (v))),
+        select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => (p.prefer = /** @type {Pair["prefer"]} */ (v))),
+        h("span", { textContent: p.active ? " active " : " inactive " }),
+        h("button", { textContent: "Remove", onclick: () => { draft.pairs = draft.pairs.filter((x) => x !== p); draw(); } }),
+      )));
+    };
+    draw();
+    root.replaceChildren(
+      h("h3", { textContent: "Vikunja Sync" }),
+      ...(auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device." })] : []),
+      field("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => (draft.baseUrl = v))),
+      field("API token", token),
+      field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => (draft.intervalMinutes = Number(v)))),
+      field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => (draft.fullMinutes = Number(v)))),
+      rows,
+      h("button", { textContent: "Add pair", onclick: () => { draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols[0]?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false }); draw(); } }),
+      h("button", { textContent: "Save", onclick: () => void this.guard(async () => { await this.saveSettings(draft, token.value); token.value = ""; }) }),
+      h("button", { textContent: "Test connection", onclick: () => void this.guard(() => this.testConnection()) }),
+    );
+  }
+
+  /** @param {Config} draft @param {string} typedToken */
+  async saveSettings(draft, typedToken) {
+    const next = { ...draft, baseUrl: draft.baseUrl.trim().replace(/\/+$/, "") };
+    const token = typedToken.trim();
+    const auth = readAuth();
+    try {
+      createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: (input, init) => globalThis.fetch(input, init) }); // refuses an unsafe address; sends nothing
+    } catch (e) {
+      return this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
+    }
+    const rebind = !auth || auth.baseUrl !== next.baseUrl;
+    if (rebind && !token) return this.show("Enter the token for this server address.");
+    if (rebind && auth && !(await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm"))) return;
+    // The token goes to device storage only, never into the shared configuration.
+    if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
+    if (JSON.stringify(next) !== JSON.stringify(this.cfg)) await this.saveConfig(next);
+    else if (token) this.all({ type: "token" });
+  }
+
+  /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next */
+  async saveConfig(next) {
+    const me = /** @type {PluginGlobalPluginAPI} */ (this.data.getPluginByGuid(this.getGuid())); // Q13: verified
+    await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration");
+  }
+
+  // ---- messages ----------------------------------------------------------------------
+
+  /** @param {string} text */
+  setStatus(text) {
+    this.lastText = redact(text);
+    const label = this.warning ? `${this.lastText} (${this.warning})` : this.lastText;
+    this.bar?.setLabel(`Vikunja: ${label}`);
+    this.bar?.setTooltip(label);
+  }
+
+  /** The token never reaches a message. @param {string} text */
+  show(text) {
+    this.ui.addToaster({ title: "Vikunja Sync", message: redact(text), dismissible: true, autoDestroyTime: 10_000 }); // unverified SDK call: addToaster
+  }
+
+  /** @param {string} title @param {string} message @param {string} primaryLabel @returns {Promise<boolean>} */
+  ask(title, message, primaryLabel) {
+    return new Promise((resolve) => {
+      /** @type {PluginToaster | undefined} */ let toaster;
+      const end = (/** @type {boolean} */ v) => {
+        clearTimeout(timer);
+        toaster?.destroy();
+        resolve(v);
+      };
+      const timer = setTimeout(() => end(false), ASK_MS);
+      // unverified SDK call: addToaster with primary and cancel buttons (Q13: the SDK has no prompt dialog)
+      toaster = this.ui.addToaster({ title, message: redact(message), dismissible: true, primaryLabel, cancelLabel: "Cancel", onPrimary: () => end(true), onCancel: () => end(false) });
+    });
+  }
+
+  /** @param {() => Promise<unknown>} fn */
+  async guard(fn) {
+    try {
+      await fn();
+    } catch (e) {
+      this.show(describe(e));
+    }
+  }
+}

@@ -1,0 +1,207 @@
+// @ts-check
+// Tests of `decide` (design file 23): the run-scheduling rules, with no SDK and no timers.
+
+// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
+import { describe, it } from "node:test";
+// @ts-ignore same reason
+import assert from "node:assert/strict";
+import { decide } from "../src/schedule.js";
+
+/**
+ * @typedef {import("../src/schedule.js").ScheduleState} ScheduleState
+ * @typedef {import("../src/schedule.js").FinishedReport} FinishedReport
+ */
+
+const MIN = 60_000;
+const NOW = 1_800_000_000_000;
+
+/** A visible, active pair whose last full run was 10 minutes ago. @param {Partial<ScheduleState>} [o] @returns {ScheduleState} */
+const st = (o = {}) => ({ visible: true, now: NOW, lastFull: NOW - 10 * MIN, fullMinutes: 60, running: null, pending: null, authHalt: false, active: true, ...o });
+/** A due state: the last full run was an hour ago. @param {Partial<ScheduleState>} [o] */
+const due = (o = {}) => st({ lastFull: NOW - 60 * MIN, ...o });
+/** @param {Partial<FinishedReport>} [o] @returns {{ type: "finished", report: FinishedReport }} */
+const done = (o = {}) => ({ type: "finished", report: { kind: "full", mode: "apply", errors: [], watermark: "2026-12-12T10:00:00Z", ...o } });
+const authErr = /** @type {const} */ ({ class: "auth", status: 401, message: "401" });
+const netErr = /** @type {const} */ ({ class: "network", message: "down" });
+
+describe("Schedule: hidden", () => {
+  it("a hidden tick does nothing", () => {
+    assert.deepEqual(decide(st({ visible: false }), { type: "tick" }), { pending: null });
+  });
+  it("hidden focus and hidden due tick start nothing and keep the pending run", () => {
+    assert.deepEqual(decide(due({ visible: false, pending: "incremental" }), { type: "tick" }), { pending: "incremental" });
+    assert.deepEqual(decide(st({ visible: false }), { type: "focus" }), { pending: null });
+  });
+  it("a run that finishes while hidden does not start the pending run", () => {
+    const d = decide(st({ visible: false, pending: "incremental" }), done({ kind: "incremental", mode: "apply" }));
+    assert.equal(d.run, undefined);
+    assert.equal(d.pending, "incremental");
+  });
+  it("a command runs even when the window state says hidden (the user acts)", () => {
+    assert.equal(decide(st({ visible: false }), { type: "command" }).run, "full");
+  });
+});
+
+describe("Schedule: triggers", () => {
+  it("becoming visible runs an incremental run, or a full run when one is due", () => {
+    assert.deepEqual(decide(st({ visible: false }), { type: "visible" }), { run: "incremental", pending: null });
+    assert.deepEqual(decide(due({ visible: false }), { type: "visible" }), { run: "full", pending: null });
+  });
+  it("becoming hidden runs nothing", () => {
+    assert.deepEqual(decide(st(), { type: "hidden" }), { pending: null });
+  });
+  it("focus runs an incremental run", () => {
+    assert.deepEqual(decide(st(), { type: "focus" }), { run: "incremental", pending: null });
+  });
+  it("load always starts a full run", () => {
+    assert.equal(decide(st(), { type: "load" }).run, "full");
+  });
+  it("load while hidden keeps one pending full run for the first visible moment", () => {
+    assert.deepEqual(decide(st({ visible: false }), { type: "load" }), { pending: "full" });
+    assert.equal(decide(st({ visible: false, pending: "full", lastFull: NOW - MIN }), { type: "visible" }).run, "full");
+  });
+  it("commands default to a full run and take the kind they carry", () => {
+    assert.equal(decide(st(), { type: "command" }).run, "full");
+    assert.equal(decide(st(), { type: "command", kind: "incremental" }).run, "incremental");
+  });
+  it("a command while a run is going starts nothing and leaves the pending run alone", () => {
+    assert.deepEqual(decide(st({ running: "incremental", pending: "incremental" }), { type: "command" }), { pending: "incremental" });
+  });
+});
+
+describe("Schedule: due full run", () => {
+  it("a tick runs incremental while the last full run is younger than the interval", () => {
+    assert.equal(decide(st({ lastFull: NOW - 59 * MIN }), { type: "tick" }).run, "incremental");
+  });
+  it("a tick runs full at the interval, after it, and when no full run is on record", () => {
+    assert.equal(decide(st({ lastFull: NOW - 60 * MIN }), { type: "tick" }).run, "full");
+    assert.equal(decide(st({ lastFull: NOW - 600 * MIN }), { type: "tick" }).run, "full");
+    assert.equal(decide(st({ lastFull: null }), { type: "tick" }).run, "full");
+  });
+  it("the interval is the one in the state", () => {
+    assert.equal(decide(st({ fullMinutes: 15, lastFull: NOW - 15 * MIN }), { type: "tick" }).run, "full");
+    assert.equal(decide(st({ fullMinutes: 120, lastFull: NOW - 100 * MIN }), { type: "tick" }).run, "incremental");
+  });
+});
+
+describe("Schedule: coalescing", () => {
+  it("a trigger during a run leaves one pending run", () => {
+    assert.deepEqual(decide(st({ running: "incremental" }), { type: "tick" }), { pending: "incremental" });
+  });
+  it("more triggers leave still one pending run, never a queue", () => {
+    const a = decide(st({ running: "incremental" }), { type: "tick" });
+    const b = decide(st({ running: "incremental", pending: a.pending }), { type: "focus" });
+    assert.deepEqual(b, { pending: "incremental" });
+  });
+  it("a due full run replaces a pending incremental run", () => {
+    assert.deepEqual(decide(due({ running: "incremental", pending: "incremental" }), { type: "tick" }), { pending: "full" });
+  });
+  it("a pending full run stays full when an incremental trigger comes", () => {
+    assert.deepEqual(decide(st({ running: "full", pending: "full" }), { type: "focus" }), { pending: "full" });
+  });
+  it("a finished run starts the pending run and clears it", () => {
+    const d = decide(st({ pending: "incremental" }), done({ kind: "incremental", mode: "apply", watermark: undefined }));
+    assert.equal(d.run, "incremental");
+    assert.equal(d.pending, null);
+  });
+  it("a finished full run lets the pending incremental run go as incremental (the full run just reset the clock)", () => {
+    const d = decide(due({ pending: "incremental" }), done({ kind: "full" }));
+    assert.equal(d.run, "incremental");
+  });
+  it("a finished failed full run leaves the pending incremental run due as full", () => {
+    const d = decide(due({ pending: "incremental" }), done({ kind: "full", errors: [netErr] }));
+    assert.equal(d.run, "full");
+  });
+  it("a finished run with nothing pending starts nothing", () => {
+    assert.deepEqual(decide(st(), done({ kind: "incremental", watermark: undefined })).run, undefined);
+  });
+});
+
+describe("Schedule: persist", () => {
+  it("an error-free full apply report saves the watermark and lastFull", () => {
+    assert.deepEqual(decide(st(), done()).persist, { watermark: "2026-12-12T10:00:00Z", lastFull: NOW });
+  });
+  it("an error-free incremental apply report saves the watermark only", () => {
+    assert.deepEqual(decide(st(), done({ kind: "incremental" })).persist, { watermark: "2026-12-12T10:00:00Z" });
+  });
+  it("a report with an error saves nothing", () => {
+    assert.equal(decide(st(), done({ errors: [netErr] })).persist, undefined);
+    assert.equal(decide(st(), done({ kind: "incremental", errors: [netErr] })).persist, undefined);
+  });
+  it("a halted report saves nothing", () => {
+    for (const halted of /** @type {const} */ (["breaker", "lease", "config", "inactive", "target-missing", "plan-changed", "error"])) {
+      assert.equal(decide(st(), done({ halted })).persist, undefined, halted);
+    }
+  });
+  it("a dry run saves nothing: it read, it did not process", () => {
+    assert.equal(decide(st(), done({ mode: "dry" })).persist, undefined);
+  });
+  it("a full report without a watermark saves lastFull only", () => {
+    assert.deepEqual(decide(st(), done({ watermark: undefined })).persist, { lastFull: NOW });
+  });
+  it("saves nothing when there is nothing to save", () => {
+    assert.equal(decide(st(), done({ kind: "incremental", watermark: undefined })).persist, undefined);
+  });
+});
+
+describe("Schedule: auth halt", () => {
+  it("an auth error halts, drops the pending run and starts nothing", () => {
+    assert.deepEqual(decide(st({ pending: "full" }), done({ errors: [authErr], halted: "error", watermark: undefined })), { pending: null, halt: "auth" });
+  });
+  it("an auth error among other errors halts too", () => {
+    assert.equal(decide(st(), done({ errors: [netErr, authErr], halted: "error" })).halt, "auth");
+  });
+  it("a non-auth error does not halt", () => {
+    assert.equal(decide(st(), done({ errors: [netErr], halted: "error" })).halt, undefined);
+  });
+  it("no event starts a run while halted, commands included", () => {
+    for (const type of /** @type {const} */ (["load", "focus", "visible", "tick", "command"])) {
+      const d = decide(due({ authHalt: true }), { type });
+      assert.equal(d.run, undefined, type);
+      assert.equal(d.halt, undefined, type);
+    }
+  });
+  it("a halted pair keeps no pending run from a tick", () => {
+    assert.deepEqual(decide(st({ authHalt: true, running: "incremental" }), { type: "tick" }), { pending: null });
+  });
+  it("a token change ends the halt and starts a full run", () => {
+    assert.deepEqual(decide(st({ authHalt: true }), { type: "token" }), { run: "full", pending: null, halt: null });
+  });
+  it("a token change while hidden ends the halt and keeps one pending full run", () => {
+    assert.deepEqual(decide(st({ authHalt: true, visible: false }), { type: "token" }), { pending: "full", halt: null });
+  });
+  it("a token change without a halt runs a full run and clears no halt", () => {
+    assert.deepEqual(decide(st(), { type: "token" }), { run: "full", pending: null });
+  });
+  it("the finished report of a halted pair still saves nothing", () => {
+    assert.equal(decide(st({ authHalt: true }), done({ errors: [authErr] })).persist, undefined);
+  });
+});
+
+describe("Schedule: inactive pairs", () => {
+  it("automatic events start nothing", () => {
+    for (const type of /** @type {const} */ (["load", "focus", "visible", "tick"])) {
+      assert.equal(decide(due({ active: false }), { type }).run, undefined, type);
+    }
+  });
+  it("an inactive pair keeps no pending run from an automatic event", () => {
+    assert.deepEqual(decide(st({ active: false, running: "full" }), { type: "tick" }), { pending: null });
+    assert.deepEqual(decide(st({ active: false, visible: false }), { type: "load" }), { pending: null });
+  });
+  it("a command runs", () => {
+    assert.equal(decide(st({ active: false }), { type: "command" }).run, "full");
+  });
+  it("a token change starts nothing", () => {
+    assert.equal(decide(st({ active: false }), { type: "token" }).run, undefined);
+  });
+});
+
+describe("Schedule: purity", () => {
+  it("does not change its input", () => {
+    const state = Object.freeze(st({ pending: "incremental", running: "full" }));
+    const event = Object.freeze({ type: "tick" });
+    assert.doesNotThrow(() => decide(state, /** @type {any} */ (event)));
+    const fin = Object.freeze(done({ errors: [authErr] }));
+    assert.doesNotThrow(() => decide(state, /** @type {any} */ (fin)));
+  });
+});

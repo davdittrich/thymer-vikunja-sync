@@ -1,0 +1,13 @@
+{
+	"id": "davdittrich.vikunja-sync",
+	"name": "Vikunja Sync",
+	"author": "davdittrich",
+	"version": "0.1.0",
+	"type": "global",
+	"description": "Two-way sync of Thymer tasks with a Vikunja project. No duplicates, no lost tasks.",
+	"homepage": "https://github.com/davdittrich/thymer-vikunja-sync",
+	"files": {
+		"config": "plugin.json",
+		"js": "dist/plugin.js"
+	}
+}
