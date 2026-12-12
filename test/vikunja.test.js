@@ -66,7 +66,7 @@ function fakeServer(o = {}) {
     const { labels: ls, parent, ...rest } = over;
     const t = { id: nextId++, project_id: projectId, ...defaults(), labels: null, related_tasks: {}, updated: "", ...rest };
     if (ls?.length) t.labels = ls.map((/** @type {string} */ x) => label(x));
-    if (parent) t.related_tasks = { parenttask: [{ id: parent }] };
+    if (parent) t.related_tasks = { parenttask: [{ id: parent, project_id: tasks.get(parent)?.project_id ?? projectId }] };
     bump(t);
     tasks.set(t.id, t);
     return t;
@@ -108,7 +108,7 @@ function fakeServer(o = {}) {
     if (method === "GET" && path === "/labels") {
       const all = [...labels.values()];
       const page = Number(e.search.get("page") ?? 1);
-      return json(all.slice((page - 1) * 50, page * 50), 200, { "x-pagination-total-pages": String(Math.max(1, Math.ceil(all.length / 50))) });
+      return json(all.slice((page - 1) * pageSize, page * pageSize), 200, o.noHeaders ? {} : { "x-pagination-total-pages": String(Math.max(1, Math.ceil(all.length / pageSize))) });
     }
     if (method === "PUT" && path === "/labels") return json(label(body.title), 201);
     if ((m = /^\/projects\/(\d+)\/tasks$/.exec(path)) && method === "PUT") return json(blank(Number(m[1]), body), 201);
@@ -138,7 +138,7 @@ function fakeServer(o = {}) {
     if ((m = /^\/tasks\/(\d+)\/relations$/.exec(path)) && method === "PUT") {
       const t = tasks.get(Number(m[1]));
       if (!t) return json({ message: "no" }, 404);
-      (t.related_tasks[body.relation_kind] ??= []).push({ id: body.other_task_id });
+      (t.related_tasks[body.relation_kind] ??= []).push({ id: body.other_task_id, project_id: tasks.get(body.other_task_id)?.project_id });
       bump(t);
       return json({ ok: true }, 201);
     }
@@ -1005,8 +1005,230 @@ describe("Vikunja adapter: audit fixes", () => {
   it("bj6.26: the parent is the lowest parenttask id", async () => {
     const s = fakeServer();
     const id = s.seed(1, {});
-    s.edit(id, { related_tasks: { parenttask: [{ id: 9 }, { id: 5 }, { id: 7 }] } });
+    s.edit(id, { related_tasks: { parenttask: [{ id: 9, project_id: 1 }, { id: 5, project_id: 1 }, { id: 7, project_id: 1 }] } });
     eq((await make(s).remote.get(id)).task.parent, 5);
+  });
+
+  it("bj6.50: only parents in the sync pair count; an unpaired parenttask is neither read nor deleted", async () => {
+    const s = fakeServer();
+    const p5 = s.seed(1, {});
+    const other = s.seed(2, {});
+    const id = s.seed(1, {});
+    s.edit(id, { related_tasks: { parenttask: [{ id: other, project_id: 2 }] } });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    eq(r.task.parent, null);
+    s.log.length = 0;
+    eq(await remote.update(id, { parent: p5 }, r.task), "done");
+    deep(s.calls("DELETE", /relations/), []);
+    deep(s.raw(id).related_tasks.parenttask, [{ id: other, project_id: 2 }, { id: p5, project_id: 1 }]);
+    const r2 = await remote.get(id);
+    eq(r2.task.parent, p5);
+    s.log.length = 0;
+    await remote.update(id, { parent: null }, r2.task);
+    deep(s.calls("DELETE", /relations/).map((e) => e.path), [`/tasks/${id}/relations/parenttask/${p5}`]);
+    deep(s.raw(id).related_tasks.parenttask, [{ id: other, project_id: 2 }]);
+  });
+
+  it("bj6.50: two paired parents are both read, the new parent replaces both, null removes both, an existing one is not added again", async () => {
+    const s = fakeServer();
+    const [a, b, c] = [s.seed(1, {}), s.seed(1, {}), s.seed(1, {})];
+    const id = s.seed(1, {});
+    s.edit(id, { related_tasks: { parenttask: [{ id: b, project_id: 1 }, { id: a, project_id: 1 }] } });
+    const { remote } = make(s);
+    let r = await remote.get(id);
+    eq(r.task.parent, a);
+    s.log.length = 0;
+    await remote.update(id, { parent: b }, r.task);
+    deep(s.calls("DELETE", /relations/).map((e) => e.path), [`/tasks/${id}/relations/parenttask/${a}`]);
+    eq(s.calls("PUT", /relations/).length, 0);
+    deep(s.raw(id).related_tasks.parenttask, [{ id: b, project_id: 1 }]);
+    s.edit(id, { related_tasks: { parenttask: [{ id: b, project_id: 1 }, { id: a, project_id: 1 }] } });
+    r = await remote.get(id);
+    s.log.length = 0;
+    await remote.update(id, { parent: null }, r.task);
+    deep(s.calls("DELETE", /relations/).map((e) => e.path).sort(), [`/tasks/${id}/relations/parenttask/${a}`, `/tasks/${id}/relations/parenttask/${b}`]);
+    eq(s.raw(id).related_tasks.parenttask, undefined);
+    r = await remote.get(id);
+    s.log.length = 0;
+    await remote.update(id, { parent: c }, r.task);
+    deep(s.calls("DELETE", /relations/), []);
+    deep(s.calls("PUT", /relations/).map((e) => e.body.other_task_id), [c]);
+  });
+
+  it("bj6.50: a relation entry without project_id counts as in the pair (fail open)", async () => {
+    const s = fakeServer();
+    const [a, b] = [s.seed(1, {}), s.seed(1, {})];
+    const id = s.seed(1, {});
+    s.edit(id, { related_tasks: { parenttask: [{ id: a }] } });
+    const { remote } = make(s);
+    const r = await remote.get(id);
+    eq(r.task.parent, a);
+    s.log.length = 0;
+    await remote.update(id, { parent: b }, r.task);
+    deep(s.calls("DELETE", /relations/).map((e) => e.path), [`/tasks/${id}/relations/parenttask/${a}`]);
+    deep(s.calls("PUT", /relations/).map((e) => e.body.other_task_id), [b]);
+  });
+
+  it("bj6.51: a token followed by empty paragraphs or breaks is read and removed by park and update(null)", async () => {
+    for (const tail of ["</p><p></p>", "<br></p>", "</p><br>", "</p><p> </p><br/><p></p>"]) {
+      const s = fakeServer();
+      const id = s.seed(1, { description: `<p>hi</p><p>[thymer:G1]${tail}` });
+      const { remote } = make(s);
+      const r = await remote.get(id);
+      eq(r.markerGuid, "G1", tail);
+      eq(r.task.description, "hi", tail);
+      await remote.update(id, {}, r.task, null);
+      eq(s.raw(id).description, "<p>hi</p>", tail);
+      s.edit(id, { description: `<p>hi</p><p>[thymer:G1]${tail}` });
+      await remote.park(id, "deleted");
+      eq(s.raw(id).description, "<p>hi</p>", tail);
+    }
+  });
+
+  it("bj6.56: a description whose last line reads like a token round-trips and takes a real marker after it", async () => {
+    for (const description of ["see\n[thymer:note]", "[thymer:x]", "a [thymer:y] b\n[thymer:z]"]) {
+      const s = fakeServer();
+      const { remote } = make(s);
+      const id = await remote.create(1, task({ title: "n", description }), null);
+      const r = await remote.get(id);
+      eq(r.markerGuid, null, description);
+      eq(r.task.description, description.trim(), description);
+      eq(await remote.update(id, {}, r.task, "G1"), "done", description);
+      assert.ok(!/\[thymer:(?!G1)/.test(String(s.raw(id).description)), "user text never looks like a marker on the server");
+      const after = await remote.get(id);
+      eq(after.markerGuid, "G1", description);
+      eq(after.task.description, description.trim(), description);
+      eq(await remote.update(id, { description: `${description}\n[thymer:q]` }, after.task), "done");
+      const last = await remote.get(id);
+      eq(last.markerGuid, "G1");
+      eq(last.task.description, `${description}\n[thymer:q]`.trim());
+    }
+  });
+
+  it("bj6.89: a token that does not start a block is text, a token that starts one is a marker", async () => {
+    for (const description of ["<p>see [thymer:abc]</p>", "see [thymer:abc]", "<p>a [thymer:y] b</p>", "a [thymer:y] b", "<p>a [thymer:y]</p>", "<p>a &#91;thymer:y]</p>"]) {
+      const s = fakeServer();
+      const id = s.seed(1, { description });
+      const r = await make(s).remote.get(id);
+      eq(r.markerGuid, null, description);
+      eq(r.task.description, htmlToText(description), description);
+    }
+    // a user paragraph that is exactly a token, as the writer escapes it, round-trips
+    const s = fakeServer();
+    const { remote } = make(s);
+    const id = await remote.create(1, task({ title: "n", description: "[thymer:x]" }), null);
+    const r = await remote.get(id);
+    eq(r.markerGuid, null);
+    eq(r.task.description, "[thymer:x]");
+    for (const [description, guid] of [["<p>hi</p><p>[thymer:G1]</p>", "G1"], ["<p>hi</p><p>[thymer:G1]</p><p></p>", "G1"], ["<p>hi</p><p> [thymer:G1]</p>", "G1"], ["<p>hi<br>[thymer:G1]</p>", "G1"], ["hi<br/>[thymer:G1]", "G1"], ["[thymer:G1]", "G1"]]) {
+      const t = s.seed(1, { description });
+      const m = await remote.get(t);
+      eq(m.markerGuid, guid, description);
+      eq(m.task.description, description === "[thymer:G1]" ? "" : "hi", description);
+    }
+  });
+
+  it("bj6.57: a list answer that is no array is a typed server error, null is an empty list", async () => {
+    /** @param {unknown} e @param {RegExp} path */
+    const server = (e, path) => (/** @type {Entry} */ x) => (x.method === "GET" && path.test(x.path) ? json(e) : undefined);
+    const typed = (/** @type {any} */ e) => e.class === "server" && /not a list/.test(e.message);
+    for (const bad of [{}, { items: [] }, "x", 7]) {
+      let s = fakeServer({ onRequest: server(bad, /^\/projects$/) });
+      await assert.rejects(make(s).remote.projects(), typed, JSON.stringify(bad));
+      s = fakeServer({ onRequest: server(bad, /^\/tasks$/) });
+      await assert.rejects(make(s).remote.list(1), typed, JSON.stringify(bad));
+      await assert.rejects(make(s).remote.list(1, { since: fmt(1_800_000_000) }), typed, JSON.stringify(bad));
+      s = fakeServer({ onRequest: server(bad, /^\/labels$/) });
+      await assert.rejects(make(s).remote.create(1, task({ labels: ["x"] }), null), typed, JSON.stringify(bad));
+    }
+    const s = fakeServer({ onRequest: server(null, /^\/(projects|tasks)$/) });
+    deep(await make(s).remote.projects(), []);
+    deep((await make(s).remote.list(1)).tasks, []);
+    deep((await make(s).remote.list(1, { since: fmt(1_800_000_000) })).tasks, []);
+  });
+
+  it("bj6.52: a server page of 20 with no total-pages header still lists everything", async () => {
+    const projects = Array.from({ length: 35 }, (_, i) => ({ id: i + 1, title: `p${i + 1}` }));
+    const onRequest = (/** @type {Entry} */ e) => (e.method === "GET" && e.path === "/projects" ? json(projects.slice((Number(e.search.get("page") ?? 1) - 1) * 20, Number(e.search.get("page") ?? 1) * 20)) : undefined);
+    const s = fakeServer({ pageSize: 20, noHeaders: true, onRequest });
+    seedMany(35, 1, s);
+    const titles = Array.from({ length: 35 }, (_, i) => `l${i}`);
+    s.seed(2, { labels: titles });
+    const { remote } = make(s);
+    eq((await remote.projects()).length, 35);
+    const all = await remote.list(1);
+    eq(all.tasks.length, 35);
+    eq(all.onePage, false);
+    eq((await remote.list(1, { since: fmt(1_700_000_000) })).tasks.length, 35);
+    s.log.length = 0;
+    await remote.create(1, task({ labels: [titles[34] ?? ""] }), null);
+    eq(s.calls("PUT", /^\/labels$/).length, 0);
+    eq(s.labelCount(), 35);
+  });
+
+  it("bj6.52: with the header present a short page is the last page, no extra request", async () => {
+    const s = fakeServer({ pageSize: 20 });
+    seedMany(5, 1, s);
+    s.log.length = 0;
+    const r = await make(s).remote.list(1);
+    eq(r.tasks.length, 5);
+    eq(r.onePage, true);
+    eq(s.calls("GET", /^\/tasks$/).length, 1);
+    s.log.length = 0;
+    eq((await make(s).remote.list(1, { since: fmt(1_700_000_000) })).tasks.length, 5);
+    eq(s.calls("GET", /^\/tasks$/).length, 1);
+  });
+
+  it("bj6.90: no total-pages header and a server that rejects the composite filter: a short incremental page ends the listing", async () => {
+    const s = fakeServer({ noHeaders: true, composite: false });
+    seedMany(3, 1, s);
+    s.log.length = 0;
+    const r = await make(s).remote.list(1, { since: fmt(1_700_000_000) });
+    eq(r.tasks.length, 3);
+    eq(r.needsFull, false);
+    // HEAD sent 1 (count >= PAGE ended it); bj6.52 needs the next page (the server may clamp per_page): page, rejected composite, repeat; no full listing follows
+    eq(s.calls("GET", /^\/tasks$/).length, 3);
+  });
+
+  it("bj6.88: a task, create or label answer that is no object with an id is a typed server error", async () => {
+    const typed = (/** @type {any} */ e) => e.class === "server" && typeof e.message === "string" && /not a /.test(e.message);
+    /** @param {string} method @param {RegExp} path @param {unknown} body */
+    const answer = (method, path, body) => (/** @type {Entry} */ x) => (x.method === method && path.test(x.path) ? json(body) : undefined);
+    for (const bad of [{}, null, "s", [], { id: "7" }]) {
+      const label = JSON.stringify(bad);
+      let s = fakeServer({ onRequest: answer("GET", /^\/tasks\/1$/, bad) });
+      const id = s.seed(1, { title: "a" });
+      await assert.rejects(make(s).remote.get(id), typed, `get ${label}`);
+      await assert.rejects(make(s).remote.update(id, { title: "b" }, task({ title: "a" })), typed, `update ${label}`);
+      await assert.rejects(make(s).remote.park(id, "deleted"), typed, `park ${label}`);
+      await assert.rejects(make(s).remote.locate(1, id), typed, `locate ${label}`);
+      s = fakeServer({ onRequest: answer("PUT", /^\/projects\/1\/tasks$/, bad) });
+      await assert.rejects(make(s).remote.create(1, task({ title: "n" }), null), typed, `create ${label}`);
+      s = fakeServer({ onRequest: answer("PUT", /^\/labels$/, bad) });
+      await assert.rejects(make(s).remote.create(1, task({ title: "n", labels: ["x"] }), null), typed, `labelId ${label}`);
+    }
+  });
+
+  it("bj6.51: hostile tails after a token are read and rewritten in linear time", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const hostile = ["<p>[thymer:a]" + "<p></p>".repeat(23000), "<p>[thymer:a]" + "<br>".repeat(40000), "[thymer:a]</p>".repeat(11000), "<p>[thymer:a]</p>" + " ".repeat(160000) + "x", "<p>[thymer:x]</p>".repeat(9000), "<p>&#91;thymer:x]</p>".repeat(7000), "<p>[thymer:x</p>".repeat(10000), "<p>" + " ".repeat(160000) + "x", "<br> ".repeat(30000) + "[thymer:a", "a [thymer:a]".repeat(13000), "<p>".repeat(50000) + "[thymer:a]x"];
+    for (const description of hostile) {
+      const id = s.seed(1, { description });
+      let ms = performance.now();
+      const r = await remote.get(id);
+      ms = performance.now() - ms;
+      assert.ok(ms < LIMIT_MS, `get took ${ms} ms on ${description.slice(0, 16)}...`);
+      ms = performance.now();
+      await remote.update(id, {}, r.task, "G");
+      ms = performance.now() - ms;
+      assert.ok(ms < LIMIT_MS, `update took ${ms} ms on ${description.slice(0, 16)}...`);
+      ms = performance.now();
+      await remote.park(id, "deleted");
+      ms = performance.now() - ms;
+      assert.ok(ms < LIMIT_MS, `park took ${ms} ms on ${description.slice(0, 16)}...`);
+    }
   });
 });
 
