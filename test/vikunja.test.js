@@ -272,6 +272,11 @@ describe("Vikunja adapter: check", () => {
     });
   }
 
+  it("G6: the auth fix names every token permission group the sync uses (bj6.8)", async () => {
+    const c = await make(fakeServer({ onRequest: statusOn("/projects", 401) })).remote.check();
+    for (const group of ["projects", "tasks", "labels", "tasks_labels", "tasks_relations"]) assert.match(c.fix ?? "", new RegExp(`\\b${group}\\b`));
+  });
+
   it("G6: a 404 on /info is missing", async () => {
     const s = fakeServer({ onRequest: statusOn("/info", 404) });
     eq((await make(s).remote.check()).result, "missing");

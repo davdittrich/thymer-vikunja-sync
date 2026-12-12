@@ -1542,7 +1542,7 @@ var plugins = (() => {
     ["title", "done", "due", "start", "labels", "description", "parent"]
   );
   var FIX = {
-    auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with access to tasks, projects and labels, and enter it again.",
+    auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete.",
     rate: "The server asked the plugin to slow down. Wait a minute, then try again.",
     server: "The server answered with an error. Check the Vikunja server log, then try again.",
     missing: "A required endpoint was not found. Check that the address is the Vikunja root (the part before /api/v1) and that Vikunja is up to date."

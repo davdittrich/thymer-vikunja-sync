@@ -1469,7 +1469,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     from file 13 and the scheduling rules from file 23. Every goal has at
     least one test.
 *   **Live run**: after step 1's report, with the VS-Test fixtures and an API
-    token limited to tasks, projects and labels: run
+    token with the permissions listed in the README ("The API token"): run
     [CUJ 1](#cuj-1-pair-and-first-sync) to
     [CUJ 6](#cuj-6-a-server-that-blocks-the-plugin) in order, each "Then" as
     its pass criterion; then "Audit" shows zero double claims and zero

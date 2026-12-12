@@ -50,8 +50,11 @@ do not retry until you say so.
 
 ## Step 0: Prepare (you)
 
-1. In Vikunja, create a **new** API token with access to **tasks**, **projects**
-   and **labels** only. Name it `thymer-live-run`.
+1. In Vikunja, create a **new** API token with the permissions in the table
+   under "The API token" in `README.md`. Name it `thymer-live-run`. The
+   diagnostics plugin needs more: `tasks_labels`: create, `labels`: delete and
+   `projects`: create, update, delete. Tick those too. See
+   `diagnostics/README.md`.
 2. Put it in `.env` as `VIKUNJA_TOKEN` (replace the old value). Keep
    `VIKUNJA_URL`. Do not paste the token into the chat.
 3. Tell Claude that the token is in place.

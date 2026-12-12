@@ -43,9 +43,20 @@ the command palette. Click the status bar item to open the settings.
 
 ## The API token
 
-In Vikunja, open Settings, then API tokens. Make a token that has access to
-**tasks**, **projects** and **labels**, and nothing else. Revoke it when you
-stop using the plugin.
+In Vikunja, open Settings, then API tokens. Make a token that has these
+permissions, and nothing else. A token with only the groups **tasks**,
+**projects** and **labels** is not enough: the server rejects label and
+parent-child writes with status 401.
+
+| Group | Permissions |
+| --- | --- |
+| `projects` | read all |
+| `tasks` | read all, read one, create, update, delete |
+| `labels` | read all, create |
+| `tasks_labels` | update bulk |
+| `tasks_relations` | create, delete |
+
+Revoke the token when you stop using the plugin.
 
 ## Settings
 

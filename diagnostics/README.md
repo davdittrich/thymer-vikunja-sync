@@ -10,8 +10,10 @@ anything.
 * Use a test collection in Thymer. Never use a collection with real data.
 * Use a test project in Vikunja. The plugin creates its own projects
   (`VS-Diag-S`, `VS-Diag-A`, `VS-Diag-B`, `VS-Test`) and labels.
-* Make a Vikunja API token limited to tasks, projects and labels. Revoke it
-  when you finish.
+* Make a Vikunja API token with the permissions in the table under "The API
+  token" in the main `README.md`, plus `tasks_labels`: create,
+  `labels`: delete and `projects`: create, update, delete (the plugin makes its
+  own projects, labels fixture tasks one by one, and cleans up). Revoke it when you finish.
 * The Vikunja address must start with `https://`. Plain `http://` works only
   for `localhost`, `127.0.0.1` or `[::1]`.
 
