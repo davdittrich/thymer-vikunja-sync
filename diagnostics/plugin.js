@@ -1070,6 +1070,8 @@ class Plugin extends AppPlugin {
 					body === undefined ? {} : { "Content-Type": "application/json" }
 				),
 				body: body === undefined ? undefined : JSON.stringify(body),
+				redirect: "error", // the token must not follow a redirect to another host
+				signal: AbortSignal.timeout(20_000),
 			});
 			let json = null;
 			try {
@@ -1224,20 +1226,26 @@ class Plugin extends AppPlugin {
 		const st = await this.readStateFromRecord();
 		const ctx = this.ctx();
 		const left = [];
+		const stuck = new Set();
 		for (const o of st.objects.slice().reverse()) {
 			const c = CLEANERS[o.kind];
 			if (!c) {
 				left.push(o.kind + " " + o.id + " (no cleaner)");
+				stuck.add(o);
 				continue;
 			}
 			try {
 				await c.del(ctx, o);
-				if (await c.exists(ctx, o)) left.push(o.kind + " " + o.id + " (lookup still finds it)");
+				if (await c.exists(ctx, o)) {
+					left.push(o.kind + " " + o.id + " (lookup still finds it)");
+					stuck.add(o);
+				}
 			} catch (e) {
 				left.push(o.kind + " " + o.id + " (" + (e && e.message ? e.message : e) + ")");
+				stuck.add(o);
 			}
 		}
-		st.objects = left.length ? st.objects.filter((o) => left.some((l) => l.startsWith(o.kind + " " + o.id))) : [];
+		st.objects = st.objects.filter((o) => stuck.has(o));
 		if (!left.length) st.phase = "cleaned";
 		// A project that is gone must be forgotten, even after a partial clean up, or the next ensureProject returns a dead id (bj6.9, bj6.18).
 		const alive = new Set(st.objects.filter((o) => o.kind === "vikunja-project").map((o) => o.id));

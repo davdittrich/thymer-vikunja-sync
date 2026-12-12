@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "node dev.js",
     "build": "node dev.js --once",
-    "test": "node --test test/",
+    "test": "node --test test/ scripts/test-diagnostics-budget.mjs",
     "check": "tsc -p jsconfig.json --noEmit"
   },
   "devDependencies": {

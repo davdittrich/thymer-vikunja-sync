@@ -3,10 +3,11 @@ import fs from "node:fs";
 import assert from "node:assert/strict";
 const src = fs.readFileSync(new URL("../diagnostics/plugin.js", import.meta.url), "utf8");
 let fetchCalls = 0;
+let lastInit;
 const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch",
   src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS };")(
   class AppPlugin {}, { userAgent: "test" }, { origin: "test" }, { getItem: () => null, setItem() {} },
-  async () => { fetchCalls++; return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; });
+  async (_url, init) => { fetchCalls++; lastInit = init; return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; });
 const L = load();
 const plugin = (custom) => { const p = new L.Plugin(); p.getConfiguration = () => ({ custom }); p.writeLine = async () => {}; return p; };
 
@@ -37,6 +38,23 @@ assert.ok(vk.every((q) => L.BUDGET[q] > 0), "every Vikunja probe has a budget");
   fetchCalls = 0;
   await assert.rejects(() => p.start(), /Refused: this needs up to \d+ Vikunja requests/);
   assert.equal(fetchCalls, 0);
+}
+// 5b. vk never follows a redirect (the token must not leave the configured address) and has a timeout
+{
+  const p = plugin({ baseUrl: "https://example.org", token: "[REDACTED:API key param]", maxRequests: 10 });
+  await p.vk("GET", "/x");
+  assert.equal(lastInit.redirect, "error");
+  assert.ok(lastInit.signal, "fetch gets an abort signal");
+}
+// 5c. cleanUp keeps exactly the objects that failed: 'vikunja-task 12' failing must not keep deleted 'vikunja-task 1'
+{
+  const p = plugin({ baseUrl: "https://example.org", token: "[REDACTED:API key param]", maxRequests: 10 });
+  let saved;
+  p.readStateFromRecord = async () => ({ phase: "x", step: 0, results: {}, notes: {}, objects: [{ kind: "vikunja-task", id: 1 }, { kind: "vikunja-task", id: 12 }] });
+  p.saveState = async (st) => { saved = st; };
+  p.vk = async (method, path) => ({ status: method === "GET" && path.endsWith("/12") ? 200 : method === "GET" ? 404 : 204, ok: true, json: null });
+  await p.cleanUp();
+  assert.deepEqual(saved.objects.map((o) => o.id), [12]);
 }
 // 6. the bulk call stays off unless approved
 assert.match(src, /BULK_APPROVED = ctx\.inputs\.allowBulk === true/);
