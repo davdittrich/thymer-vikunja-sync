@@ -307,7 +307,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       } catch (e) {
         if (!isRemoteError(e)) throw e;
         const fix = e.class === "network"
-          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (service.cors.enable and service.cors.origins).`
+          ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (cors.enable and cors.origins, or VIKUNJA_CORS_ENABLE and VIKUNJA_CORS_ORIGINS).`
           : FIX[e.class];
         return out(e.class, fix);
       }

@@ -1766,7 +1766,7 @@ var plugins = (() => {
           return { ...out("ok"), ...typeof v === "string" ? { version: v } : {}, ...older ? { warning: `Vikunja ${v} is older than ${TESTED_VERSION}, the newest version this plugin was tested with.` } : {} };
         } catch (e) {
           if (!isRemoteError(e)) throw e;
-          const fix = e.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (service.cors.enable and service.cors.origins).` : FIX[e.class];
+          const fix = e.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin ${origin} in Vikunja's CORS setting (cors.enable and cors.origins, or VIKUNJA_CORS_ENABLE and VIKUNJA_CORS_ORIGINS).` : FIX[e.class];
           return out(e.class, fix);
         }
       },

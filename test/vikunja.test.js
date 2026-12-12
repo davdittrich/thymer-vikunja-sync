@@ -284,6 +284,9 @@ describe("Vikunja adapter: check", () => {
     eq(c.result, "network");
     assert.ok(c.fix?.includes(ORIGIN));
     assert.match(c.fix ?? "", /CORS/);
+    // Vikunja's keys are cors.enable and cors.origins (VIKUNJA_CORS_*), not service.cors.*.
+    assert.match(c.fix ?? "", /cors\.enable/);
+    assert.doesNotMatch(c.fix ?? "", /service\.cors/);
     eq(s.log.length, 1);
   });
 
