@@ -872,7 +872,9 @@ async function run(pair, deps, opts, rep) {
     };
     const drop = () => store.dropLog(pair, "tombstone", row.id);
     /** Both sides are gone: a fresh line from the survivor, then its task. The tombstone goes once the line exists, so a
-     * retry finds the line as new and creates the task by its marker, never a second pair (bj6.141). */
+     * retry finds the line as new and creates the task by its marker, never a second pair (bj6.141).
+     * shortcut: a create that applies but throws, or a failed tombstone drop, leaves a second line and task on retry
+     * (bj6.186; visible, nothing lost). Dropping the tombstone first would lose the restore instead. Rework if seen live. */
     const recreate = async () => {
       const { pg, t } = nest(sv);
       const guid = await store.create(pair, t, null, pg, e.recordGuid);
