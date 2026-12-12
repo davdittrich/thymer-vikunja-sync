@@ -6,7 +6,7 @@
 
 import { audit, newCache, sync } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
-import { createTaskStore, findRole } from "./src/thymer.js";
+import { adoptable, createTaskStore, findRole } from "./src/thymer.js";
 import { createRemote } from "./src/vikunja.js";
 
 /**
@@ -359,11 +359,17 @@ export class Plugin extends AppPlugin {
   async activate() {
     const pair = this.pairsFor().find((p) => !p.active);
     if (!pair) return this.show("Every pair is already active.");
-    // The adapter can create the target record, not adopt an existing one (see the task report).
     if (!(await this.store.roles(pair)).target.length) {
-      const name = `Vikunja: project ${pair.projectId}`;
-      if (!(await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create"))) return;
-      await this.store.ensureRecords(pair, { createTarget: name });
+      // The record open in the active panel can become the target; otherwise a new one is created.
+      const open = this.ui.getActivePanel()?.getActiveRecord()?.guid; // unverified SDK call: getActivePanel().getActiveRecord()
+      const openName = open ? await adoptable(this.data, pair, open) : null;
+      if (open && openName !== null && (await this.ask("Activate pair", `Use the open record "${openName}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it"))) {
+        await this.store.ensureRecords(pair, { adoptTarget: open });
+      } else {
+        const name = `Vikunja: project ${pair.projectId}`;
+        if (!(await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create"))) return;
+        await this.store.ensureRecords(pair, { createTarget: name });
+      }
     }
     let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
     const again = (/** @type {Report | null} */ x) => !!x && !x.errors.length && (x.halted === "plan-changed" || (x.mode === "dry" && !x.halted));

@@ -50,7 +50,7 @@
  *   readLog(pair: Pair, kind: LogKind): Promise<LogRow[]>,
  *   dropLog(pair: Pair, kind: LogKind, id: string): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
- *   ensureRecords(pair: Pair, opts?: { createTarget?: string }): Promise<Roles>,
+ *   ensureRecords(pair: Pair, opts?: { createTarget?: string, adoptTarget?: string }): Promise<Roles>,
  * }} TaskStore
  *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
  *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer

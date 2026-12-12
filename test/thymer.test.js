@@ -8,7 +8,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { createTaskStore, findRole } from "../src/thymer.js";
+import { adoptable, createTaskStore, findRole } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
 
 /**
@@ -709,6 +709,51 @@ describe("Thymer adapter: records, locate, lease", () => {
     const none = await world({ noTarget: true });
     none.t.inject("createRecord", null);
     await assert.rejects(none.store.ensureRecords(none.pair, { createTarget: "x" }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords");
+  });
+
+  it("adoptTarget makes an existing record of the collection the target and keeps its lines", async () => {
+    const w = await world({ noTarget: true });
+    const rec = w.t.addRecord("C1", "Inbox");
+    const mine = w.t.addLine(rec, { segments: [tx("keep me")] });
+    const count = async () => (await (await w.t.data.getAllCollections())[0]?.getAllRecords())?.length;
+    const before = await count();
+    const r = await w.store.ensureRecords(w.pair, { adoptTarget: rec });
+    assert.deepEqual(r.target, [rec]);
+    assert.equal(await count(), before, "no record is created for the target");
+    assert.equal((await row({ ...w, target: rec }, mine)).task.title, "keep me");
+    assert.deepEqual(await w.store.roles(w.pair), r);
+  });
+
+  it("adoptTarget refuses a record that is not free, and writes nothing", async () => {
+    const w = await world({ noTarget: true });
+    const other = w.t.addRecord("C2");
+    const foreign = w.t.addRecord("C1");
+    w.t.claim(foreign, "target", 99);
+    w.t.reset();
+    for (const guid of [other, foreign, w.conflicts, "no-such-record"]) {
+      await assert.rejects(w.store.ensureRecords(w.pair, { adoptTarget: guid }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords", guid);
+    }
+    assert.deepEqual(w.t.calls, []);
+    assert.deepEqual((await w.store.roles(w.pair)).target, []);
+  });
+
+  it("adoptTarget does nothing when the pair already has a target record", async () => {
+    const w = await world();
+    const rec = w.t.addRecord("C1");
+    w.t.reset();
+    const r = await w.store.ensureRecords(w.pair, { adoptTarget: rec });
+    assert.deepEqual(r.target, [w.target]);
+    assert.deepEqual(w.t.calls, []);
+  });
+
+  it("adoptable names a free record of the pair's collection, and nothing else", async () => {
+    const w = await world();
+    const data = /** @type {any} */ (w.t.data);
+    const free = w.t.addRecord("C1", "Inbox");
+    assert.equal(await adoptable(data, w.pair, free), "Inbox");
+    assert.equal(await adoptable(data, w.pair, w.conflicts), null);
+    assert.equal(await adoptable(data, w.pair, w.t.addRecord("C2")), null);
+    assert.equal(await adoptable(data, w.pair, "no-such-record"), null);
   });
 
   it("locate: in-scope, elsewhere (other collection, log record) and gone", async () => {

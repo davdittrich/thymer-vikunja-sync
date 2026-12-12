@@ -1246,6 +1246,7 @@ var plugins = (() => {
   var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
   var rolesOf = /* @__PURE__ */ __name((all, pair) => ({ target: claims(all, pair, "target").map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid) }), "rolesOf");
   var inScope = /* @__PURE__ */ __name((s) => !s.claim || s.claim.role === "target", "inScope");
+  var freeRecord = /* @__PURE__ */ __name((all, guid) => all.find((s) => s.rec.guid === guid && !s.claim), "freeRecord");
   var asSegs = /* @__PURE__ */ __name((s) => (
     /** @type {PluginLineItemSegment[]} */
     /** @type {unknown} */
@@ -1484,15 +1485,23 @@ var plugins = (() => {
         },
         async ensureRecords(pair, opts = {}) {
           const col = await collection(pair);
-          const have = rolesOf(await scanPair(pair), pair);
+          const all = await scanPair(pair);
+          const have = rolesOf(all, pair);
           for (const role of ROLES) {
-            if (have[role].length || role === "target" && !opts.createTarget) continue;
-            const guid = col.createRecord(role === "target" ? (
-              /** @type {string} */
-              opts.createTarget
-            ) : `Vikunja sync: ${role}`);
-            const rec = guid ? data.getRecord(guid) : null;
-            if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
+            const adopt = role === "target" ? opts.adoptTarget : void 0;
+            if (have[role].length || role === "target" && !opts.createTarget && !adopt) continue;
+            let rec;
+            if (adopt) {
+              rec = freeRecord(all, adopt)?.rec;
+              if (!rec) throw storeError("ensureRecords", `record ${adopt} is not a free record of the collection`);
+            } else {
+              const guid = col.createRecord(role === "target" ? (
+                /** @type {string} */
+                opts.createTarget
+              ) : `Vikunja sync: ${role}`);
+              rec = guid ? data.getRecord(guid) : null;
+              if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
+            }
             ok("ensureRecords", [await put2(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
           }
           return rolesOf(await scanPair(pair), pair);
@@ -1509,6 +1518,10 @@ var plugins = (() => {
     );
   }
   __name(createTaskStore, "createTaskStore");
+  async function adoptable(data, pair, guid) {
+    return freeRecord(await scan(data, pair), guid)?.rec.getName() ?? null;
+  }
+  __name(adoptable, "adoptable");
   async function findRole(data, pair, kind) {
     return rolesOf(await scan(data, pair), pair)[kind][0] ?? null;
   }
@@ -2225,9 +2238,15 @@ ${list}`, "Confirm")) await this.syncNow(pair, true);
       const pair = this.pairsFor().find((p) => !p.active);
       if (!pair) return this.show("Every pair is already active.");
       if (!(await this.store.roles(pair)).target.length) {
-        const name = `Vikunja: project ${pair.projectId}`;
-        if (!await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create")) return;
-        await this.store.ensureRecords(pair, { createTarget: name });
+        const open = this.ui.getActivePanel()?.getActiveRecord()?.guid;
+        const openName = open ? await adoptable(this.data, pair, open) : null;
+        if (open && openName !== null && await this.ask("Activate pair", `Use the open record "${openName}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
+          await this.store.ensureRecords(pair, { adoptTarget: open });
+        } else {
+          const name = `Vikunja: project ${pair.projectId}`;
+          if (!await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create")) return;
+          await this.store.ensureRecords(pair, { createTarget: name });
+        }
       }
       let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
       const again = /* @__PURE__ */ __name((x) => !!x && !x.errors.length && (x.halted === "plan-changed" || x.mode === "dry" && !x.halted), "again");

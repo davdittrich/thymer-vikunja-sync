@@ -250,6 +250,8 @@ const claims = (all, pair, role) => all.filter((s) => s.claim?.role === role && 
 const rolesOf = (all, pair) => ({ target: claims(all, pair, "target").map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid) });
 /** A log record is out of scope for tasks, whoever claims it. @param {Scanned} s */
 const inScope = (s) => !s.claim || s.claim.role === "target";
+/** A record of the collection that claims no role can become the target record. @param {Scanned[]} all @param {string} guid */
+const freeRecord = (all, guid) => all.find((s) => s.rec.guid === guid && !s.claim);
 /** @param {Seg[]} s */
 const asSegs = (s) => /** @type {PluginLineItemSegment[]} */ (/** @type {unknown} */ (s));
 
@@ -480,12 +482,20 @@ export function createTaskStore(sdk) {
 
     async ensureRecords(pair, opts = {}) {
       const col = await collection(pair);
-      const have = rolesOf(await scanPair(pair), pair);
+      const all = await scanPair(pair);
+      const have = rolesOf(all, pair);
       for (const role of ROLES) {
-        if (have[role].length || (role === "target" && !opts.createTarget)) continue;
-        const guid = col.createRecord(role === "target" ? /** @type {string} */ (opts.createTarget) : `Vikunja sync: ${role}`);
-        const rec = guid ? data.getRecord(guid) : null;
-        if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
+        const adopt = role === "target" ? opts.adoptTarget : undefined;
+        if (have[role].length || (role === "target" && !opts.createTarget && !adopt)) continue;
+        let rec;
+        if (adopt) {
+          rec = freeRecord(all, adopt)?.rec;
+          if (!rec) throw storeError("ensureRecords", `record ${adopt} is not a free record of the collection`);
+        } else {
+          const guid = col.createRecord(role === "target" ? /** @type {string} */ (opts.createTarget) : `Vikunja sync: ${role}`);
+          rec = guid ? data.getRecord(guid) : null;
+          if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
+        }
         ok("ensureRecords", [await put(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
       }
       return rolesOf(await scanPair(pair), pair);
@@ -493,6 +503,14 @@ export function createTaskStore(sdk) {
   });
 
   return /** @type {TaskStore} */ (Object.fromEntries(Object.entries(store).map(([op, fn]) => [op, guarded(op, /** @type {any} */ (fn))])));
+}
+
+/**
+ * The name of a record that can be adopted as the pair's target record, or null (for `plugin.js`).
+ * @param {DataAPI} data @param {Pair} pair @param {string} guid @returns {Promise<string | null>}
+ */
+export async function adoptable(data, pair, guid) {
+  return freeRecord(await scan(data, pair), guid)?.rec.getName() ?? null;
 }
 
 /**
