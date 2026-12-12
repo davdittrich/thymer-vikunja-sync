@@ -162,7 +162,7 @@ function claimOf(lines) {
 
 /** @param {PluginLineItem} line @param {Map<string, PluginLineItem>} byGuid The nearest ancestor that is a task line. */
 function taskAncestor(line, byGuid) {
-  for (let p = line.parent_guid; p; ) {
+  for (let p = line.parent_guid, n = byGuid.size; p && n-- > 0; ) {
     const up = byGuid.get(p);
     if (!up) return null;
     if (up.getTaskStatus() !== null) return up.guid;
@@ -425,7 +425,7 @@ export function createTaskStore(sdk) {
       let move = null;
       if (parentGuid !== undefined && parentGuid !== taskAncestor(line, byGuid)) {
         const np = parentGuid === null ? null : await lineOf(data, parentGuid);
-        if (parentGuid !== null && !np) return "stale";
+        if (parentGuid !== null && (!np || np.getTaskStatus() === null)) return "stale";
         const room = np ? await np.getRecord().getLineItems(false) : lines;
         move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
       }
@@ -539,10 +539,11 @@ export function createTaskStore(sdk) {
       const { holder } = await logHolder(pair, kind);
       if (!holder) return [];
       const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
+      const kids = groupBy(holder.lines, (l) => l.parent_guid);
       return holder.lines.flatMap((l) => {
         const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
         if (!e || e.kind !== kind) return [];
-        const [local, remote] = holder.lines.filter((k) => k.parent_guid === l.guid);
+        const [local, remote] = kids.get(l.guid) ?? [];
         const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
         return [{ id: l.guid, entry: e.entry, picked }];
       });
@@ -592,12 +593,4 @@ export function createTaskStore(sdk) {
  */
 export async function adoptable(data, pair, guid) {
   return freeRecord(await scan(data, pair), guid)?.rec.getName() ?? null;
-}
-
-/**
- * The record that holds a role for the pair (lowest GUID wins), for `plugin.js`, which opens log records.
- * @param {DataAPI} data @param {Pair} pair @param {Role} kind @returns {Promise<string | null>}
- */
-export async function findRole(data, pair, kind) {
-  return rolesOf(await scan(data, pair), pair)[kind][0] ?? null;
 }

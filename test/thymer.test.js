@@ -8,7 +8,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { adoptable, createTaskStore, findRole } from "../src/thymer.js";
+import { adoptable, createTaskStore } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
 import { newCache, sync } from "../src/engine.js";
 import { fakeRemote } from "./fakes.js";
@@ -325,6 +325,21 @@ describe("Thymer adapter: reading", () => {
     assert.equal(l.find((x) => x.guid === a)?.recordGuid, w.target);
   });
 
+  it("bj6.112: a parent cycle of plain lines above a task still lists (bounded walk)", async () => {
+    const w = await world();
+    const x = w.t.addLine(w.target, { type: "text" });
+    const t = w.t.addLine(w.target, { parent: x });
+    const y = w.t.addLine(w.target, { type: "text" });
+    w.t.raw(x).parent = y;
+    w.t.raw(y).parent = x;
+    let reads = 0;
+    // runaway trap: an unbounded walk reads `type` forever; fail instead of hanging
+    for (const g of [x, y]) Object.defineProperty(w.t.raw(g), "type", { get() { if (++reads > 10000) throw new Error("unbounded walk"); return "text"; } });
+    const l = await w.store.list(w.pair);
+    assert.equal(l.find((r) => r.guid === t)?.parentGuid, null);
+    assert.ok(reads <= 10000);
+  });
+
   it("meta is parsed from the line's property; broken meta reads as none", async () => {
     const w = await world();
     const base = task({ title: "b" });
@@ -561,6 +576,23 @@ describe("Thymer adapter: update", () => {
     w.t.reset();
     await w.store.update(g, { title: "x" }, await cur(w, g));
     assert.ok(!writesTo(w, g).includes("move"), "no parent argument, no move");
+  });
+
+  it("bj6.111: a parent that lost its task status after list, or a log-record line, is stale: no move", async () => {
+    const w = await world();
+    const p = w.t.addLine(w.target);
+    const c = w.t.addLine(w.target);
+    const expect = await cur(w, c);
+    w.t.raw(p).status = null;
+    w.t.reset();
+    assert.equal(await w.store.update(c, {}, expect, p), "stale");
+    assert.equal((await row(w, c)).parentGuid, null);
+    assert.ok(!writesTo(w, c).includes("move"));
+    // history entries are text lines; conflict and tombstone entries are task lines, so the status check does not see them
+    const id = await w.store.log(w.pair, "history", { guid: "g1", vikunjaId: 3, field: "title", local: "a", remote: "b" });
+    w.t.reset();
+    assert.equal(await w.store.update(c, {}, expect, id), "stale");
+    assert.ok(!writesTo(w, c).includes("move"));
   });
 
   it("stale: a changed line, a missing line and a line that lost its task status", async () => {
@@ -807,7 +839,7 @@ describe("Thymer adapter: records, locate, lease", () => {
     assert.deepEqual((await w.store.roles(other)).target, []);
   });
 
-  it("roles lists every claim, lowest GUID first, for this project only; findRole returns the lowest", async () => {
+  it("roles lists every claim, lowest GUID first, for this project only", async () => {
     const w = await world();
     const extra = w.t.addRecord("C1");
     w.t.claim(extra, "conflicts");
@@ -815,10 +847,6 @@ describe("Thymer adapter: records, locate, lease", () => {
     w.t.claim(foreign, "conflicts", 99);
     const roles = await w.store.roles(w.pair);
     assert.deepEqual(roles.conflicts, [w.conflicts, extra].sort());
-    const data = /** @type {any} */ (w.t.data);
-    assert.equal(await findRole(data, w.pair, "conflicts"), roles.conflicts[0]);
-    assert.equal(await findRole(data, w.pair, "target"), w.target);
-    assert.equal(await findRole(data, { ...w.pair, projectId: 5 }, "target"), null);
   });
 
   it("ensureRecords with a missing record or collection is a StoreError", async () => {
@@ -942,6 +970,27 @@ describe("Thymer adapter: logs", () => {
     w.t.raw(/** @type {string} */ (local)).status = "none";
     assert.equal((await pick())?.picked, "remote");
     assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), []);
+  });
+
+  it("bj6.118: readLog groups children once: filter predicate calls stay linear in the entries", async () => {
+    const w = await world();
+    const n = 500;
+    for (let i = 0; i < n; i++) await w.store.log(w.pair, "conflict", conflict);
+    const real = Array.prototype.filter;
+    let calls = 0;
+    /** @this {any} @param {any} fn @param {any} thisArg */
+    function counted(fn, thisArg) {
+      return real.call(this, (/** @type {any[]} */ ...a) => (calls++, fn.apply(thisArg, a)));
+    }
+    Array.prototype.filter = /** @type {any} */ (counted);
+    let read;
+    try {
+      read = await w.store.readLog(w.pair, "conflict");
+    } finally {
+      Array.prototype.filter = real;
+    }
+    assert.equal(read.length, n);
+    assert.ok(calls <= 5 * n, `filter predicate calls: ${calls}`);
   });
 
   it("history lines share the conflict record and never read as conflicts; entries keep their order", async () => {
