@@ -358,7 +358,7 @@ export class Plugin extends AppPlugin {
 
   /** The first open record the pair can adopt. The settings panel is often the active one and has no record (bj6.13), so every open panel counts. @param {Pair} pair @returns {Promise<{ guid: string, name: string } | null>} */
   async openFreeRecord(pair) {
-    // unverified SDK call: getActivePanel().getActiveRecord() works live (preview run, 2026-12-12); getPanels() is typed, not yet run
+    // getActivePanel().getActiveRecord() and getPanels() both ran live (preview run of Activate pair, 2026-12-12)
     const guids = [this.ui.getActivePanel(), ...this.ui.getPanels()].map((p) => p?.getActiveRecord()?.guid);
     for (const guid of new Set(guids)) {
       const name = guid ? await adoptable(this.data, pair, guid) : null;

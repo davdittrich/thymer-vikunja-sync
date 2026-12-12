@@ -1238,10 +1238,12 @@ class Plugin extends AppPlugin {
 			}
 		}
 		st.objects = left.length ? st.objects.filter((o) => left.some((l) => l.startsWith(o.kind + " " + o.id))) : [];
-		if (!left.length) {
-			st.phase = "cleaned";
-			// The projects are gone: forget their ids, or the next ensureProject returns a dead one.
-			for (const k of Object.keys(st.notes)) if (k.startsWith("project.") || k === "fixtures") delete st.notes[k];
+		if (!left.length) st.phase = "cleaned";
+		// A project that is gone must be forgotten, even after a partial clean up, or the next ensureProject returns a dead id (bj6.9, bj6.18).
+		const alive = new Set(st.objects.filter((o) => o.kind === "vikunja-project").map((o) => o.id));
+		for (const k of Object.keys(st.notes)) {
+			if (k.startsWith("project.") && !alive.has(st.notes[k])) delete st.notes[k];
+			else if (k === "fixtures" && !alive.has(st.notes[k].project)) delete st.notes[k];
 		}
 		await this.saveState(st);
 		await this.writeLine(left.length ? "Clean up incomplete. Not deleted: " + left.join("; ") : "Clean up done: every recorded object answers not found.");
