@@ -7,17 +7,24 @@ It copies creations, edits, completions and deletions. Plugin ID:
 
 ## Status
 
-Version 0.1.0 is **not live-tested**. The unit tests pass. The plugin has not
-yet run inside Thymer against a Vikunja server.
+Version 0.1.0 ran live on 2026-12-12 against a Vikunja 2.8.0 server. The
+unit tests pass, and so did the six user journeys of the
+[live-run script](docs/live-run.md): first sync, a Thymer task reaching
+Vikunja, the same field changed on both sides, a task deleted by mistake, a
+mass deletion and a server that blocks the plugin.
 
-No platform is verified yet. The plain `fetch` test (Q1 in the
-[design](docs/designs/vikunja-sync.md)) passed only in node, without a
-browser. Nobody has run it in the Thymer web app, the desktop app, iOS or
-Android. A platform counts as supported only after Q1 passes there. Today the
-list of supported platforms is empty.
+**Supported platforms:** the Thymer desktop app and the Thymer web app. On both,
+**Test connection** said "Connection ok" (Q1). iOS and Android were not tested
+and are not supported yet.
 
-Other tests that did not pass or did not run (second device, delete and undo,
-browser CORS) are in the "Results" tables of the design.
+Not verified: a second device reading the links (Q2), a lock shared between
+two real browser tabs, and the number of requests per hour. The plugin took
+the lock option correctly in the plugin sandbox. The "Results" tables of the
+design list the rest.
+
+The live run found and fixed bugs that unit tests could not show: top-level
+lines, month numbering, a line restored by undo, blank task lines, and the
+token permissions. Use the permission table under "The API token".
 
 ## Requirements
 
