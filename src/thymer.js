@@ -86,9 +86,10 @@ const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
 /** A date stays a date; a time is read as local time and becomes a UTC date-time. @param {DateTime} dt @returns {string | null} */
 function dateOf(dt) {
   const p = dt.getParts();
-  if (!p.year || !p.month || !p.day) return null;
-  if (p.hours === undefined) return `${String(p.year).padStart(4, "0")}-${pad(p.month)}-${pad(p.day)}`;
-  const d = new Date(p.year, p.month - 1, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
+  // The SDK counts months from 0 (January is 0, which is falsy): bj6.15.
+  if (!p.year || p.month === undefined || !p.day) return null;
+  if (p.hours === undefined) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
+  const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
@@ -207,9 +208,9 @@ function setLabels(segs, labels) {
 /** @param {Sdk["DateTime"]} DT @param {string} s */
 function stamp(DT, s) {
   const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s);
-  if (m) return DT.dateOnly(Number(m[1]), Number(m[2]), Number(m[3]));
+  if (m) return DT.dateOnly(Number(m[1]), Number(m[2]) - 1, Number(m[3])); // SDK months run 0-11 (bj6.15)
   const d = new Date(s);
-  return DT.dateAndTime(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
+  return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
 }
 /**
  * The first datetime segment holds the dates. Thymer has no start without a due date:

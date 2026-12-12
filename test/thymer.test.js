@@ -43,8 +43,8 @@ const seg = (type, text) => ({ type, text });
 const tx = (t) => seg("text", t);
 /** @param {string} t */
 const tag = (t) => seg("hashtag", t);
-/** @param {number} y @param {number} m @param {number} d */
-const day = (y, m, d) => seg("datetime", FakeDateTime.dateOnly(y, m, d).value());
+/** Human month (1-12) in, SDK month (0-11) stored: the real DateTime counts months from 0 (bj6.15). @param {number} y @param {number} m @param {number} d */
+const day = (y, m, d) => seg("datetime", FakeDateTime.dateOnly(y, m - 1, d).value());
 
 /**
  * @typedef {{ guid: string, rec: string, parent: string | null, type: string, segments: any[], props: Record<string, any>, status: string | null }} Raw
@@ -232,7 +232,7 @@ describe("Thymer adapter: reading", () => {
 
   it("a range gives start and due", async () => {
     const w = await world();
-    const range = new FakeDateTime({ year: 2026, month: 3, day: 1 }).setRangeEnd(FakeDateTime.dateOnly(2026, 3, 5)).value();
+    const range = new FakeDateTime({ year: 2026, month: 2, day: 1 }).setRangeEnd(FakeDateTime.dateOnly(2026, 2, 5)).value();
     const g = w.t.addLine(w.target, { segments: [tx("a "), seg("datetime", range)] });
     const t = await cur(w, g);
     assert.equal(t.start, "2026-03-01");
@@ -241,9 +241,21 @@ describe("Thymer adapter: reading", () => {
 
   it("a date with a time reads as a UTC date-time to the second", async () => {
     const w = await world();
-    const v = FakeDateTime.dateAndTime(2026, 3, 1, 15, 30, 0).value();
+    const v = FakeDateTime.dateAndTime(2026, 2, 1, 15, 30, 0).value();
     const g = w.t.addLine(w.target, { segments: [tx("a "), seg("datetime", v)] });
     assert.equal((await cur(w, g)).due, new Date(2026, 2, 1, 15, 30, 0).toISOString().replace(".000Z", "Z"));
+  });
+
+  it("January and December dates keep their day, in both directions (bj6.15)", async () => {
+    const w = await world();
+    /** @type {Array<[number, number, string]>} */
+    const cases = [[1, 15, "2026-01-15"], [12, 30, "2026-12-30"]];
+    for (const [m, d, iso] of cases) {
+      const g = w.t.addLine(w.target, { segments: [tx("a "), day(2026, m, d)] });
+      assert.equal((await cur(w, g)).due, iso);
+      const made = await w.store.create(w.pair, task({ title: `b${m}`, due: iso }), { v: 1, vikunjaId: m, base: task() }, null);
+      assert.deepEqual(w.t.raw(made).segments.find((s) => s.type === "datetime")?.text, FakeDateTime.dateOnly(2026, m - 1, d).value());
+    }
   });
 
   it("hashtags are labels; reserved tags and the init tag are not", async () => {

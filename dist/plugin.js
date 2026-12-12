@@ -1096,9 +1096,9 @@ var plugins = (() => {
   var pad = /* @__PURE__ */ __name((n) => String(n).padStart(2, "0"), "pad");
   function dateOf(dt) {
     const p = dt.getParts();
-    if (!p.year || !p.month || !p.day) return null;
-    if (p.hours === void 0) return `${String(p.year).padStart(4, "0")}-${pad(p.month)}-${pad(p.day)}`;
-    const d = new Date(p.year, p.month - 1, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
+    if (!p.year || p.month === void 0 || !p.day) return null;
+    if (p.hours === void 0) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
+    const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   __name(dateOf, "dateOf");
@@ -1214,9 +1214,9 @@ var plugins = (() => {
   __name(setLabels, "setLabels");
   function stamp(DT, s) {
     const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s);
-    if (m) return DT.dateOnly(Number(m[1]), Number(m[2]), Number(m[3]));
+    if (m) return DT.dateOnly(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
     const d = new Date(s);
-    return DT.dateAndTime(d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
+    return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
   }
   __name(stamp, "stamp");
   function setDates(segs, start, due, DT) {
