@@ -1,0 +1,320 @@
+# Vikunja Sync for Thymer
+
+A [Thymer](https://thymer.com/docs/plugins) plugin that copies tasks both ways
+between a Thymer collection and a [Vikunja](https://vikunja.io/docs) project.
+It copies creations, edits, completions and deletions. Plugin ID:
+`davdittrich.vikunja-sync`. License: MIT.
+
+## Status
+
+Version 0.1.0 is **not live-tested**. The unit tests pass. The plugin has not
+yet run inside Thymer against a Vikunja server.
+
+No platform is verified yet. The plain `fetch` test (Q1 in the
+[design](docs/designs/vikunja-sync.md)) passed only in node, without a
+browser. Nobody has run it in the Thymer web app, the desktop app, iOS or
+Android. A platform counts as supported only after Q1 passes there. Today the
+list of supported platforms is empty.
+
+Other tests that did not pass or did not run (second device, delete and undo,
+browser CORS) are in the "Results" tables of the design.
+
+## Requirements
+
+* A Vikunja server that you reach over HTTPS. Plain HTTP works only for
+  `localhost`, `127.x.x.x` and `[::1]`.
+* The server must allow the origin that Thymer sends (CORS). See
+  [CORS](#cors).
+* A Vikunja API token. See [The API token](#the-api-token).
+* The plugin tests against Vikunja v2.8.0. An older server shows a warning in
+  the status bar.
+
+## Install
+
+1. Build the plugin: `npm install`, then `npm run build`. This writes
+   `dist/plugin.js`. Node 20 or newer is required.
+2. In Thymer, open **Plugins** and create a global plugin.
+3. Paste `dist/plugin.js` into **Custom Code**.
+4. Paste `plugin.json` into **Configuration**.
+5. Choose **Preview**, then **Save**.
+
+The plugin adds a **Vikunja** item to the status bar and the commands below to
+the command palette. Click the status bar item to open the settings.
+
+## The API token
+
+In Vikunja, open Settings, then API tokens. Make a token that has access to
+**tasks**, **projects** and **labels**, and nothing else. Revoke it when you
+stop using the plugin.
+
+## Settings
+
+Open the settings from the status bar item or the command
+`Vikunja Sync: Settings`.
+
+| Setting | Meaning |
+| --- | --- |
+| Server address | Your Vikunja address, for example `https://vikunja.example.org`. HTTPS only (see Requirements). |
+| API token | Stored on this device only (see [Where the token lives](#where-the-token-lives)). |
+| Incremental run every | Minutes between quick runs. Default 5. Range 1 to 60. |
+| Full run every | Minutes between full runs. Default 60. Range 15 to 1440. |
+| Pairs | One Thymer collection paired with one Vikunja project (see below). |
+
+Each pair has:
+
+* the Thymer collection;
+* the Vikunja project ID (the number in the project URL);
+* the delete mode: "flag deletions" (default) or "delete" (see
+  [Deletions](#deletions));
+* the preferred side for conflicts: none (default), Thymer or Vikunja (see
+  [Conflicts](#conflicts));
+* a state, "active" or "inactive". A new pair is inactive. Inactive pairs do
+  not sync until you run **Activate pair**.
+
+One collection pairs with one project, and the reverse. Choose **Save** to
+keep the settings. Saving the shared configuration reloads the plugin. Use
+**Test connection** to check the address and the token.
+
+## First run: Activate pair
+
+1. Add a pair in the settings and save.
+2. Run `Vikunja Sync: Activate pair`.
+3. If the collection has no target record yet, the plugin offers to create a
+   record named `Vikunja: project <ID>` for tasks that come from Vikunja. It
+   also creates two log records: "Vikunja sync: conflicts" and
+   "Vikunja sync: tombstones".
+4. The plugin runs a dry run and shows its plan, for example "3 create in
+   Vikunja, 2 create in Thymer". It writes nothing before you choose
+   **Confirm**.
+5. After the run succeeds, the pair becomes active.
+
+## Commands
+
+All commands are in the command palette. A command acts on the pair of the
+open collection. If no pair matches, it acts on every pair.
+
+| Command | What it does |
+| --- | --- |
+| `Vikunja Sync: Sync now` | Runs a full sync. |
+| `Vikunja Sync: Dry run` | Shows what a full sync would write. Writes nothing. |
+| `Vikunja Sync: Activate pair` | See above. |
+| `Vikunja Sync: Audit` | Shows counts: linked tasks, tasks on each side, double claims, unlinked tasks, parked tasks. |
+| `Vikunja Sync: Test connection` | Checks the address, the token and CORS. |
+| `Vikunja Sync: Open conflict log` | Opens the conflict record. |
+| `Vikunja Sync: Restore deleted task` | Opens the tombstone record. |
+| `Vikunja Sync: Settings` | Opens the settings panel. |
+
+## When it syncs
+
+The plugin runs at load (after 3 seconds), when Thymer gets focus, when the
+window becomes visible, and on a timer. The timer runs only while Thymer is
+visible. Nothing runs while Thymer is closed, hidden or minimized. Changes
+made in Vikunja arrive when the window is visible again. Incremental runs read
+only the Vikunja tasks that changed. A full run reads all of them. Requests
+go one after another, at about three per second, so a small server keeps up.
+
+## What syncs
+
+Both ways:
+
+* title (plain text);
+* done (a canceled Thymer task counts as done);
+* due date, and start date (from a date range in the Thymer line);
+* labels that are valid hashtags (letters, digits, `-` and `/`);
+* description (plain note lines directly under the task);
+* subtasks (task lines under task lines).
+
+Not synced:
+
+* Vikunja-only fields (priority, reminders, percent done, assignees, repeat
+  rule, color, favorite). They stay in Vikunja. Every update keeps them.
+* Labels that are not valid hashtags. They stay in Vikunja.
+* Attachments and comments. The plugin does not touch them.
+* Thymer task statuses other than done and canceled. They stay local.
+* Relations to tasks in projects that are not paired.
+
+## Reserved tags and labels
+
+These carry state. Do not use them for other purposes.
+
+| In Thymer | In Vikunja | Meaning |
+| --- | --- | --- |
+| `#vikunja-deleted` | `thymer-deleted` | The other side was deleted. The task is parked. |
+| `#vikunja-moved` | `thymer-moved` | The other side moved out of the pair. Parked. |
+| `#vikunja-duplicate` | `thymer-duplicate` | A duplicate. Parked. |
+| `#vikunja-unmatched` | `thymer-unmatched` | An ambiguous match. Parked. |
+| `#vs-init-<n>` | | A temporary tag while a task is being created. The plugin removes it. |
+| | `thymer-sync:<guid>` | Link marker label, used when the description token is not available. |
+
+A parked task gets no writes. Remove the tag or label by hand to unpark it.
+The next run then treats it as a new task.
+
+Each synced Vikunja task also carries a link marker: the token
+`[thymer:<line GUID>]` on the last line of its description. Do not edit it.
+
+## Deletions
+
+Each pair chooses a mode. Both modes write a tombstone first.
+
+* **flag** (default). A task deleted on one side stays on the other side and
+  gets the reserved tag or label above.
+* **delete**. The deletion reaches the other side. Child task lines move up
+  one level first.
+
+**Breaker.** If one run would delete or park more than
+`max(3, 10 % of the linked tasks)` tasks, the run stops before it writes.
+Automatic runs never confirm. `Vikunja Sync: Sync now` lists the first
+eight and asks you to confirm.
+
+## Conflicts
+
+A conflict is the same field changed on both sides since the last sync. The
+plugin never decides by clock time.
+
+* With no preferred side, the field waits in the conflict log. Each entry has
+  two lines, the Thymer value and the Vikunja value. Tick one. The next run
+  applies it to both sides.
+* With a preferred side, that side wins. The other value goes to the log as a
+  history line. The newest 500 per pair are kept.
+
+Open the log with `Vikunja Sync: Open conflict log`.
+
+## Restore
+
+`Vikunja Sync: Restore deleted task` opens the tombstone record. A tombstone
+holds the surviving task and, where it applies, the last synced state. Tick a
+tombstone to restore the task. A task restored in Vikunja gets a new ID and
+loses its Vikunja-only fields. The newest 500 tombstones per pair are kept.
+
+## CORS
+
+Thymer calls your Vikunja server from its own origin. The server must allow
+that origin. If it does not, **Test connection** says "Network or CORS
+problem" and names the origin. The origin Thymer sends is not yet recorded
+for any platform (Q1). Use the one the message shows.
+
+**Fix 1: Vikunja setting (preferred).** Set this environment variable on the
+Vikunja server and restart it:
+
+```text
+VIKUNJA_CORS_ORIGINS=<origin from Test connection>
+```
+
+**Fix 2: proxy headers.** Use this only when Vikunja's own CORS setting is
+off or you cannot change it. Do not enable both: the browser rejects
+duplicate headers. The plugin sends the headers `Authorization`,
+`Content-Type` and `Accept`, and the methods `GET`, `POST`, `PUT` and
+`DELETE`. It reads `X-Pagination-Total-Pages` and `Retry-After`. The preflight
+`OPTIONS` request needs a 2xx answer.
+
+These three snippets are **not tested** against a live server. Replace
+`<origin>` with the origin from Test connection.
+
+nginx:
+
+```nginx
+location /api/ {
+    if ($request_method = OPTIONS) {
+        add_header Access-Control-Allow-Origin "<origin>" always;
+        add_header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Authorization, Content-Type, Accept" always;
+        add_header Access-Control-Max-Age 600 always;
+        return 204;
+    }
+    add_header Access-Control-Allow-Origin "<origin>" always;
+    add_header Access-Control-Expose-Headers "X-Pagination-Total-Pages, Retry-After" always;
+    proxy_pass http://vikunja:3456;
+}
+```
+
+Caddy:
+
+```caddy
+@preflight {
+    method OPTIONS
+    path /api/*
+}
+handle @preflight {
+    header Access-Control-Allow-Origin "<origin>"
+    header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS"
+    header Access-Control-Allow-Headers "Authorization, Content-Type, Accept"
+    respond 204
+}
+handle /api/* {
+    header Access-Control-Allow-Origin "<origin>"
+    header Access-Control-Expose-Headers "X-Pagination-Total-Pages, Retry-After"
+    reverse_proxy vikunja:3456
+}
+```
+
+lighttpd (adds the headers; it does not answer `OPTIONS` itself):
+
+```lighttpd
+server.modules += ( "mod_setenv" )
+$HTTP["url"] =~ "^/api/" {
+    setenv.add-response-header = (
+        "Access-Control-Allow-Origin" => "<origin>",
+        "Access-Control-Allow-Methods" => "GET, POST, PUT, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers" => "Authorization, Content-Type, Accept",
+        "Access-Control-Expose-Headers" => "X-Pagination-Total-Pages, Retry-After"
+    )
+}
+```
+
+With lighttpd, the backend must also answer the `OPTIONS` preflight with a
+2xx status. If it does not, answer it in lighttpd with `mod_magnet`.
+
+## Where the token lives
+
+The token lives in the device storage (`localStorage`) of each device, bound to
+the server address. It never goes into the shared plugin configuration, which
+syncs to your other devices and workspace members. You enter the token once on
+each device. A message that reaches the status bar or a notice has the token
+removed. If you change the server address, the plugin asks you to confirm
+before it sends the token there. If the server rejects the token, syncing
+stops until you enter a new one.
+
+The shared configuration holds the server address, the two intervals and the
+pairs. Device storage also holds the device ID and, per pair, the last
+watermark and the time of the last full run.
+
+## Pinned SDK commit
+
+The build uses the Thymer plugin SDK files from commit
+`b77b884ef812de13b523e5305cb1ba61502290bc` of
+[thymerapp/thymer-plugin-sdk](https://github.com/thymerapp/thymer-plugin-sdk).
+
+## Known limits
+
+* **Not live-tested.** Several SDK calls are marked "unverified SDK call" in
+  `plugin.js`. See the Milestone 0 results in the
+  [design](docs/designs/vikunja-sync.md).
+* **Stale-write window.** Vikunja accepts an update that carries an outdated
+  `updated` value (Q11 failed). An edit made on one side between the plugin's
+  read and its write can be overwritten.
+* **Two devices.** Syncing meta to a second device, and the lock delay between
+  two devices, were not tested.
+* **Delete and undo** of a Thymer line were not tested. GUIDs stay the same
+  after a move and an indent.
+* **Records take no meta.** Roles and the lease use a reserved first line in
+  the record. Do not edit it.
+* **Duplicates** can exist for a short time if two devices create a task at
+  once. The next full run resolves them.
+* **Dates.** A date without a time is stored in Vikunja at 12:00 UTC. In time
+  zones UTC+12 to UTC+14, Vikunja shows the next day.
+* **Large ties.** Many tasks with the same `updated` second were tested only
+  with four tasks. The plugin reads such ties in full.
+* **Speed.** The per-run scan measured 3.5 ms for 1,000 lines on one desktop
+  device. The slowest supported device was not tested.
+* **Server load.** An earlier diagnostic run of about 550 requests in a few
+  minutes took a small server down. The plugin paces its requests at about
+  three per second. It does not limit how many tasks a pair holds.
+* **One collection per project, and the reverse.** A task moved between pairs
+  counts as moved out of scope.
+
+## More
+
+* Design and test results: [docs/designs/vikunja-sync.md](docs/designs/vikunja-sync.md)
+* Review reports: [docs/designs/reviews/](docs/designs/reviews/)
+* Diagnostics plugin (Milestone 0): [diagnostics/README.md](diagnostics/README.md)
+* License: [LICENSE](LICENSE)
