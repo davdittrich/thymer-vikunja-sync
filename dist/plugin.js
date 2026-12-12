@@ -972,7 +972,6 @@ var plugins = (() => {
         }
       }
     }
-    if (rep.errors.length) return;
     for (const l of local) {
       const id = guidToId.get(l.guid);
       if (id === void 0) cache.knownLinks.delete(l.guid);

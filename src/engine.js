@@ -1054,8 +1054,7 @@ async function run(pair, deps, opts, rep) {
     }
   }
 
-  // 7. Report. The cache and the watermark move only after a run without errors.
-  if (rep.errors.length) return;
+  // 7. Report. The cache and the watermark move only after a run without errors: an error throws and unwinds past here.
   for (const l of local) {
     const id = guidToId.get(l.guid);
     if (id === undefined) cache.knownLinks.delete(l.guid);
