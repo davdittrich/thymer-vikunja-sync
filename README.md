@@ -79,10 +79,11 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
 
 1. Add a pair in the settings and save.
 2. Run `Vikunja Sync: Activate pair`.
-3. If the collection has no target record yet, the plugin offers to create a
-   record named `Vikunja: project <ID>` for tasks that come from Vikunja. It
-   also creates two log records: "Vikunja sync: conflicts" and
-   "Vikunja sync: tombstones".
+3. If the collection has no target record yet, the plugin picks the record
+   for tasks that come from Vikunja. Open a record of the collection in a
+   panel first, and the plugin offers to use it (its lines stay). Otherwise it
+   offers to create a record named `Vikunja: project <ID>`. It also creates
+   two log records: "Vikunja sync: conflicts" and "Vikunja sync: tombstones".
 4. The plugin runs a dry run and shows its plan, for example "3 create in
    Vikunja, 2 create in Thymer". It writes nothing before you choose
    **Confirm**.
