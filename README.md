@@ -295,7 +295,9 @@ syncs to your other devices and workspace members. You enter the token once on
 each device. A message that reaches the status bar or a notice has the token
 removed. If you change the server address, the plugin asks you to confirm
 before it sends the token there. If the server rejects the token, syncing
-stops until you enter a new one.
+stops until you enter a new one. To delete the stored token from a device,
+choose **Clear token** in the settings. An empty token field on **Save** keeps
+the stored token.
 
 The shared configuration holds the server address, the two intervals and the
 pairs. Device storage also holds the device ID and, per pair, the time of

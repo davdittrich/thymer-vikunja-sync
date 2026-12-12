@@ -13,7 +13,19 @@ const g = /** @type {any} */ (globalThis);
 /** @type {Map<string, string>} */ let store = new Map();
 const own = (/** @type {string} */ k, /** @type {unknown} */ value) => Object.defineProperty(g, k, { value, configurable: true, writable: true });
 own("AppPlugin", class {});
-own("document", { visibilityState: "visible", addEventListener() {}, removeEventListener() {} });
+/** DOM stub for h(): an element is { tag, children, append, replaceChildren }; Object.assign adds the props. @returns {any} */
+const createElement = (/** @type {string} */ tag) => ({
+  tag,
+  children: /** @type {any[]} */ ([]),
+  append(/** @type {any[]} */ ...k) { this.children.push(...k); },
+  replaceChildren(/** @type {any[]} */ ...k) { this.children = k; },
+});
+own("document", { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, createElement });
+/** @returns {any[]} every element under `el`, `el` first */
+const nodes = (/** @type {any} */ el) => (typeof el === "string" ? [] : [el, ...el.children.flatMap(nodes)]);
+const tick = () => new Promise((r) => setTimeout(r, 0));
+/** @returns {any} a settings root stub */
+const settingsRoot = () => ({ children: /** @type {any[]} */ ([]), isConnected: true, replaceChildren(/** @type {any[]} */ ...k) { this.children = k; } });
 own("localStorage", {
   getItem: (/** @type {string} */ k) => store.get(k) ?? null,
   setItem: (/** @type {string} */ k, /** @type {string} */ v) => void store.set(k, String(v)),
@@ -409,5 +421,272 @@ describe("an unloaded instance starts no queued run (bj6.66)", () => {
     const r2 = p.exec(a, "full", async () => (ran.push(2), { kind: "full", mode: "apply", errors: [] }), false);
     await Promise.all([r1, r2]);
     assert.deepEqual(ran, [1]);
+  });
+});
+
+describe("one message per command (bj6.122)", () => {
+  /** @param {any} report @param {string[]} [asked] @param {boolean} [answerYes] */
+  function wire(report, asked = [], answerYes = false) {
+    const p = make([pair("a")]);
+    p.exec = async () => report;
+    p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (asked.push(m), answerYes);
+    return p;
+  }
+  const plan = [{ op: "create", side: "vikunja", ref: "r", title: "t" }];
+
+  test("a dry run shows only the plan", async () => {
+    const p = wire({ kind: "full", mode: "dry", errors: [], counts: { create: 1 }, plan });
+    await p.dryRun(pair("a"));
+    assert.deepEqual(toasts.map((t) => t.message), ["Plan: 1 create in Vikunja"]);
+  });
+
+  test("a dry run with an error shows only the failure", async () => {
+    const p = wire({ kind: "full", mode: "dry", errors: [{ class: "network", message: "boom" }], plan });
+    await p.dryRun(pair("a"));
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0].message, /boom/);
+  });
+
+  test("the breaker shows only the prompt", async () => {
+    /** @type {string[]} */ const asked = [];
+    const p = wire({ kind: "full", mode: "apply", errors: [], counts: {}, halted: "breaker", plan: [], breaker: [{ op: "delete", side: "thymer", ref: "g1", title: "x" }] }, asked);
+    await p.syncNow(pair("a"));
+    assert.equal(toasts.length, 0);
+    assert.equal(asked.length, 1);
+  });
+
+  test("Activate's dry run shows only the prompt", async () => {
+    /** @type {string[]} */ const asked = [];
+    const p = wire({ kind: "full", mode: "dry", errors: [], counts: { create: 1 }, plan }, asked);
+    p.cfg.pairs = [{ ...pair("a"), active: false }];
+    p.store = { roles: async () => ({ target: ["t1"] }) };
+    await p.activate("a");
+    assert.equal(toasts.length, 0);
+    assert.equal(asked.length, 1);
+  });
+
+  test("positive control: an applied run still shows its result", async () => {
+    const p = wire({ kind: "full", mode: "apply", errors: [], counts: { create: 1 } });
+    await p.syncNow(pair("a"));
+    assert.match(toasts[0].message, /^Synced/);
+  });
+});
+
+describe("a held pair lock is told to the user (bj6.115)", () => {
+  const MSG = /Another window runs this pair/;
+  const saved = Object.getOwnPropertyDescriptor(g, "navigator");
+  /** @param {unknown} nav */
+  const useNavigator = (nav) => Object.defineProperty(g, "navigator", { value: nav, configurable: true, writable: true });
+  /** @param {any} p */
+  const commands = (p) => ({
+    "Sync now": () => p.syncNow(pair("a")),
+    "Dry run": () => p.dryRun(pair("a")),
+    Audit: () => p.audit(pair("a")),
+    Activate: () => {
+      p.cfg.pairs = [{ ...pair("a"), active: false }];
+      p.store = { roles: async () => ({ target: ["t1"] }) };
+      return p.activate("a");
+    },
+  });
+  for (const [mode, setup, MSG] of /** @type {Array<[string, (p: any) => void, RegExp]>} */ ([
+    ["Web Lock held elsewhere", () => useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } }), /Another window runs this pair/],
+    ["in-window flag held", (p) => (useNavigator({}), p.held.add("a")), /This window already runs this pair/],
+  ])) {
+    for (const name of ["Sync now", "Dry run", "Audit", "Activate"]) {
+      test(`${name}, ${mode}: one toast and the status`, async () => {
+        const p = make([pair("a")]);
+        setup(p);
+        try {
+          await /** @type {any} */ (commands(p))[name]();
+        } finally {
+          if (saved) Object.defineProperty(g, "navigator", saved);
+        }
+        assert.equal(toasts.length, 1);
+        assert.match(toasts[0].message, MSG);
+        assert.match(p.lastText, MSG);
+      });
+    }
+  }
+
+  test("an automatic run is status only", async () => {
+    const p = make([pair("a")]);
+    useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } });
+    try {
+      await p.autoRun(pair("a"), "full");
+    } finally {
+      if (saved) Object.defineProperty(g, "navigator", saved);
+    }
+    assert.equal(toasts.length, 0);
+    assert.match(p.lastText, MSG);
+  });
+});
+
+describe("the Settings panel renders before the project list (bj6.114)", () => {
+  /** A Plugin with one pair; `fetch` waits for `release()`; `root` is the panel element. */
+  function world() {
+    const p = make([pair("a")]);
+    const root = settingsRoot();
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    /** @type {() => void} */ let release = () => {};
+    const gate = new Promise((r) => (release = () => r(undefined)));
+    own("fetch", async () => (await gate, new Response(JSON.stringify([{ id: 7, title: "Home Lab" }]), { status: 200, headers: { "x-pagination-total-pages": "1" } })));
+    const render = p.renderSettings({ getElement: () => root });
+    return { p, root, release, render };
+  }
+  const projectControl = (/** @type {any} */ root) => nodes(root).find((n) => n.tag === "select" && n.children.some((/** @type {any} */ o) => o.textContent === "Home Lab") || n.placeholder === "Vikunja project ID");
+
+  test("the panel is drawn while the request is pending; the answer turns the input into a select", async () => {
+    const { root, release, render } = world();
+    await tick();
+    assert.ok(root.children.length > 0, "rendered before loadProjects answers");
+    assert.equal(projectControl(root).tag, "input");
+    release();
+    await render;
+    assert.equal(projectControl(root).tag, "select");
+  });
+
+  test("an unloaded instance does not redraw", async () => {
+    const { p, root, release, render } = world();
+    await tick();
+    p.unloaded = true;
+    release();
+    await render;
+    assert.equal(projectControl(root).tag, "input");
+  });
+
+  test("a disconnected panel is not redrawn", async () => {
+    const { root, release, render } = world();
+    await tick();
+    root.isConnected = false;
+    release();
+    await render;
+    assert.equal(projectControl(root).tag, "input");
+  });
+});
+
+describe("a saved collection that is gone stays visible (bj6.113)", () => {
+  /** @param {string} collectionGuid */
+  async function render(collectionGuid) {
+    const p = make([{ ...pair("a"), collectionGuid }]);
+    const root = settingsRoot();
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    /** @type {any[]} */ const saved = [];
+    p.saveSettings = async (/** @type {any} */ d) => void saved.push(d);
+    await p.renderSettings({ getElement: () => root });
+    const select = nodes(root).find((n) => n.tag === "select" && n.children.some((/** @type {any} */ o) => o.textContent === "Coll"));
+    return { root, select, saved };
+  }
+
+  test("a missing collection gets a selected fallback option and the draft keeps the GUID", async () => {
+    const { root, select, saved } = await render("GONE");
+    const first = select.children[0];
+    assert.deepEqual([first.value, first.textContent, first.selected], ["GONE", "Missing collection", true]);
+    nodes(root).find((n) => n.textContent === "Save").onclick();
+    await tick();
+    assert.equal(saved[0].pairs[0].collectionGuid, "GONE");
+  });
+
+  test("an empty collection asks to choose one", async () => {
+    const { select } = await render("");
+    assert.equal(select.children[0].textContent, "Choose a collection");
+  });
+
+  test("positive control: an existing collection adds no fallback option", async () => {
+    const { select } = await render("c-a");
+    assert.deepEqual(select.children.map((/** @type {any} */ o) => o.textContent), ["Coll"]);
+    assert.equal(select.children[0].selected, true);
+  });
+});
+
+describe("every saved pair has an Activate button (bj6.120)", () => {
+  /** @param {boolean} active */
+  async function render(active) {
+    const p = make([{ ...pair("a"), active }]);
+    const root = settingsRoot();
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    const seen = { scans: 0 };
+    /** @type {any[]} */ const created = [];
+    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
+    await p.renderSettings({ getElement: () => root });
+    const button = nodes(root).find((n) => n.tag === "button" && /ctivate$/.test(n.textContent ?? ""));
+    return { p, button, seen, created };
+  }
+
+  test("an active pair shows Re-activate; opening Settings scans nothing", async () => {
+    const { button, seen } = await render(true);
+    assert.equal(button?.textContent, "Re-activate");
+    assert.equal(seen.scans, 0);
+  });
+
+  test("an inactive pair still shows Activate", async () => {
+    assert.equal((await render(false)).button?.textContent, "Activate");
+  });
+
+  test("a click on a healthy active pair gives the toast and creates nothing", async () => {
+    const { button, seen, created } = await render(true);
+    button.onclick();
+    await tick();
+    assert.deepEqual(created, []);
+    assert.equal(seen.scans, 1);
+    assert.match(toasts[0].message, /Every pair is already active/);
+  });
+});
+
+describe("Clear token (bj6.116)", () => {
+  async function render() {
+    const p = make([pair("a")]);
+    const root = settingsRoot();
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    await p.renderSettings({ getElement: () => root });
+    const clear = nodes(root).find((n) => n.textContent === "Clear token");
+    return { p, root, clear, token: nodes(root).find((n) => n.type === "password") };
+  }
+
+  test("the button deletes the stored token, resets the control and sets the status; a sync then sends nothing", async () => {
+    const { p, clear, token } = await render();
+    assert.ok(clear && !clear.hidden, "shown while a token is stored");
+    clear.onclick();
+    await tick();
+    assert.equal(store.has(AUTH_KEY), false);
+    assert.equal(clear.hidden, true);
+    assert.equal(token.placeholder, "API token");
+    assert.match(p.lastText, /Set the server address and token/);
+    const text = p.lastText;
+    requests.length = 0;
+    await p.syncNow(pair("a"));
+    assert.equal(requests.length, 0);
+    assert.match(toasts.at(-1).message, /Set the server address and token/);
+    assert.equal(p.lastText, text);
+  });
+
+  test("bj6.126: the 'address differs' paragraph is hidden after Clear token", async () => {
+    store.set(AUTH_KEY, JSON.stringify({ baseUrl: "https://other.example", token: TOKEN }));
+    const { clear, root } = await render();
+    const para = nodes(root).find((n) => n.tag === "p" && /differs/.test(n.textContent));
+    assert.ok(para && !para.hidden, "shown while the stored token is bound to another address");
+    clear.onclick();
+    await tick();
+    assert.equal(para.hidden, true);
+  });
+
+  test("the button is hidden when no token is stored", async () => {
+    store.delete(AUTH_KEY);
+    assert.equal((await render()).clear.hidden, true);
+  });
+
+  test("pin: Save with an empty token field keeps the stored token", async () => {
+    const p = make([pair("a")]);
+    await p.saveSettings(JSON.parse(JSON.stringify(p.cfg)), "");
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, TOKEN);
+  });
+});
+
+describe("Activate with zero pairs (bj6.119)", () => {
+  test("shows only the 'Add a pair' message", async () => {
+    const p = make([]);
+    p.ui.getActivePanel = () => null;
+    await p.activate();
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0].message, /Add a pair/);
   });
 });

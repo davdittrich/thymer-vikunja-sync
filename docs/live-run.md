@@ -217,8 +217,8 @@ push without your approval, and runs the `git ls-files` audit first.
 1. Run `Diagnostics: clean up`. It deletes every recorded object and looks
    each one up. Claude lists anything left.
 2. Claude blanks `custom.token` in the diagnostics configuration and
-   removes the sync plugin's stored token on this device (settings: clear the
-   token field, **Save**).
+   removes the sync plugin's stored token on this device (settings: click
+   **Clear token**).
 3. You revoke the API token `thymer-live-run` in Vikunja.
 4. You decide whether to trash the Thymer collection "VS-Test" and the
    plugin "Vikunja Sync diagnostics". Claude does it on your word.

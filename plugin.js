@@ -33,6 +33,9 @@ const PANEL_ID = "settings";
 const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stall the plugin
 const ASK_MS = 120_000;
 const LOAD_DELAY_MS = 3_000; // diagnostics/plugin.js:929 started its autorun 3 s after onLoad
+const BUSY = "Another window runs this pair";
+const BUSY_HERE = "This window already runs this pair";
+const NO_TOKEN = "Set the server address and token in the settings first.";
 const ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
 const HALTS = /** @type {Record<string, string>} */ ({
   lease: "lease held by another device",
@@ -242,7 +245,7 @@ export class Plugin extends AppPlugin {
       /** @type {R | null} */ let report = null;
       try {
         // A queued automatic run of a halted pair sends nothing (a command is refused earlier, in runCommand).
-        report = (s.authHalt && !loud) || this.unloaded ? null : await this.locked(pair, async () => {
+        report = (s.authHalt && !loud) || this.unloaded ? null : await this.locked(pair, loud, async () => {
           const made = this.makeRemote();
           if ("error" in made) {
             this.setStatus(made.error);
@@ -276,19 +279,26 @@ export class Plugin extends AppPlugin {
       return null;
     }
     const report = await this.exec(pair, d.run, body, true);
-    if (report && (report.counts || report.errors.length)) this.show(describeReport(report));
+    // A breaker halt and a clean dry run have their own prompt or plan text (dryRun, syncNow, activate); a second toast would repeat them.
+    const own = report && (report.halted === "breaker" || (report.mode === "dry" && !report.halted && !report.errors.length));
+    if (report && !own && (report.counts || report.errors.length)) this.show(describeReport(report));
     return report;
   }
 
-  /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. @template T @param {Pair} pair @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
-  async locked(pair, fn) {
+  /** One lock per pair (Q15: navigator.locks ran); an in-window flag when it is missing. A held lock sets the status; a command (`loud`) also shows a toast. @template T @param {Pair} pair @param {boolean} loud @param {() => Promise<T | null>} fn @returns {Promise<T | null>} */
+  async locked(pair, loud, fn) {
+    /** @param {string} text */
+    const busy = (text) => {
+      this.setStatus(text);
+      if (loud) this.show(text);
+      return null;
+    };
     if (globalThis.navigator?.locks) {
       // unverified SDK call: the `ifAvailable` option (Q15 ran only the plain request)
       const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => (lock ? fn() : "held"));
-      if (r === "held") this.setStatus("Another window runs this pair");
-      return r === "held" ? null : r;
+      return r === "held" ? busy(BUSY) : r;
     }
-    if (this.held.has(pair.id)) return null;
+    if (this.held.has(pair.id)) return busy(BUSY_HERE);
     this.held.add(pair.id);
     try {
       return await fn();
@@ -300,7 +310,7 @@ export class Plugin extends AppPlugin {
   /** @returns {{ remote: VikunjaRemote, auth: Auth } | { error: string }} A new remote per run; an unsafe address is shown, not sent to. */
   makeRemote() {
     const auth = readAuth();
-    if (!auth) return { error: "Set the server address and token in the settings first." };
+    if (!auth) return { error: NO_TOKEN };
     if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
     try {
       return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: (input, init) => globalThis.fetch(input, init), origin: globalThis.location?.origin ?? "" }), auth };
@@ -345,7 +355,7 @@ export class Plugin extends AppPlugin {
   /** @param {Pair} pair */
   async dryRun(pair) {
     const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }));
-    if (r?.plan && !r.halted) this.show(`Plan: ${planText(r.plan)}`);
+    if (r?.plan && !r.halted && !r.errors.length) this.show(`Plan: ${planText(r.plan)}`);
   }
 
   /** @param {Pair} pair */
@@ -396,7 +406,7 @@ export class Plugin extends AppPlugin {
       this.setStatus(describe(e));
       return this.show(describe(e));
     }
-    if (!pair || !roles) return this.show("Every pair is already active.");
+    if (!pair || !roles) return this.cfg.pairs.length ? this.show("Every pair is already active.") : undefined; // pairsFor already said "Add a pair"
     const wasActive = pair.active;
     if (!roles.target.length) {
       // The record open in the active panel can become the target; otherwise a new one is created.
@@ -478,11 +488,20 @@ export class Plugin extends AppPlugin {
       return el;
     };
     const token = /** @type {HTMLInputElement} */ (h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" }));
-    const projects = await this.loadProjects();
+    const differs = auth && auth.baseUrl !== this.cfg.baseUrl ? h("p", { textContent: ADDRESS_DIFFERS }) : null; // Clear token hides it
+    /** @type {Array<{ id: number, title: string }>} */ let projects = []; // drawn first with the number input; the names redraw when the server answers
+    // An empty token field means "unchanged"; this button is the only way to delete the stored token.
+    const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: () => void this.guard(async () => {
+      localStorage.removeItem(AUTH_KEY);
+      clear.hidden = true;
+      if (differs) differs.hidden = true;
+      token.placeholder = "API token";
+      this.setStatus(NO_TOKEN);
+    }) });
     const rows = h("div");
     const draw = () => {
       rows.replaceChildren(...draft.pairs.map((p) => h("div", { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
-        select(cols.map((c) => [c.getGuid(), c.getName()]), p.collectionGuid, (v) => (p.collectionGuid = v)),
+        select([...(cols.some((c) => c.getGuid() === p.collectionGuid) ? [] : [/** @type {[string, string]} */ ([p.collectionGuid, p.collectionGuid ? "Missing collection" : "Choose a collection"])]), ...cols.map((c) => /** @type {[string, string]} */ ([c.getGuid(), c.getName()]))], p.collectionGuid, (v) => (p.collectionGuid = v)),
         // The stored value stays the numeric ID; the names only help to pick it.
         projects.length
           ? select([...(projects.some((x) => x.id === p.projectId) ? [] : [/** @type {[string, string]} */ ([String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"])]), ...projects.map((x) => /** @type {[string, string]} */ ([String(x.id), x.title]))], String(p.projectId), (v) => (p.projectId = Number(v)))
@@ -490,20 +509,22 @@ export class Plugin extends AppPlugin {
         select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => (p.deleteMode = /** @type {Pair["deleteMode"]} */ (v))),
         select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => (p.prefer = /** @type {Pair["prefer"]} */ (v))),
         h("span", { textContent: p.active ? " active " : " inactive " }),
-        ...(p.active ? [] : [h("button", { textContent: "Activate", onclick: () => void this.guard(async () => {
+        // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
+        h("button", { textContent: p.active ? "Re-activate" : "Activate", onclick: () => void this.guard(async () => {
           const saved = this.cfg.pairs.find((x) => x.id === p.id);
           if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
           await this.activate(p.id);
-        }) })]),
+        }) }),
         h("button", { textContent: "Remove", onclick: () => { draft.pairs = draft.pairs.filter((x) => x !== p); draw(); } }),
       )));
     };
     draw();
     root.replaceChildren(
       h("h3", { textContent: "Vikunja Sync" }),
-      ...(auth && auth.baseUrl !== this.cfg.baseUrl ? [h("p", { textContent: ADDRESS_DIFFERS })] : []),
+      ...(differs ? [differs] : []),
       field("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => (draft.baseUrl = v))),
       field("API token", token),
+      clear,
       field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => (draft.intervalMinutes = Number(v)))),
       field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => (draft.fullMinutes = Number(v)))),
       rows,
@@ -511,6 +532,8 @@ export class Plugin extends AppPlugin {
       h("button", { textContent: "Save", onclick: () => void this.guard(async () => { await this.saveSettings(draft, token.value); token.value = ""; }) }),
       h("button", { textContent: "Test connection", onclick: () => void this.guard(() => this.testConnection()) }),
     );
+    projects = await this.loadProjects();
+    if (!this.unloaded && root.isConnected) draw(); // the draft survives; only the focus is lost
   }
 
   /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
