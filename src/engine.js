@@ -711,6 +711,11 @@ async function run(pair, deps, opts, rep) {
       stage: 50,
       writes,
       async run() {
+        // log before the overwrite, so a failed log cannot lose the loser's value (bj6.91); a return that leaves the loser
+        // unwritten drops the entries, so the retry logs them once (bj6.55). A throw between log and write may duplicate one.
+        /** @type {string[]} */ const hist = [];
+        for (const e of history) hist.push(await store.log(pair, "history", e));
+        const unlog = async () => { for (const id of hist) await store.dropLog(pair, "history", id); };
         if (has(toRemote) || p.needMarker) {
           let res;
           try {
@@ -721,6 +726,7 @@ async function run(pair, deps, opts, rep) {
             if (isTyped(e) && e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
               retry = true;
+              await unlog();
               return;
             }
             throw e;
@@ -728,6 +734,7 @@ async function run(pair, deps, opts, rep) {
           if (res === "stale") {
             counts.stale++;
             retry = true;
+            await unlog();
             return;
           }
           if (has(toRemote)) counts.updated++;
@@ -738,13 +745,13 @@ async function run(pair, deps, opts, rep) {
           if (res === "stale") {
             counts.stale++;
             retry = true;
+            if (pair.prefer === "vikunja") await unlog(); // prefer thymer: the Vikunja loser is overwritten already, keep its entry
             return;
           }
           counts.updated++;
         }
         if (p.unparkL) await store.park(l.guid, null);
         if (p.unparkR) await remote.park(r.id, null);
-        for (const e of history) await store.log(pair, "history", e); // after both writes: a stale retry logs once (bj6.55)
         if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
         if (p.mode === "match") counts.linked++;
         else if (p.mode !== "linked") counts.adopted++;

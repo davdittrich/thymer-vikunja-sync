@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
 import { audit, BREAKER, configProblem, newCache, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
+import { createRemote } from "../src/vikunja.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 import { remoteContract, storeContract } from "./contract.js";
 
@@ -1216,10 +1217,59 @@ describe("engine", () => {
         else w.store.edit(a.guid, { title: "L2" });
         gate.resolve();
         eq((await p).counts.stale, 1);
+        eq(w.store.entries(w.pair, "history").length, 0); // the loser stays on its side: the early log is dropped (bj6.91)
         eq((await run(w)).counts.stale, 0); // the resolved barrier lets the retry pass
         eq(w.store.entries(w.pair, "history").length, 1);
       });
     }
+
+    for (const prefer of /** @type {const} */ (["vikunja", "thymer"])) {
+      it(`bj6.91: a prefer-resolved conflict whose history log fails is logged once by the retry, with the loser's value (prefer ${prefer})`, async () => {
+        const w = await world({ pair: { prefer } });
+        const a = link(w, { title: "T" });
+        w.store.edit(a.guid, { title: "L" });
+        w.remote.edit(a.id, { title: "V" });
+        w.store.fault({ op: "log", from: 1, to: 1, error: "server" });
+        eq((await run(w)).halted, "error");
+        w.store.fault(null);
+        await run(w);
+        deep(w.store.entries(w.pair, "history").map((e) => [e.entry.local, e.entry.remote]), [["L", "V"]]);
+        const win = prefer === "thymer" ? "L" : "V";
+        eq(lt(w, a.guid).title, win);
+        eq(rt(w, a.id).title, win);
+      });
+    }
+
+    it("bj6.91: prefer thymer, the Vikunja write lands and the Thymer write is stale: the history entry keeps the overwritten Vikunja value", async () => {
+      const w = await world({ pair: { prefer: "thymer" } });
+      const a = link(w, { title: "T" });
+      w.store.edit(a.guid, { title: "L" });
+      w.remote.edit(a.id, { title: "V", description: "dv" }); // a Vikunja-only edit plans a Thymer write
+      const gate = w.store.barrier("update");
+      const p = run(w);
+      await gate.reached(1);
+      w.store.edit(a.guid, { due: "2026-03-03" });
+      gate.resolve();
+      eq((await p).counts.stale, 1);
+      eq(rt(w, a.id).title, "L");
+      deep(w.store.entries(w.pair, "history").map((e) => e.entry.remote), ["V"]);
+      eq((await run(w)).counts.stale, 0);
+      deep(w.store.entries(w.pair, "history").map((e) => e.entry.remote), ["V"]);
+    });
+
+    it("bj6.91: a Vikunja write that finds the task missing leaves no history entry; the retry logs it once", async () => {
+      const w = await world({ pair: { prefer: "thymer" } });
+      const a = link(w, { title: "T" });
+      w.store.edit(a.guid, { title: "L" });
+      w.remote.edit(a.id, { title: "V" });
+      w.remote.fault({ op: "update", from: 1, to: 1, error: "missing" });
+      await run(w);
+      eq(rt(w, a.id).title, "V");
+      eq(w.store.entries(w.pair, "history").length, 0);
+      w.remote.fault(null);
+      await run(w);
+      deep(w.store.entries(w.pair, "history").map((e) => [e.entry.local, e.entry.remote]), [["L", "V"]]);
+    });
 
     it("bj6.33: a conflict with no base stays open across full and incremental runs; nothing is written or duplicated", async () => {
       const w = await world({ remote: { pageSize: 1 } }); // more than one page: incremental runs list only changed tasks
@@ -1463,6 +1513,67 @@ describe("engine", () => {
     eq(w.store.tasks(w.pair).length, 1);
     eq(w.store.tasks(w.pair)[0]?.task.description, "D");
     await settle(w);
+  });
+
+  // ------------------------------------------------------------------ bj6.92
+  it("bj6.92: a network fault in the park of a deleted line never leaves the task unlinked: the next run creates no line and finishes the park", async () => {
+    const w = await world();
+    const x = link(w, { title: "X" });
+    const lineGuid = x.guid;
+    // The real adapter over a minimal Vikunja: one task whose marker is in its description; label bulk writes can be made to fail once.
+    /** @type {Array<{ id: number, title: string }>} */ const labels = [];
+    /** @type {any} */
+    const raw = { id: 7, project_id: 1, title: "X", description: `<p>[thymer:${lineGuid}]</p>`, done: false, due_date: "0001-01-01T00:00:00Z", start_date: "0001-01-01T00:00:00Z", labels: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
+    let failBulk = true;
+    const json = (/** @type {unknown} */ b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "x-pagination-total-pages": "1" } });
+    /** @type {typeof fetch} */
+    const fetchImpl = async (input, init = {}) => {
+      const u = new URL(String(input));
+      const path = u.pathname.replace(/^.*\/api\/v1/, "");
+      const method = init.method ?? "GET";
+      const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+      if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [raw] : []);
+      if (method === "GET" && path === "/labels") return json(labels);
+      if (method === "PUT" && path === "/labels") {
+        const l = { id: labels.length + 1, title: body.title };
+        labels.push(l);
+        return json(l, 201);
+      }
+      if (method === "GET" && path === "/tasks/7") return json(raw);
+      if (method === "POST" && path === "/tasks/7") {
+        raw.description = body.description;
+        return json(raw);
+      }
+      if (method === "POST" && path === "/tasks/7/labels/bulk") {
+        if (failBulk) {
+          failBulk = false;
+          throw new TypeError("fetch failed");
+        }
+        raw.labels = body.labels.map((/** @type {{ id: number }} */ x) => labels.find((l) => l.id === x.id)).filter(Boolean);
+        return json({ labels: raw.labels });
+      }
+      return json({ message: "not found" }, 404);
+    };
+    const remote = createRemote({ baseUrl: "http://localhost:3456", token: "tok", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
+    const deps = { ...w.deps, remote };
+    const go = () => sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    w.store.deleteLine(lineGuid);
+    let r = await go();
+    eq(r.halted, "error"); // the park's bulk-label request failed
+    eq(w.store.entries(w.pair, "tombstone").length, 1);
+    const after = (await remote.list(1)).tasks[0];
+    assert.ok(after && (after.markerGuid !== null || after.reserved.length > 0), "the task kept neither marker nor reserved label");
+    const lines = () => w.store.tasks(w.pair).length;
+    eq(lines(), 0);
+    r = await go();
+    eq(r.counts.created, 0);
+    eq(lines(), 0, "the next run created a line for the half-parked task");
+    const final = (await remote.list(1)).tasks[0];
+    assert.ok(final && (final.markerGuid !== null || final.reserved.length > 0), "the task ended with neither marker nor reserved label");
+    // The retry logs the tombstone of the same line again (the engine's own idempotent retry); a new line would have a new guid.
+    assert.ok(w.store.entries(w.pair, "tombstone").every((t) => t.entry.guid === lineGuid), "a tombstone for a line other than the deleted one");
+    deep(final.reserved, ["deleted"]);
+    eq(final.markerGuid, null);
   });
 
   // ------------------------------------------------------------------ 35
