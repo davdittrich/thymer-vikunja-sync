@@ -4,7 +4,7 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, newCache, releaseLease, renewLease, same, serverMoved, sync, takeLease } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, linksUnplaced, newCache, releaseLease, renewLease, same, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
 import { adoptable, createTaskStore } from "./src/thymer.js";
 import { createRemote } from "./src/vikunja.js";
@@ -44,7 +44,7 @@ const HALTS = /** @type {Record<string, string>} */ ({
   "target-missing": "target record missing: run Activate pair",
   "plan-changed": "the plan changed",
   incomplete: "activation not finished",
-  server: "the server address changed: run Activate pair to decide",
+  server: "the server of the linked tasks is not confirmed: run Activate pair to decide",
   cancelled: "stopped: the plugin was unloaded",
 });
 
@@ -615,13 +615,14 @@ export class Plugin extends AppPlugin {
   }
 
   /**
-   * Whether the pair's links may belong to another server than `url` (bj6.196). Links made before the address was stored
-   * leave none: then a target record and an address change from `old` count.
+   * Whether the pair's links may belong to another server than `url` (bj6.196). With no address stored, a target record
+   * and either links (run()'s rule, bj6.275) or an address change from `old` count.
    * @param {Pair} pair @param {string} url @param {string} old
    */
   async linkedElsewhere(pair, url, old) {
     const stored = await this.store.server(pair);
-    return serverMoved(stored, url) || (stored === null && old !== url && (await this.store.roles(pair)).target.length > 0);
+    if (stored !== null) return serverMoved(stored, url);
+    return (old !== url || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
   }
 
   /**
@@ -646,7 +647,7 @@ export class Plugin extends AppPlugin {
       todo.push(p);
       asked ||= stored !== FORGETTING;
     }
-    const yes = asked ? await this.ask("Server address", `Is this the same Vikunja server at a new address? New address: ${url}. Same server: the links stay. Another server: the links are forgotten and no task is deleted; syncing stops until Activate pair matches tasks by title and due date.`, "Same server", "Another server") : true;
+    const yes = asked ? await this.ask("Server address", `Are the linked tasks on the Vikunja server at this address? Address: ${url}. Same server: the links stay. Another server: the links are forgotten and no task is deleted; syncing stops until Activate pair matches tasks by title and due date.`, "Same server", "Another server") : true;
     if (yes === null) return null;
     /** @type {Pair[]} */ const held = [];
     /** @type {Map<string, string | null>} */ const read = new Map();

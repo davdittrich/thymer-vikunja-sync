@@ -25,8 +25,9 @@ const eq = assert.equal;
 const deep = assert.deepEqual;
 
 /**
- * A pair with its three records, a shared clock and the deps of instance "A".
- * @param {{ remote?: Parameters<typeof fakeRemote>[0], pair?: Partial<Pair>, others?: Pair[] }} [o]
+ * A pair with its three records, a shared clock and the deps of instance "A". The server address is stored, as after
+ * a first sync; `server: null` leaves it out.
+ * @param {{ remote?: Parameters<typeof fakeRemote>[0], pair?: Partial<Pair>, others?: Pair[], server?: null }} [o]
  */
 async function world(o = {}) {
   const store = fakeStore();
@@ -36,6 +37,7 @@ async function world(o = {}) {
   const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [pair, ...(o.others ?? [])] };
   await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
   await store.clearRebuild(pair); // a pair that has synced since its Activate (bj6.99)
+  if (o.server !== null) await store.setServer(pair, config.baseUrl);
   const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
   const box = { t: 1_800_000_000_000 };
   /** @type {Deps} */
@@ -669,6 +671,7 @@ describe("engine", () => {
     const pairB = { id: "p2", collectionGuid: "C2", projectId: 2, deleteMode: "flag", prefer: "none", active: true };
     const w = await world({ others: [pairB] });
     await w.store.ensureRecords(pairB, { createTarget: "B" });
+    await w.store.setServer(pairB, w.config.baseUrl);
     const tb = /** @type {string} */ ((await w.store.roles(pairB)).target[0]);
     const a = [];
     for (let i = 0; i < 200; i++) a.push(link(w, { title: `a${i}` }));
@@ -1831,7 +1834,6 @@ describe("engine", () => {
     const w = await world();
     link(w, { title: "A" });
     const b = link(w, { title: "B" });
-    await w.store.setServer(w.pair, w.config.baseUrl); // stored: no setup is due in an idle run (bj6.240)
     reset(w);
     await run(w);
     eq(w.store.callCount("setLease"), 0);
@@ -1873,7 +1875,7 @@ describe("engine", () => {
     });
     it("a loopback address over plain HTTP is accepted", async () => {
       for (const host of ["localhost:3456", "127.0.0.1:3456", "127.5.5.5", "[::1]:3456"]) {
-        const w = await world();
+        const w = await world({ server: null });
         w.config.baseUrl = `http://${host}`;
         w.deps.authBaseUrl = `http://${host}`;
         w.store.seed(w.target, task({ title: "A" }));
@@ -2129,7 +2131,6 @@ describe("engine", () => {
     it("a deleted log record is recreated empty by the next run with a write, not by an idle one (bj6.206)", async () => {
       const w = await world();
       const a = link(w, { title: "A" });
-      await w.store.setServer(w.pair, w.config.baseUrl); // stored: no setup is due in an idle run (bj6.240)
       const before = await w.store.roles(w.pair);
       w.store.deleteRecord(before.conflicts[0] ?? "");
       eq((await run(w)).halted, undefined);
@@ -2262,7 +2263,7 @@ describe("engine", () => {
     });
 
     it("bj6.196: no stored address and no link: the first run with writes stores config.baseUrl under the lease; idle and dry runs store nothing", async () => {
-      const w = await world();
+      const w = await world({ server: null });
       await run(w);
       await run(w, { mode: "dry" });
       eq(await w.store.server(w.pair), null, "no step, no write");
@@ -2400,16 +2401,20 @@ describe("engine", () => {
       eq(w.store.writes + w.remote.writes, 0);
     });
 
-    it("bj6.240: an idle run stores a linked pair's server address once, under the lease; a dry run does not; a new address then halts", async () => {
-      const w = await world();
+    it("bj6.275: links with no stored address halt 'server' with no request and no write, Activate's run too, until the address is stored", async () => {
+      const w = await world({ server: null });
       link(w, { title: "A" });
-      await run(w, { mode: "dry" });
-      eq(await w.store.server(w.pair), null, "a dry run stores nothing");
-      reset(w);
-      eq((await run(w)).halted, undefined);
-      eq(await w.store.server(w.pair), w.config.baseUrl);
-      const calls = w.store.calls;
-      assert.ok(calls.indexOf("setLease") < calls.indexOf("setServer"), calls.join(","));
+      for (const mode of /** @type {const} */ (["dry", "apply"])) {
+        for (const allowInitialMatch of [false, true]) {
+          reset(w);
+          const r = await run(w, { mode, allowInitialMatch });
+          const label = `${mode}, allowInitialMatch ${allowInitialMatch}`;
+          eq(r.halted, "server", label);
+          eq(r.reason, "the address of the server the links belong to is unknown", label);
+          eq(w.remote.requests + w.remote.writes + w.store.writes, 0, label);
+        }
+      }
+      await w.store.setServer(w.pair, w.config.baseUrl); // the user said: same server
       reset(w);
       eq((await run(w)).halted, undefined);
       eq(w.store.callCount("setLease"), 0, "a later idle run takes no lease");
@@ -2420,6 +2425,20 @@ describe("engine", () => {
       const h = await run(w);
       eq(h.halted, "server");
       eq(w.remote.requests, 0);
+    });
+
+    it("bj6.275: a first activation stopped after one link has stored the address: the next normal run does not halt 'server'", async () => {
+      const w = await world({ server: null });
+      w.store.seed(w.target, task({ title: "A" }));
+      w.store.seed(w.target, task({ title: "B" }));
+      w.remote.fault({ op: "write", from: 2, error: "server" });
+      eq((await run(w, { allowInitialMatch: true })).halted, "error");
+      w.remote.fault(null);
+      eq(w.store.tasks(w.pair).filter((l) => l.meta).length, 1, "one link made");
+      const r = await run(w);
+      eq(r.halted, undefined);
+      eq(w.store.tasks(w.pair).filter((l) => l.meta).length, 2);
+      await settle(w);
     });
 
     for (const how of /** @type {const} */ (["prefer", "pick"])) {
@@ -2578,7 +2597,7 @@ describe("engine", () => {
         for (const initial of [false, true]) {
           const want = stored === "https://old.example" || stored === engine.FORGETTING || (stored === engine.FORGOTTEN && !initial);
           const label = `${stored}, allowInitialMatch ${initial}`;
-          const a = await world();
+          const a = await world({ server: null });
           a.store.seed(a.target, task({ title: "X" }));
           if (stored !== null) await a.store.setServer(a.pair, stored);
           reset(a);

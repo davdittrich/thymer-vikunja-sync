@@ -52,6 +52,7 @@ var plugins = (() => {
   var FORGETTING = "(links being forgotten)";
   var FORGOTTEN = "(links forgotten)";
   var serverHalts = /* @__PURE__ */ __name((stored, url, initial) => serverMoved(stored, url) && !(initial && stored === FORGOTTEN), "serverHalts");
+  var linksUnplaced = /* @__PURE__ */ __name((stored, lines) => stored === null && lines.some((l) => l.meta?.vikunjaId !== void 0), "linksUnplaced");
   var isTyped = /* @__PURE__ */ __name((e) => typeof e === "object" && e !== null && typeof /** @type {any} */
   e.class === "string", "isTyped");
   var timer = /* @__PURE__ */ __name((ms) => new Promise((r) => setTimeout(r, ms)), "timer");
@@ -473,6 +474,10 @@ var plugins = (() => {
     if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
       rep.halted = "config";
       rep.reason = "meta version is newer than this plugin";
+      return;
+    }
+    if (linksUnplaced(server, local)) {
+      serverHalt(rep, server);
       return;
     }
     const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
@@ -1035,11 +1040,10 @@ var plugins = (() => {
       return;
     }
     rep.plan = plan;
-    const serverDue = server === null && local.some((l) => l.meta?.vikunjaId !== void 0);
     const finish = server === FORGOTTEN ? async () => {
       if (!retry) await store.setServer(pair, deps.config.baseUrl);
     } : null;
-    if (!await execute(pair, deps, opts, rep, steps, setup, serverDue, finish)) return;
+    if (!await execute(pair, deps, opts, rep, steps, setup, finish)) return;
     if (opts.allowInitialMatch && retry) {
       rep.halted = "incomplete";
       rep.reason = "a task changed during the apply; run Activate pair again";
@@ -1093,12 +1097,12 @@ var plugins = (() => {
   var SERVER_MOVED = /* @__PURE__ */ Symbol("server moved");
   var serverHalt = /* @__PURE__ */ __name((rep, server) => {
     rep.halted = "server";
-    rep.reason = server === FORGOTTEN ? "the links are forgotten; Activate pair matches the tasks by title and due date" : `the links belong to ${server}`;
+    rep.reason = server === null ? "the address of the server the links belong to is unknown" : server === FORGOTTEN ? "the links are forgotten; Activate pair matches the tasks by title and due date" : `the links belong to ${server}`;
   }, "serverHalt");
-  async function execute(pair, deps, opts, rep, steps, setup, setupDue, finish) {
+  async function execute(pair, deps, opts, rep, steps, setup, finish) {
     const { store } = deps;
     const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
-    const writes = steps.length > 0 || setupDue || finish !== null;
+    const writes = steps.length > 0 || finish !== null;
     if (writes && rep.breaker && !authorized) {
       rep.halted = "breaker";
       return false;
@@ -2398,7 +2402,7 @@ ${logRole(kind)}`;
       "target-missing": "target record missing: run Activate pair",
       "plan-changed": "the plan changed",
       incomplete: "activation not finished",
-      server: "the server address changed: run Activate pair to decide",
+      server: "the server of the linked tasks is not confirmed: run Activate pair to decide",
       cancelled: "stopped: the plugin was unloaded"
     }
   );
@@ -2955,13 +2959,14 @@ ${planLines(plan)}`, "Confirm")) return;
       return true;
     }
     /**
-     * Whether the pair's links may belong to another server than `url` (bj6.196). Links made before the address was stored
-     * leave none: then a target record and an address change from `old` count.
+     * Whether the pair's links may belong to another server than `url` (bj6.196). With no address stored, a target record
+     * and either links (run()'s rule, bj6.275) or an address change from `old` count.
      * @param {Pair} pair @param {string} url @param {string} old
      */
     async linkedElsewhere(pair, url, old) {
       const stored = await this.store.server(pair);
-      return serverMoved(stored, url) || stored === null && old !== url && (await this.store.roles(pair)).target.length > 0;
+      if (stored !== null) return serverMoved(stored, url);
+      return (old !== url || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
     }
     /**
      * The server question (bj6.196). Same server: the links stay and `url` is stored as theirs. Another server: the links
@@ -2985,7 +2990,7 @@ ${planLines(plan)}`, "Confirm")) return;
         todo.push(p);
         asked ||= stored !== FORGETTING;
       }
-      const yes = asked ? await this.ask("Server address", `Is this the same Vikunja server at a new address? New address: ${url}. Same server: the links stay. Another server: the links are forgotten and no task is deleted; syncing stops until Activate pair matches tasks by title and due date.`, "Same server", "Another server") : true;
+      const yes = asked ? await this.ask("Server address", `Are the linked tasks on the Vikunja server at this address? Address: ${url}. Same server: the links stay. Another server: the links are forgotten and no task is deleted; syncing stops until Activate pair matches tasks by title and due date.`, "Same server", "Another server") : true;
       if (yes === null) return null;
       const held = [];
       const read = /* @__PURE__ */ new Map();

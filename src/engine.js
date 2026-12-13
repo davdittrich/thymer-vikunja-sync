@@ -153,6 +153,8 @@ export const FORGOTTEN = "(links forgotten)";
  * @param {string | null} stored @param {string} url @param {boolean} initial the run is Activate pair's (allowInitialMatch)
  */
 export const serverHalts = (stored, url, initial) => serverMoved(stored, url) && !(initial && stored === FORGOTTEN);
+/** Links whose server nobody stored (bj6.275): no run may adopt the configured address for them. @param {string | null} stored @param {LocalTask[]} lines */
+export const linksUnplaced = (stored, lines) => stored === null && lines.some((l) => l.meta?.vikunjaId !== undefined);
 /** @param {unknown} e @returns {e is RemoteError | StoreError} */
 export const isTyped = (e) => typeof e === "object" && e !== null && typeof (/** @type {any} */ (e).class) === "string";
 /** @param {number} ms */
@@ -613,6 +615,10 @@ async function run(pair, deps, opts, rep) {
   if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
     rep.halted = "config";
     rep.reason = "meta version is newer than this plugin";
+    return;
+  }
+  if (linksUnplaced(server, local)) {
+    serverHalt(rep, server);
     return;
   }
   const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
@@ -1188,12 +1194,10 @@ async function run(pair, deps, opts, rep) {
     return;
   }
   rep.plan = plan;
-  // Linked lines with no stored server: store it even in a run with no step, or a later address change goes unnoticed (bj6.240).
-  const serverDue = server === null && local.some((l) => l.meta?.vikunjaId !== undefined);
   // Activate pair's apply replaces FORGOTTEN once it ends without an error or a halt, also with an empty plan (bj6.267).
   // A skipped write leaves it: only a later Activate matches by title and due date (bj6.273).
   const finish = server === FORGOTTEN ? async () => { if (!retry) await store.setServer(pair, deps.config.baseUrl); } : null;
-  if (!(await execute(pair, deps, opts, rep, steps, setup, serverDue, finish))) return;
+  if (!(await execute(pair, deps, opts, rep, steps, setup, finish))) return;
   if (opts.allowInitialMatch && retry) {
     rep.halted = "incomplete";
     rep.reason = "a task changed during the apply; run Activate pair again";
@@ -1268,21 +1272,21 @@ const SERVER_MOVED = Symbol("server moved");
 /** @param {Report} rep @param {string | null} server */
 const serverHalt = (rep, server) => {
   rep.halted = "server";
-  rep.reason = server === FORGOTTEN ? "the links are forgotten; Activate pair matches the tasks by title and due date" : `the links belong to ${server}`;
+  rep.reason = server === null ? "the address of the server the links belong to is unknown"
+    : server === FORGOTTEN ? "the links are forgotten; Activate pair matches the tasks by title and due date" : `the links belong to ${server}`;
 };
 
 /**
  * Steps 5 and 6 of a run: the gate, the lease, the steps in stage order and, at the end of a full run, the log trim.
  * @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep its `plan` and `breaker` are set
  * @param {Step[]} steps sorted by stage @param {() => Promise<void>} setup the writes that wait for the lease (bj6.206)
- * @param {boolean} setupDue setup must run even with no step (bj6.240)
  * @param {(() => Promise<void>) | null} finish the last write under the lease, after the log trim (bj6.267)
  * @returns {Promise<boolean>} true when every step ran: the report step follows
  */
-async function execute(pair, deps, opts, rep, steps, setup, setupDue, finish) {
+async function execute(pair, deps, opts, rep, steps, setup, finish) {
   const { store } = deps;
   const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
-  const writes = steps.length > 0 || setupDue || finish !== null;
+  const writes = steps.length > 0 || finish !== null;
   // 5. Gate: no writes ends here; the breaker comes before the lease.
   if (writes && rep.breaker && !authorized) {
     rep.halted = "breaker";

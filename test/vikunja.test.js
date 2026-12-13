@@ -1481,6 +1481,7 @@ describe("G10: request counts match each row of the budget table", () => {
     const pair = { id: "p1", collectionGuid: "C1", projectId: 1, deleteMode, prefer: "none", active: true };
     await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
     await store.clearRebuild(pair);
+    await store.setServer(pair, BASE);
     const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
     const guids = Array.from({ length: n }, (_, i) => {
       const t = task({ title: `T${i}`, labels: ["known"] });

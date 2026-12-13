@@ -103,7 +103,7 @@ describe("auth halt (bj6.23)", () => {
 describe("Activate names the new target record (bj6.25)", () => {
   /** @param {any} p @param {string[]} asked @param {unknown[]} created */
   function wire(p, asked, created) {
-    p.store = { roles: async () => ({ target: [] }), server: async () => null, ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
+    p.store = { roles: async () => ({ target: [] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
     p.ui.getActivePanel = () => null;
     p.ui.getPanels = () => [];
     p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (asked.push(m), true);
@@ -321,6 +321,7 @@ describe("Sync now confirms the plan it showed (bj6.46)", () => {
     const remote = fakeRemote();
     const pr = { ...pair("p1", 1), collectionGuid: "C1" };
     await store.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    await store.setServer(pr, "https://v.example");
     const target = /** @type {string} */ ((await store.roles(pr)).target[0]);
     const box = { t: 1_800_000_000_000 };
     const deps = { store, remote, cache: newCache(), instance: "A", now: () => box.t, config: { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [pr] }, authBaseUrl: "https://v.example", sleep: async (/** @type {number} */ ms) => void (box.t += ms) };
@@ -608,7 +609,7 @@ describe("every saved pair has an Activate button (bj6.120)", () => {
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
     const seen = { scans: 0 };
     /** @type {any[]} */ const created = [];
-    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
+    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
     await p.renderSettings({ getElement: () => root });
     const button = nodes(root).find((n) => n.tag === "button" && /ctivate$/.test(n.textContent ?? ""));
     return { p, button, seen, created };
@@ -1026,7 +1027,7 @@ describe("a refused navigation is told (bj6.224)", () => {
 
 describe("the halt texts of the server check and the unload (bj6.196, bj6.209)", () => {
   for (const [halted, reason, re] of /** @type {Array<[string, string | undefined, RegExp]>} */ ([
-    ["server", "the links belong to https://old.example", /server address changed.*Activate pair.*https:\/\/old\.example/],
+    ["server", "the links belong to https://old.example", /not confirmed.*Activate pair.*https:\/\/old\.example/],
     ["cancelled", undefined, /unloaded/],
   ])) {
     test(halted, async () => {
@@ -1042,7 +1043,7 @@ describe("the halt texts of the server check and the unload (bj6.196, bj6.209)",
 describe("a new server address asks whether it is the same server (bj6.196)", () => {
   const OLD = "https://vikunja.example";
   const NEW = "https://new.example";
-  const QUESTION = /Is this the same Vikunja server at a new address\?/;
+  const QUESTION = /Are the linked tasks on the Vikunja server at this address\?/;
   /** @param {{ stored?: string | null, linked?: boolean }} [o] */
   async function world({ stored = OLD, linked = true } = {}) {
     const pr = { ...pair("a"), collectionGuid: "C1" };
@@ -1181,6 +1182,29 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
       await w.p.activate("a");
       return { ...w, runs };
     }
+
+    for (const [pick, links, stored] of /** @type {const} */ ([["same", 1, OLD], ["other", 0, engine.FORGOTTEN]])) {
+      test(`links with no stored address: Activate takes the active pair and asks, ${pick} server (bj6.275)`, async () => {
+        const w = await world({ stored: null });
+        answer(w.p, pick);
+        const remote = fakeRemote();
+        w.p.makeRemote = () => ({ remote, auth: { baseUrl: OLD, token: TOKEN } });
+        const real = w.p.ask.bind(w.p);
+        w.p.ask = async (/** @type {string} */ t, /** @type {string} */ m, /** @type {any[]} */ ...rest) => (QUESTION.test(m) ? real(t, m, ...rest) : false); // the plan is not confirmed
+        await w.p.activate("a");
+        assert.equal(toasts.filter((t) => QUESTION.test(t.message)).length, 1, "asked once");
+        assert.deepEqual([await w.links(), await w.st.server(w.pr), w.saved.length], [links, stored, 0]);
+      });
+    }
+
+    test("an active pair with a target, no links and no stored address is not taken (bj6.275)", async () => {
+      const w = await world({ stored: null });
+      const [line] = await w.st.list(w.pr);
+      await w.st.setMeta(line.guid, null);
+      w.p.runCommand = async () => assert.fail("no run");
+      await w.p.activate("a");
+      assert.match(toasts.at(-1).message, /already active/);
+    });
 
     test("an active pair with a target whose links belong elsewhere is taken; same server: stored, then the dry run again", async () => {
       const w = await activate("same");
@@ -1464,18 +1488,17 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
     assert.equal(await failed.links(), 2);
   });
 
-  test("the plugin asks exactly when run() halts 'server', and also for links with no stored address when the address changes (bj6.243, bj6.254)", async () => {
+  test("the plugin asks exactly when run() halts 'server', also for links with no stored address (bj6.243, bj6.254, bj6.275)", async () => {
     for (const stored of [null, OLD, NEW]) {
       for (const url of [OLD, NEW]) {
         const w = await world({ stored });
         const config = { ...w.p.cfg, baseUrl: url };
         const r = await sync(w.pr, { store: w.st, remote: fakeRemote(), cache: newCache(), instance: "i", now: Date.now, config, authBaseUrl: url, cancelled: () => false }, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false });
-        const moved = /** @type {any} */ (engine).serverMoved(stored, url);
-        assert.equal(r.halted === "server", moved, `${stored} / ${url}: run`);
-        assert.equal(await w.p.linkedElsewhere(w.pr, url, url), moved, `${stored} / ${url}: plugin`);
-        // The settings know the old address: links stored before the address count as the old one's.
+        const halts = stored === null || /** @type {any} */ (engine).serverMoved(stored, url); // the world has a link (bj6.275)
+        assert.equal(r.halted === "server", halts, `${stored} / ${url}: run`);
+        assert.equal(await w.p.linkedElsewhere(w.pr, url, url), halts, `${stored} / ${url}: plugin`);
         const old = url === OLD ? NEW : OLD;
-        assert.equal(await w.p.linkedElsewhere(w.pr, url, old), stored === null || moved, `${stored} / ${old} to ${url}: plugin`);
+        assert.equal(await w.p.linkedElsewhere(w.pr, url, old), halts, `${stored} / ${old} to ${url}: plugin`);
       }
     }
   });

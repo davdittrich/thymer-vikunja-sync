@@ -99,15 +99,16 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
 ## Change the server address
 
 The links between tasks belong to one server. The plugin stores that server
-address with each pair. **Save** asks "Is this the same Vikunja server at a new
-address?" when you change the address and, for a pair:
+address with each pair. **Save** asks "Are the linked tasks on the Vikunja
+server at this address?" when you change the address and, for a pair:
 
 * the stored address differs from the new one; or
 * no address is stored and the pair has a target record.
 
 Enter the token for the new address first. **Activate** asks the same question
 when the stored address differs from the configured one, for example after an
-edit outside the settings.
+edit outside the settings. It also asks when the pair has linked tasks but no
+stored address, for example after you change the project of a pair.
 
 * **Same server:** the links stay.
 * **Another server:** the plugin forgets the links and deletes no task. It
@@ -134,7 +135,7 @@ These messages can appear:
 
 | Message | Meaning |
 | --- | --- |
-| "the server address changed: run Activate pair to decide" | The links belong to another address, or they are forgotten ("the links are forgotten" follows). A run that starts with this sends no request and writes nothing. If the stored address changes during a run, the run stops and releases its lease. |
+| "the server of the linked tasks is not confirmed: run Activate pair to decide" | The links belong to another address, or they are forgotten ("the links are forgotten" follows), or no address is stored for them ("the address of the server the links belong to is unknown" follows). A run that starts with this sends no request and writes nothing. If the stored address changes during a run, the run stops and releases its lease. |
 | "activation not finished" | A task changed while Activate pair wrote, and the plugin skipped that write. Run Activate pair again. |
 | "stopped: the plugin was unloaded" | Thymer unloaded or reloaded the plugin during a run. |
 | "Thymer did not save the configuration." | Thymer refused to store the settings. |
@@ -170,7 +171,7 @@ All commands are in the command palette. A command acts on the pair of the
 open collection. If no pair matches, Sync now, Dry run and Audit act on every
 pair. Open conflict log and Restore deleted task open the record of the first
 pair only. Activate pair takes the first one that is inactive, has lost its
-target record, or has links to another server address.
+target record, or has links to another or an unknown server address.
 
 | Command | What it does |
 | --- | --- |

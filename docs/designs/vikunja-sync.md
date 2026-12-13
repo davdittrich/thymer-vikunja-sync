@@ -639,6 +639,15 @@ also halts as `server` when the stored address changes after it started: it
 checks at the lease confirmation and at each renewal, and releases its lease.
 One rule (`serverHalts`) decides at all three points.
 
+A run also halts as `server`, before any request or write, when a line of the
+pair is linked and the plugin has stored no server for it (`linksUnplaced`).
+The plugin does not know where the links belong, so no run adopts the
+configured server. This includes the run of "Activate pair". A run stores the
+address under the lease before its first link write, so an interrupted run
+leaves no such link. This state exists only if the record that held the value is
+no longer the target (for example after you change the project of a pair), or
+if an unreleased build made the links.
+
 The stored value can also be one of two markers. `forgetLinks` stores
 `FORGETTING` first and `FORGOTTEN` last. `FORGETTING` halts every run.
 `FORGOTTEN` halts every run except the one of "Activate pair" (the run with
@@ -653,10 +662,11 @@ not become active. A dry run, a failed or cancelled apply, or a cancelled confir
 leaves `FORGOTTEN`, so the automatic runs stay halted. The state lives in the
 data only; the configuration and the active flag of the pair do not change.
 
-Save asks "Is this the same Vikunja server at a new address?" when you change the
+Save asks "Are the linked tasks on the Vikunja server at this address?" when you change the
 address and a pair either stores a different address, or stores none and has a
 target record. Activate asks when the stored address differs from the configured
-one (an edit outside the settings).
+one (an edit outside the settings), or when none is stored and the pair has a
+target record and linked lines.
 
 *   **Same server:** the links stay and the new address is stored.
 *   **Another server:** `forgetLinks` runs and no task is deleted. The answer
@@ -681,7 +691,7 @@ holds one, it changes nothing and says so. It renews a lease before each write
 and refuses the write if that lease already ran out; at the end it releases the
 leases.
 
-The status texts are "the server address changed: run Activate pair to decide"
+The status texts are "the server of the linked tasks is not confirmed: run Activate pair to decide"
 (`server`; with `FORGOTTEN` the reason says the links are forgotten and that
 Activate pair matches by title and due date), "activation not finished"
 (`incomplete`) and "stopped: the plugin was unloaded" (`cancelled`).
