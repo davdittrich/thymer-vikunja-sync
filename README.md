@@ -114,6 +114,12 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
    writes nothing before you choose **Confirm**.
 5. After the run succeeds, the pair becomes active.
 
+If Activate creates or adopts the target record, a marked Vikunja task whose
+Thymer line is gone gets a line again. This rebuilds a lost target record. It
+also brings back a line you deleted before that Activate. The confirm list
+shows it as a create in Thymer. This stays on until one complete run finishes
+without errors.
+
 ## Commands
 
 All commands are in the command palette. A command acts on the pair of the
@@ -150,7 +156,12 @@ Both ways:
 * done (a canceled Thymer task counts as done);
 * due date, and start date (from a date range in the Thymer line);
 * labels that are valid hashtags (letters, digits, `-` and `/`);
-* description (plain note lines directly under the task);
+* description (plain note lines directly under the task). Thymer drops many
+  invisible characters: tabs, no-break and other special spaces, line
+  separators, zero-width characters and control characters. The plugin turns
+  them into a space or a line break, or removes them. An emoji made of several
+  parts shows as separate parts in Thymer. Vikunja keeps your characters until
+  you change that text in Thymer;
 * subtasks (task lines under task lines).
 
 Not synced:
@@ -182,7 +193,8 @@ Each synced Vikunja task also carries a link marker: the token
 
 ## Deletions
 
-Each pair chooses a mode. Both modes write a tombstone first.
+Each pair chooses a mode. Both modes write a tombstone first. While a
+tombstone is unticked, a retry for the same deleted line adds no second one.
 
 * **flag** (default). A task deleted on one side stays on the other side and
   gets the reserved tag or label above.
@@ -326,9 +338,10 @@ The build uses the Thymer plugin SDK files from commit
 * **Two devices.** Syncing meta to a second device, the lock delay between two
   devices, and a lock shared between two browser tabs were not tested.
 * **Two devices, lease.** The lease that keeps two devices apart is best
-  effort. The plugin renews it only between steps. A step that takes longer
-  than about 60 seconds, for example after repeated "slow down" answers, can
-  outlast it. Then a second device can write the same pair.
+  effort. While it writes, the plugin renews it every 30 seconds, between
+  steps and before each Vikunja request attempt. If it finds the lease lost,
+  the run stops. A step that takes much longer than a minute without a request
+  can outlast the lease. Then a second device can write the same pair.
 * **Records take no meta.** Roles and the lease use a reserved first line in
   the record. Do not edit it.
 * **Duplicates** can exist for a short time if two devices create a task at

@@ -30,7 +30,7 @@ var plugins = (() => {
   var TOMBSTONE_KEEP = 500;
   var HISTORY_KEEP = 500;
   var LEASE_MS = 12e4;
-  var LEASE_RENEW_MS = 6e4;
+  var LEASE_RENEW_MS = 3e4;
   var LEASE_CONFIRM_MS = 2e3;
   var LEASE_FUTURE_CAP_MS = 24e4;
   var ORPHAN_GRACE_MS = 10 * 6e4;
@@ -83,14 +83,18 @@ var plugins = (() => {
     return Number.isNaN(t) ? null : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
   }
   __name(normDate, "normDate");
+  var LINE_BREAK = /[\x85\p{Zl}\p{Zp}]/gu;
+  var BLANK = /(?! )[\t\f\v\p{Zs}]/gu;
+  var DROPPED = new RegExp(`(?![\\t\\n])[\\p{Cc}${String.fromCodePoint(6158, 8203, 8204, 8205, 65279, 65532)}]`, "gu");
+  var storable = /* @__PURE__ */ __name((s) => String(s).replace(/\r\n?/g, "\n").replace(LINE_BREAK, "\n").replace(BLANK, " ").replace(DROPPED, ""), "storable");
   function normalize(raw) {
     return {
-      title: String(raw.title ?? "").replace(/\s+/g, " ").trim(),
+      title: storable(raw.title ?? "").replace(/\s+/g, " ").trim(),
       done: Boolean(raw.done),
       due: normDate(raw.due),
       start: normDate(raw.start),
-      labels: [...new Set((raw.labels ?? []).map((s) => String(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
-      description: String(raw.description ?? "").replace(/\r\n?/g, "\n").split("\n").map((s) => s.trimEnd()).join("\n").trim(),
+      labels: [...new Set((raw.labels ?? []).map((s) => storable(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
+      description: storable(raw.description ?? "").split("\n").map((s) => s.trimEnd()).join("\n").trim(),
       // no adapter stores a trailing blank (bj6.109)
       parent: raw.parent ?? null
     };
@@ -189,7 +193,7 @@ var plugins = (() => {
     ), conflicts };
   }
   __name(mergeFields, "mergeFields");
-  async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set()) {
+  async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false) {
     const { store, remote, cache } = deps;
     const localByGuid = new Map(local.map((l) => [l.guid, l]));
     const remoteById = new Map(remoteTasks.map((r) => [r.id, r]));
@@ -389,9 +393,12 @@ var plugins = (() => {
         /** @type {string} */
         r.markerGuid
       );
-      if (!cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
+      if (!rebuild && !cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
       const loc = await store.locate(pair, guid);
-      j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
+      if (rebuild && loc === "gone") {
+        j.newRemote.push(r);
+        j.goneKnown.push(guid);
+      } else j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
     }
     return j;
   }
@@ -466,14 +473,14 @@ var plugins = (() => {
     const remoteTasks = [...new Map(listing.tasks.map((r) => [r.id, r])).values()];
     const tombRows = await store.readLog(pair, "tombstone");
     const conflictRows = await store.readLog(pair, "conflict");
-    const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)));
+    const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true);
     counts.skipped += j.skipped;
     const { localByGuid, remoteById } = j;
     let retry = false;
     const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
     for (const r of j.parkedR) parkedRemote.set(r.id, r);
     for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
-    const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
+    const unmatchedR = [...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched"));
     const pairedL = new Set(j.pairs.map((p) => p.l.guid));
     const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched") && !pairedL.has(l.guid)), (l) => keyOf(l.task));
     const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
@@ -482,7 +489,16 @@ var plugins = (() => {
     let newRemote = j.newRemote;
     const takenL = /* @__PURE__ */ new Set();
     const takenR = /* @__PURE__ */ new Set();
-    for (const [k, xs] of groupBy(newLocal, (x) => keyOf(x.l.task))) {
+    const markedR = new Map(unmatchedR.flatMap((r) => r.markerGuid === null ? [] : [[r.markerGuid, r]]));
+    for (const { l } of newLocal) {
+      const r = markedR.get(l.guid);
+      if (!r) continue;
+      j.pairs.push({ l, r, base: null, needMarker: false, mode: "match", unparkR: true });
+      takenL.add(l.guid);
+      takenR.add(r.id);
+    }
+    const tagR = groupBy(unmatchedR.filter((r) => !takenR.has(r.id)), (r) => keyOf(r.task));
+    for (const [k, xs] of groupBy(newLocal.filter((x) => !takenL.has(x.l.guid)), (x) => keyOf(x.l.task))) {
       const tagged = tagR.get(k);
       if (xs.length === 1 && tagged?.length === 1) {
         const [x, r] = [
@@ -581,7 +597,11 @@ var plugins = (() => {
       /** @type {string} */
       row.entry.guid
     ));
-    const tomb = /* @__PURE__ */ __name((entry) => ({ ...entry, at: deps.now(), mode: pair.deleteMode }), "tomb");
+    const tombOnce = /* @__PURE__ */ __name(async (entry) => {
+      const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
+      if (tombRows.some((row) => row.picked !== true && sameLoss(row.entry))) return;
+      await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+    }, "tombOnce");
     for (const p of j.pairs) {
       const { l, r } = p;
       const { Lv, Rv, m } = (
@@ -670,7 +690,7 @@ var plugins = (() => {
           }
           if (has(toLocal)) {
             const parentArg = toLocalParent ? toLocal.parent == null ? null : idToGuid.get(toLocal.parent) ?? null : void 0;
-            const res = await store.update(l.guid, toLocal, l.task, parentArg);
+            const res = await store.update(l.guid, toLocal, l.task, parentArg, pair);
             if (res === "stale") {
               counts.stale++;
               retry = true;
@@ -711,6 +731,7 @@ var plugins = (() => {
       await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
       return true;
     }, "markLine");
+    const waiting = /* @__PURE__ */ new Set();
     const depthL = /* @__PURE__ */ new Map();
     const lineDepth = /* @__PURE__ */ __name((guid, guard = 0) => {
       const memo = depthL.get(guid);
@@ -726,6 +747,7 @@ var plugins = (() => {
         stage: 10 + lineDepth(l.guid),
         writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
         async run() {
+          if (waiting.has(l.guid)) return;
           const pg = lpar(l);
           await createTask(l.guid, { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null });
           counts.created++;
@@ -770,6 +792,7 @@ var plugins = (() => {
       const up = par === null ? void 0 : tickedByVid.get(par);
       return up && up !== row && guard < 1e3 ? 1 + restoreDepth(up, guard + 1) : 0;
     }, "restoreDepth");
+    const restoring = new Map(j.liveL.flatMap((l) => l.restores === void 0 ? [] : [[l.restores, l]]));
     for (const row of ticked) {
       const e = (
         /** @type {TombstoneEntry} */
@@ -783,7 +806,7 @@ var plugins = (() => {
       const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", row.id), "drop");
       const recreate = /* @__PURE__ */ __name(async () => {
         const { pg, t } = nest(sv);
-        const guid = await store.create(pair, t, null, pg, e.recordGuid);
+        const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id }, pg, e.recordGuid);
         await drop();
         await createTask(guid, t);
         counts.restored++;
@@ -797,7 +820,29 @@ var plugins = (() => {
         /** @type {PlannedWrite["op"]} */
         "restore"
       );
-      if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
+      let stage = 30 + restoreDepth(row);
+      const marked = restoring.get(row.id);
+      if (marked) {
+        op = "resolve";
+        stage = 5;
+        body = /* @__PURE__ */ __name(async () => {
+          const fix = {};
+          if (!marked.task.done && sv.done) fix.done = true;
+          const d = marked.task.description;
+          if (d !== sv.description && (d === "" || sv.description.startsWith(`${d}
+`))) fix.description = sv.description;
+          if (has(fix)) {
+            if (await store.update(marked.guid, fix, marked.task, void 0, pair) === "stale") {
+              counts.stale++;
+              retry = true;
+              waiting.add(marked.guid);
+              return;
+            }
+            Object.assign(marked.task, fix);
+          }
+          await drop();
+        }, "body");
+      } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
         op = "resolve";
         body = /* @__PURE__ */ __name(async () => {
           if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null);
@@ -847,7 +892,8 @@ var plugins = (() => {
           }, "body");
         } else side = "thymer";
       }
-      steps.push({ stage: op === "resolve" ? 80 : 30 + restoreDepth(row), writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
+      if (op === "resolve" && !marked) stage = 80;
+      steps.push({ stage, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
     const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
@@ -860,7 +906,7 @@ var plugins = (() => {
             counts.parked++;
             return;
           }
-          await store.log(pair, "tombstone", tomb({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" }));
+          await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
           if (del) {
             await remove();
             counts.deleted++;
@@ -892,7 +938,7 @@ var plugins = (() => {
         stage: 70,
         writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
         async run() {
-          await store.log(pair, "tombstone", tomb({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null }));
+          await tombOnce({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null });
           await remote.remove(d.loser.id);
           counts.deleted++;
           counts.repaired++;
@@ -937,60 +983,8 @@ var plugins = (() => {
       return;
     }
     rep.plan = plan;
-    const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
-    if (plan.length && tripped && !authorized) {
-      rep.halted = "breaker";
-      return;
-    }
-    let lastRenew = 0;
-    let held = false;
-    const sleep = deps.sleep ?? timer;
-    try {
-      if (plan.length) {
-        const now = deps.now();
-        const cur = await store.lease(pair);
-        if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) {
-          rep.halted = "lease";
-          return;
-        }
-        await store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
-        held = true;
-        await sleep(LEASE_CONFIRM_MS);
-        if ((await store.lease(pair))?.instance !== deps.instance) {
-          rep.halted = "lease";
-          return;
-        }
-        lastRenew = deps.now();
-      }
-      for (const s of steps) {
-        if (deps.now() - lastRenew >= LEASE_RENEW_MS) {
-          if ((await store.lease(pair))?.instance !== deps.instance) {
-            held = false;
-            rep.halted = "lease";
-            return;
-          }
-          await store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
-          lastRenew = deps.now();
-        }
-        await s.run();
-      }
-      if (opts.kind === "full" && held) {
-        const tombs = await store.readLog(pair, "tombstone");
-        if (tombs.length > TOMBSTONE_KEEP) {
-          const byAge = tombs.map((row, i) => ({ row, i })).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
-          for (const { row } of byAge.slice(0, tombs.length - TOMBSTONE_KEEP)) await store.dropLog(pair, "tombstone", row.id);
-        }
-        const hist = await store.readLog(pair, "history");
-        for (const row of hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP))) await store.dropLog(pair, "history", row.id);
-      }
-    } finally {
-      if (held) {
-        try {
-          if ((await store.lease(pair))?.instance === deps.instance) await store.setLease(pair, null);
-        } catch {
-        }
-      }
-    }
+    if (!await execute(pair, deps, opts, rep, steps)) return;
+    if (roles.rebuild && isComplete) await store.clearRebuild(pair);
     for (const l of local) {
       const id = guidToId.get(l.guid);
       if (id === void 0) cache.knownLinks.delete(l.guid);
@@ -1009,6 +1003,80 @@ var plugins = (() => {
     }
   }
   __name(run, "run");
+  var LEASE_LOST = /* @__PURE__ */ Symbol("lease lost");
+  async function execute(pair, deps, opts, rep, steps) {
+    const { store } = deps;
+    const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
+    if (steps.length && rep.breaker && !authorized) {
+      rep.halted = "breaker";
+      return false;
+    }
+    let lastRenew = 0;
+    let held = false;
+    const sleep = deps.sleep ?? timer;
+    try {
+      if (steps.length) {
+        const now = deps.now();
+        const cur = await store.lease(pair);
+        if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) {
+          rep.halted = "lease";
+          return false;
+        }
+        await store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
+        held = true;
+        await sleep(LEASE_CONFIRM_MS);
+        if ((await store.lease(pair))?.instance !== deps.instance) {
+          rep.halted = "lease";
+          return false;
+        }
+        lastRenew = deps.now();
+      }
+      const renew = /* @__PURE__ */ __name(async () => {
+        if (deps.now() - lastRenew < LEASE_RENEW_MS) return;
+        if ((await store.lease(pair))?.instance !== deps.instance) throw LEASE_LOST;
+        await store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
+        lastRenew = deps.now();
+      }, "renew");
+      if (held) deps.remote.onRequest(renew);
+      try {
+        for (const s of steps) {
+          await renew();
+          await s.run();
+        }
+        if (opts.kind === "full" && held) {
+          const tombs = await store.readLog(pair, "tombstone");
+          if (tombs.length > TOMBSTONE_KEEP) {
+            const byAge = tombs.map((row, i) => ({ row, i })).filter((x) => x.row.picked !== true).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
+            for (const { row } of byAge.slice(0, tombs.length - TOMBSTONE_KEEP)) {
+              await renew();
+              await store.dropLog(pair, "tombstone", row.id);
+            }
+          }
+          const hist = await store.readLog(pair, "history");
+          for (const row of hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP))) {
+            await renew();
+            await store.dropLog(pair, "history", row.id);
+          }
+        }
+      } catch (e) {
+        if (e !== LEASE_LOST) throw e;
+        held = false;
+        rep.halted = "lease";
+        return false;
+      } finally {
+        deps.remote.onRequest(null);
+      }
+    } finally {
+      if (held) {
+        try {
+          if ((await store.lease(pair))?.instance === deps.instance) await store.setLease(pair, null);
+        } catch {
+        }
+      }
+    }
+    return true;
+  }
+  __name(execute, "execute");
   function sameTask(a, b, withParent = true) {
     return FIELDS.every((f) => f === "parent" && !withParent || same(a[f], b[f]));
   }
@@ -1170,6 +1238,11 @@ var plugins = (() => {
     ) };
   }
   __name(readMeta, "readMeta");
+  function restoresOf(meta) {
+    const m = typeof meta === "string" ? json(meta) : meta;
+    return typeof m?.restores === "string" ? { restores: m.restores } : {};
+  }
+  __name(restoresOf, "restoresOf");
   var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
   function untitled(task, meta) {
     const b = meta?.base;
@@ -1181,7 +1254,7 @@ var plugins = (() => {
     for (const line of lines) {
       if (parentOf(line) !== null) continue;
       const c = json(line.props?.[ROLE_KEY]);
-      if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, line };
+      if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, rebuild: c.rebuild === true, line };
     }
     return null;
   }
@@ -1288,7 +1361,11 @@ var plugins = (() => {
   }
   __name(scan, "scan");
   var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
-  var rolesOf = /* @__PURE__ */ __name((all, pair) => ({ target: claims(all, pair, "target").map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid) }), "rolesOf");
+  var rolesOf = /* @__PURE__ */ __name((all, pair) => {
+    const target = claims(all, pair, "target");
+    return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true };
+  }, "rolesOf");
+  var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...rebuild ? { rebuild } : {} }), "claimJson");
   var inScope = /* @__PURE__ */ __name((s) => !s.claim || s.claim.role === "target", "inScope");
   var freeRecord = /* @__PURE__ */ __name((all, guid) => all.find((s) => s.rec.guid === guid && !s.claim), "freeRecord");
   var asSegs = /* @__PURE__ */ __name((s) => (
@@ -1362,7 +1439,7 @@ var plugins = (() => {
               const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
               const meta = readMeta(l.props?.[META_KEY]);
               const titled = untitled(task, meta);
-              if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved });
+              if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
             }
           }
           return out;
@@ -1381,8 +1458,10 @@ var plugins = (() => {
           let tail;
           if (parentGuid) {
             parent = await fresh("create", parentGuid);
+            if (parent.getTaskStatus() === null) throw storeError("create", `parent ${parentGuid} is no task line`);
             rec = parent.getRecord();
             tail = tails.get(rec.guid) ?? { rec, lines: await rec.getLineItems(false) };
+            if (!inScope({ claim: claimOf(tail.lines) })) throw storeError("create", `parent ${parentGuid} is in a log record`);
           } else {
             const cached = recordGuid ? void 0 : tails.get(known.get(pair.id)?.target[0] ?? "");
             const home = cached ?? (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : void 0) ?? await claimed(pair, "target");
@@ -1412,21 +1491,26 @@ var plugins = (() => {
           }
           return made.guid;
         },
-        async update(guid, changed, expect, parentGuid) {
-          const line = await lineOf(data, guid);
+        /** @param {Pair} [pair] known: a new parent in another collection is out of scope (bj6.111) */
+        async update(guid, changed, expect, parentGuid, pair) {
+          const hit = await data.getLineItem(guid);
+          const line = hit ?? await lineOf(data, guid);
           if (!line || line.getTaskStatus() === null) return "stale";
           const rec = line.getRecord();
-          const lines = await rec.getLineItems(false);
-          const byGuid = new Map(lines.map((l) => [l.guid, l]));
-          const kids = lines.filter((l) => l.parent_guid === guid);
+          const { up, below } = hit ? await line.getTreeContext().then(({ ancestors, descendants }) => ({ up: ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null, below: descendants })) : await rec.getLineItems(false).then((lines) => ({ up: taskAncestor(line, new Map(lines.map((l) => [l.guid, l]))), below: lines }));
+          const kids = below.filter((l) => l.parent_guid === guid);
           let move = null;
-          if (parentGuid !== void 0 && parentGuid !== taskAncestor(line, byGuid)) {
+          if (parentGuid !== void 0 && parentGuid !== up) {
             const np = parentGuid === null ? null : await lineOf(data, parentGuid);
             if (parentGuid !== null && (!np || np.getTaskStatus() === null)) return "stale";
-            const room = np ? await np.getRecord().getLineItems(false) : lines;
+            const home = np ? np.getRecord() : rec;
+            const room = await home.getLineItems(false);
+            if (!inScope({ claim: claimOf(room) })) return "stale";
+            if (np && pair && !(await (await collection(pair)).getAllRecords()).some((r) => r.guid === home.guid)) return "stale";
             move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
           }
-          const notes = kids.filter((k) => isNote(k, parentSet(lines)));
+          const parents = parentSet(below);
+          const notes = kids.filter((k) => isNote(k, parents));
           const { task: read } = readLine(sdk, line, notes);
           const now = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
           const want = normalize(expect);
@@ -1558,7 +1642,13 @@ var plugins = (() => {
           const { holder } = await logHolder(pair, kind);
           const line = holder?.lines.find((l) => l.guid === id);
           if (!holder || !line) return;
-          const below = /* @__PURE__ */ __name((g) => holder.lines.filter((l) => l.parent_guid === g).flatMap((l) => [...below(l.guid), l]), "below");
+          const kids = groupBy(holder.lines, (l) => l.parent_guid);
+          const seen = /* @__PURE__ */ new Set([id]);
+          const below = /* @__PURE__ */ __name((g) => (kids.get(g) ?? []).flatMap((l) => {
+            if (seen.has(l.guid)) throw storeError("dropLog", `parent cycle at line ${l.guid}`);
+            seen.add(l.guid);
+            return [...below(l.guid), l];
+          }), "below");
           for (const l of [...below(id), line]) ok("dropLog", [await l.delete()]);
         },
         async roles(pair) {
@@ -1583,9 +1673,14 @@ var plugins = (() => {
               rec = guid ? data.getRecord(guid) : null;
               if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
             }
-            ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: JSON.stringify({ role, projectId: pair.projectId }) })]);
+            ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
           }
           return remember(pair, await scanPair(pair));
+        },
+        async clearRebuild(pair) {
+          const target = await claimed(pair, "target");
+          if (!target?.claim) throw storeError("clearRebuild", "target record missing");
+          if (target.claim.rebuild) ok("clearRebuild", [await target.claim.line.setMetaProperty(ROLE_KEY, claimJson("target", pair, false))]);
         }
       }
     );
@@ -1705,7 +1800,7 @@ var plugins = (() => {
     return lines.slice(a, b).join("\n");
   }
   __name(htmlToText, "htmlToText");
-  var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l).replace(/\t/g, "&#9;").replace(/^ /, "&#32;")}</p>`).join(""), "textToHtml");
+  var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "textToHtml");
   var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
   var pairParents = /* @__PURE__ */ __name((t) => (t.related_tasks?.parenttask ?? []).filter((p) => p.project_id === void 0 || p.project_id === t.project_id).map((p) => p.id), "pairParents");
   function toRemote(t) {
@@ -1760,6 +1855,7 @@ var plugins = (() => {
     let tail = Promise.resolve();
     let compositeOk = true;
     let labelIndex = null;
+    let hook = null;
     async function once(method, path, { query, body, auth = true }) {
       const gap = lastStart + MIN_GAP_MS - now();
       if (gap > 0) await sleep(gap);
@@ -1806,6 +1902,7 @@ var plugins = (() => {
     function request(method, path, o = {}) {
       const run2 = tail.then(async () => {
         for (let n = 0; ; n++) {
+          if (hook) await hook();
           const r = await once(method, path, o);
           if (r.ok) return r;
           const e = r.err;
@@ -2035,6 +2132,9 @@ var plugins = (() => {
       },
       async remove(id) {
         await request("DELETE", `/tasks/${id}`);
+      },
+      onRequest(fn) {
+        hook = fn;
       }
     };
     return remote;

@@ -104,7 +104,8 @@ the goal fails. The goal's test must rule out its false pass.
         comparing "Audit" with counts taken directly from each side.
 *   **G3. No lost tasks.** The plugin removes a task only in two cases: the
     user turned on real deletion for the pair, or a Vikunja copy equals its
-    original (G2). Every removal writes a tombstone first. A tombstone holds
+    original (G2). Every removal writes a tombstone first (a retried removal
+    reuses its unticked one). A tombstone holds
     the surviving side's current task and, when Thymer survives, the last
     synced state. "Restore deleted task" opens the tombstone record; ticking a
     tombstone restores the task. Child tasks of a deleted line are moved up,
@@ -334,12 +335,26 @@ form, so a value that converts the same way on both sides never looks changed.
 
 | Field | Thymer source | Vikunja source | Normal form |
 | --- | --- | --- | --- |
-| title | line text without the date and the hashtags | `title` | trimmed, inner whitespace collapsed |
+| title | line text without the date and the hashtags | `title` | blank characters as below, trimmed, inner whitespace collapsed |
 | done | status `done` or `canceled` | `done` | true or false |
 | due, start | first date in the line; a range gives start and due | `due_date`, `start_date` | a date, a UTC date-time to the second, or none |
 | labels | hashtag segments, reserved tags excluded | labels whose titles are valid hashtags (Q14), reserved labels excluded | lower-case, unique, sorted by code point |
-| description | plain leaf note lines directly under the task | `description` as plain text, marker removed | trimmed, line breaks as `\n` |
+| description | plain leaf note lines directly under the task | `description` as plain text, marker removed | trimmed, line breaks as `\n`, no trailing blank on a line; blank characters as below |
 | parent | nearest ancestor task line in scope | the parent relation to a task in the pair | the parent's Vikunja ID, or none |
+
+**Blank characters.** A live probe of every code point in planes 0 and 1 (and
+the tag characters) showed what Thymer drops from a line: `00`-`1F`, `7F`-`A0`,
+`1680`, `180E`, `2000`-`200D`, `2028`, `2029`, `202F`, `205F`, `3000`, `FEFF`
+and `FFFC`. The plain space, accents, variation selectors and emoji stay. So the
+normal form, for titles, labels and descriptions:
+
+* reads `85`, `2028` and `2029` as a line break;
+* turns tab, form feed, vertical tab and every space separator into a space;
+* removes the rest of the list.
+
+The zero-width joiner is in the list, so a joined emoji shows as its parts in
+Thymer. Vikunja keeps the original text until the sync writes that field, which
+happens when it changes in Thymer.
 
 **Dates.** A date without a time is stored in Vikunja at 12:00 UTC, which
 falls on the same calendar day from UTC−12 to UTC+11, so Vikunja's UI shows
@@ -416,6 +431,16 @@ The join gives each task the first state that matches:
     another device. The age is measured with the device clock, so a clock
     more than 10 minutes ahead turns the grace off. A line that sync delivers
     later than the grace counts as deleted.
+
+    **Rebuild.** When Activate creates or adopts the target record, the target's
+    role carries `rebuild`. The record was lost, so this repairs damage. While
+    the flag is set, a marked task whose line is gone counts as new. It gets a
+    Thymer line again, with no grace wait.
+
+    This also brings back a line the user deleted before that Activate, and the
+    confirm list shows the create. A moved line is still parked. The flag
+    clears after one run with a complete listing that finishes without errors.
+    A cancelled or failed run keeps it.
 8.  **New**: no link.
 
 Every park (moved, deleted, duplicate, unmatched) removes the task's link
@@ -507,7 +532,8 @@ here *(unmeasured)*.
     with the expected values; on a difference it skips the write and leaves
     the task for the next run. A task found gone during an update is also
     left for the next run, whose join and breaker handle it. The lease is
-    renewed inside this loop.
+    renewed between steps and before each Vikunja request attempt; a lost
+    lease halts the run.
 7.  **Report** counts, conflicts, parked tasks, errors and duration.
 
 **Stale-write window.** The Thymer check and its setters run in one
@@ -525,21 +551,34 @@ Each pair chooses a mode; both write a tombstone first.
 | delete (opt-in) | delete the Vikunja task | move the line's child task lines up one level, then delete the line and its leaf note lines |
 
 A tombstone records the two IDs, the deleted side, the time, the reason, the
-surviving side's current task and, when Thymer survives, the base. Restoring
-first checks whether the survivor has meanwhile gained a new link; if so, the
-tombstone is only marked as resolved. Otherwise a flag-mode restore recreates
-the deleted side (a Thymer line goes back to the record it was deleted from
-if that record still exists, otherwise to the target record) and un-parks
-the survivor, and a delete-mode restore
-recreates every missing side. When both sides are gone, the restore creates
-the Thymer line first, with no meta, drops the tombstone, then creates the
-Vikunja task with the marker. A retry after a failure finds the line as a new
-task and adopts by the marker. A tombstone whose line already exists is only
-resolved. A restore recreates the task only: its former
-child tasks stay where they were moved, and nesting them again by hand syncs
-as a parent change. At the end of each full run that holds the pair lease,
-tombstones beyond the newest 500 per pair are removed. A run with no planned
-writes holds no lease and removes nothing.
+surviving side's current task and, when Thymer survives, the base. A deleted
+line gets one tombstone while that tombstone is unticked. A retried park or
+delete adds no second one.
+
+Restoring first checks whether the survivor has meanwhile gained a new link.
+If so, the tombstone is only marked as resolved. Otherwise a flag-mode restore
+recreates the deleted side and un-parks the survivor. A Thymer line goes back
+to the record it was deleted from, or to the target record if that record is
+gone. A delete-mode restore recreates every missing side.
+
+When both sides are gone, the restore creates the Thymer line first, drops the
+tombstone, then creates the Vikunja task with the marker. The new line carries
+a restore mark instead of meta: `{ v, restores: <tombstone entry ID> }`. So it
+still counts as new, and the task's meta replaces the mark.
+
+If the tombstone is still there on a later run, that run finds the marked line
+and makes no second one. It restores the done status and description if they
+are still at their create values. Then it drops the tombstone and creates the
+task. If the user edits the line during this repair, the mark and the tombstone
+stay for the next run.
+
+A tombstone whose line already exists is only resolved. A restore recreates the
+task only. Its former child tasks stay where they were moved, and nesting them
+again by hand syncs as a parent change.
+
+At the end of each full run that holds the pair lease, tombstones beyond the
+newest 500 per pair are removed. A run with no planned writes holds no lease
+and removes nothing.
 
 ### Conflicts
 
@@ -567,7 +606,10 @@ A new pair is inactive: automatic triggers skip it. "Activate pair" first
 asks for the target record: an existing record of the collection, or a new
 one named "Vikunja: <project title>". It creates the two log records
 ("Vikunja sync: conflicts" and "Vikunja sync: tombstones") and stores each
-record's role. Then it shows a dry run. Confirming authorizes exactly that
+record's role. A created or adopted target also gets `rebuild` (see
+[Task states](#task-states)).
+
+Then it shows a dry run. Confirming authorizes exactly that
 plan, breaker included. The confirmation lists the writes by task title, 20 at
 most; a park of a duplicate or unmatched task says which. The apply run
 recomputes the plan, and if it differs from the one shown (titles included), it stops and shows the new plan for a new confirmation.
@@ -593,15 +635,22 @@ matches are parked `unmatched` on both sides (see
     record. A run with planned writes claims it (expiry in 2 minutes), waits
     for the meta sync delay that Q2 measures (2 seconds until then), and
     re-reads it; it executes only if the lease still names
-    this instance. It renews inside the execute loop and clears it at the
-    end, each time only after checking that the lease still names this
-    instance; a run that finds it lost stops at once. A run that finds
-    another instance's valid lease stops with "lease held". A lease more than
-    4 minutes in the future counts as expired, which bounds clock skew. The
-    lease is never written in a dry run. It is best effort in time as well: the
-    run renews it only between steps, so one step longer than about 60 seconds
-    (repeated 429 waits or timeouts) can outlast it, and another device can
-    then claim the pair.
+    this instance.
+
+    While it executes, it renews the lease when 30 s have passed. It checks
+    between steps and before each Vikunja request attempt. It clears the lease
+    at the end. Each renewal and the release first check that the lease still
+    names this instance. A run that finds it lost halts at once.
+
+    A run that finds another instance's valid lease stops with "lease held". A
+    lease more than 4 minutes in the future counts as expired, which bounds
+    clock skew. A dry run never writes the lease.
+
+    The lease is best effort in time as well. One request with a 60 s
+    `Retry-After` wait and a 20 s timeout takes about 80 s. That is below the
+    90 s the lease still has at least. A step that spends longer between two
+    checks, for example in slow Thymer calls, can outlast it. Another device
+    can then claim the pair.
 *   **Full-run cadence** is kept per device: each device runs its own hourly
     full run. That costs each open device about ⌈tasks ÷ page size⌉ reads per
     hour and needs no synced write and no clock agreement.
@@ -946,7 +995,7 @@ says otherwise:
 | `TOMBSTONE_KEEP` | 500 | entries per pair | full-run cleanup |
 | `HISTORY_KEEP` | 500 | entries per pair | full-run cleanup |
 | `LEASE_MS` | 120 000 | ms | lease expiry |
-| `LEASE_RENEW_MS` | 60 000 | ms | lease renewal |
+| `LEASE_RENEW_MS` | 30 000 | ms | lease renewal |
 | `LEASE_CONFIRM_MS` | the meta sync delay Q2 measures; 2 000 until then | ms | wait before re-reading a claim |
 | `LEASE_FUTURE_CAP_MS` | 240 000 | ms | skew bound |
 | `ORPHAN_GRACE_MS` | 600 000 | ms | age before an unknown line's task counts as deleted |
@@ -967,7 +1016,7 @@ says otherwise:
 | `davdittrich.vikunja-sync.lastFull.<pairId>` | `localStorage` | epoch ms |
 | `davdittrich.vikunja-sync.diag` | `localStorage` | diagnostics temporary IDs |
 | `davdittrich.vikunja-sync` | line meta | `Meta` JSON |
-| `davdittrich.vikunja-sync.role` | meta of the reserved first line of the record (Q2: records take no meta) | `{ role, projectId }`, role one of `target`, `conflicts`, `tombstones` |
+| `davdittrich.vikunja-sync.role` | meta of the reserved first line of the record (Q2: records take no meta) | `{ role, projectId, rebuild? }`, role one of `target`, `conflicts`, `tombstones`; `rebuild` only on a target |
 | `davdittrich.vikunja-sync.lease` | meta of the reserved first line of the target record | `{ instance, until }` |
 | `davdittrich.vikunja-sync.entry` | log line meta | `ConflictEntry`, history entry or `TombstoneEntry` JSON |
 
@@ -982,10 +1031,12 @@ Task       = { title: string, done: boolean, due: string | null,
                parent: number | null }               // parent's Vikunja ID
 ReservedKind = "deleted" | "moved" | "duplicate" | "unmatched"
 LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
-               meta: Meta | null, reserved: ReservedKind[] }
+               meta: Meta | null, reserved: ReservedKind[],
+               restores?: string }      // tombstone entry ID of a RestoreMark
 RemoteTask = { id, projectId, updated: string, task: Task,
                markerGuid: string | null, reserved: ReservedKind[] }
 Meta       = { v: 1, vikunjaId: number, base: Task }
+RestoreMark= { v: 1, restores: string }  // reads as no Meta
 Expect     = { local: Task, remote: Task }
 Cache      = { knownLinks: Map<string, number>,
                knownRecords: Map<string, string>,   // guid → record GUID
@@ -999,15 +1050,17 @@ PlannedWrite = { op: "create" | "update" | "park" | "unpark" | "delete" |
                  ref: string | number, changed?: Partial<Task>, expect?: Expect,
                  title: string, why?: ReservedKind }  // prompts name the task; why: a duplicate or unmatched park
 Lease      = { instance: string, until: number }
-Roles      = { target: string[], conflicts: string[], tombstones: string[] }
-                                       // record GUIDs per role, lowest first
+Roles      = { target: string[], conflicts: string[], tombstones: string[],
+               rebuild?: boolean }     // record GUIDs per role, lowest first
 
 TaskStore (src/thymer.js; fake in test/fakes.js)
   list(pair)                    → LocalTask[]       scope minus log records
   locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
-  create(pair, task, meta | null, parentGuid | null, recordGuid?: string | null) → guid
+  create(pair, task, meta | RestoreMark | null, parentGuid | null, recordGuid?: string | null) → guid
                                                      restores pass the original record
-  update(guid, changed: Partial<Task>, expect: Task, parentGuid?) → "done" | "stale"
+  update(guid, changed: Partial<Task>, expect: Task, parentGuid?, pair?) → "done" | "stale"
+                                                     with pair: a move to another
+                                                     collection is "stale"
   setMeta(guid, meta | null)
   park(guid, kind: ReservedKind | null)             null un-parks
   remove(guid)                                       children moved up first
@@ -1019,7 +1072,8 @@ TaskStore (src/thymer.js; fake in test/fakes.js)
   roles(pair)                   → Roles
   ensureRecords(pair, { createTarget?: string, adoptTarget?: string }?) → Roles
                                 creates a missing log record; creates or adopts the target
-                                record only when asked
+                                record only when asked, and then sets rebuild
+  clearRebuild(pair)                                 removes rebuild
 
 TaskRemote (src/vikunja.js; fake in test/fakes.js)
   check()                       → { result: "ok" | RemoteError["class"] | "insecure",
@@ -1035,6 +1089,9 @@ TaskRemote (src/vikunja.js; fake in test/fakes.js)
                                                     null removes the marker
   park(id, kind: ReservedKind | null)
   remove(id)
+  onRequest(hook | null)                             hook runs before every request
+                                                     attempt; its throw stops the
+                                                     request unsent
 
 engine.normalize(raw: Task) → Task
 engine.sync(pair, deps, opts) → Report
@@ -1165,7 +1222,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 *   **Proposed Changes**:
     *   Exports `normalize`, `sync`, `audit`, `configProblem`, the types and the constants.
         `normalize`: trims; collapses inner whitespace in titles; `\r\n` →
-        `\n`; dates to `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`; labels
+        `\n`; maps or removes the characters Thymer drops (see Blank
+        characters); dates to `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`; labels
         lower-cased, deduplicated, sorted by code point.
     *   Validation before any request (`configProblem(config, authBaseUrl)`;
         a failure sets `halted: "config"` and `reason`): unique `collectionGuid` and
@@ -1180,8 +1238,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         (filled by full runs, refreshed by incremental listings) and the
         local list; the per-task write sequence; `expect` values; the breaker
         per pair, before the lease; the lease written only in `apply` with
-        planned writes, renewed in the execute loop when 60 s have passed,
-        cleared in `finally`.
+        planned writes, renewed when 30 s have passed (between steps and before
+        each request attempt), cleared in `finally`.
     *   Parent: the nearest ancestor task line in scope; for Vikunja, the
         `parenttask` relation with the lowest ID inside the pair; a cycle is
         rejected and reported as a warning (`rep.cycles`), not as an error;
@@ -1234,11 +1292,10 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         zero date ↔ none; `htmlToText` / `textToHtml`: the smallest pure-JS
         converter that passes the Q8 fixtures, the same code in Node and the
         browser (for example a linear scan over `p`, `br`, lists, links,
-        emphasis and code, with entities decoded); `textToHtml` writes a tab as
-        `&#9;` and a line's first space as `&#32;`, and `htmlToText` collapses
-        raw white space before it decodes, so both round-trip (the normal form
-        still trims the description as a whole); the marker read, stripped and
+        emphasis and code, with entities decoded); the marker read, stripped and
         rewritten in the Q6 form; reserved labels moved to `reserved`.
+    *   `textToHtml` writes one paragraph per line of normal-form text, which
+        holds no tab. `htmlToText` keeps its spaces, so the text round-trips.
 
     *   **Check.** `check()` reads `/api/v1/info` without the token; a
         version older than `TESTED_VERSION` adds `warning`; then an
