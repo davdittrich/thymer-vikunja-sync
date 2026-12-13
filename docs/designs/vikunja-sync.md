@@ -3,14 +3,11 @@
 *   **Author:** davdittrich
 *   **Status:** Implemented in 0.1.0
 *   **Date:** 2026-12-12
-*   **Source:** [concepts_brief.md](reviews/concepts_brief.md), whose numbered
+*   **Source:** a concepts brief (not published), whose numbered
     decisions (1–31, "Decided by the author") win over its earlier sections.
     Facts are marked *(verified: source)* or *(unverified)*. Drafted with
     EGM (Elephant-Goldfish Model design workflow).
-*   **Later decisions** (details in the review reports:
-    [round 1](reviews/goldfish_review_report_round1.md),
-    [round 2](reviews/goldfish_review_report_round2.md),
-    [round 3](reviews/goldfish_review_report_round3.md)):
+*   **Later decisions** (from three review rounds):
     *   D1: the Vikunja marker holds the Thymer line GUID.
     *   D2: Vikunja is read incrementally between hourly full runs; Thymer is
         read in full, locally, on every run.
@@ -850,11 +847,8 @@ investigated.
 
 ## Alternatives Considered
 
-Decision numbers refer to the brief's
-[decision list](reviews/concepts_brief.md#key-decisions--staging-for-next-steps);
-"brief alternatives" means its
-[Alternatives Weighed](reviews/concepts_brief.md#alternatives-weighed); review
-decisions are in the header's reports.
+Decision numbers point to the brief's decision list; "brief alternatives" means
+its Alternatives Weighed section; review decisions are listed in the header.
 
 ### A. Transport: CalDAV instead of the REST API
 

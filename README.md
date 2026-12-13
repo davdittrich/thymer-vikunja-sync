@@ -509,6 +509,5 @@ The build uses the Thymer plugin SDK files from commit
 ## More
 
 * Design and test results: [docs/designs/vikunja-sync.md](docs/designs/vikunja-sync.md)
-* Review reports: [docs/designs/reviews/](docs/designs/reviews/)
 * Diagnostics plugin (Milestone 0): [diagnostics/README.md](diagnostics/README.md)
 * License: [LICENSE](LICENSE)
