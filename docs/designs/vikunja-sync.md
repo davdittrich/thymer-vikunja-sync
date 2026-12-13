@@ -1,7 +1,7 @@
 # Vikunja Sync for Thymer
 
 *   **Author:** davdittrich
-*   **Status:** Proposed
+*   **Status:** Implemented in 0.1.0
 *   **Date:** 2026-12-12
 *   **Source:** [concepts_brief.md](reviews/concepts_brief.md), whose numbered
     decisions (1–31, "Decided by the author") win over its earlier sections.

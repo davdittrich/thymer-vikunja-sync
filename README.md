@@ -7,11 +7,15 @@ It copies creations, edits, completions and deletions. Plugin ID:
 
 ## Status
 
-Version 0.1.0 ran live on 2026-12-12 against a Vikunja 2.8.0 server. The
-unit tests pass, and so did the six user journeys of the
-[live-run script](docs/live-run.md): first sync, a Thymer task reaching
-Vikunja, the same field changed on both sides, a task deleted by mistake, a
-mass deletion and a server that blocks the plugin.
+Version 0.1.0 passed its live run against a Vikunja 2.8.0 server. The unit
+tests pass. The six user journeys of the [live-run script](docs/live-run.md)
+passed: first sync, a Thymer task reaching Vikunja, the same field changed on
+both sides, a task deleted by mistake, a mass deletion and a server that blocks
+the plugin.
+
+The first five journeys ran again on 2026-12-13 with the released build, in the
+desktop app. A script drove the plugin and answered its pop-ups. The sixth
+journey and the web app were last checked on 2026-12-12.
 
 **Supported platforms:** the Thymer desktop app and the Thymer web app. On both,
 **Test connection** said "Connection ok" (Q1). iOS and Android were not tested
@@ -408,6 +412,8 @@ The build uses the Thymer plugin SDK files from commit
   marked "unverified SDK call", and of the focus and visibility events one fired
   live, which one is not recorded. See the Milestone 0 results in the
   [design](docs/designs/vikunja-sync.md).
+* **Settings panel after Save.** Thymer reloads the plugin after a save, and
+  the open settings panel can turn blank. Open it again from the status bar.
 * **Stale-write window.** Vikunja accepts an update that carries an outdated
   `updated` value (Q11 failed). An edit made on one side between the plugin's
   read and its write can be overwritten.
