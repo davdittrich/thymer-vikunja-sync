@@ -29,6 +29,7 @@ var plugins = (() => {
   var BREAKER = /* @__PURE__ */ __name((links) => Math.max(3, Math.ceil(0.1 * links)), "BREAKER");
   var TOMBSTONE_KEEP = 500;
   var HISTORY_KEEP = 500;
+  var TRIM_CHUNK = 50;
   var LEASE_MS = 12e4;
   var LEASE_RENEW_MS = 3e4;
   var LEASE_CONFIRM_MS = 2e3;
@@ -48,7 +49,12 @@ var plugins = (() => {
   var put = /* @__PURE__ */ __name((o, k, v) => {
     o[k] = v;
   }, "put");
-  var serverMoved = /* @__PURE__ */ __name((stored, url) => stored !== null && stored !== url, "serverMoved");
+  var addressForm = /* @__PURE__ */ __name((url) => {
+    const u = new URL(url);
+    return (u.origin + u.pathname).replace(/\/+$/, "");
+  }, "addressForm");
+  var sameAddress = /* @__PURE__ */ __name((a, b) => a === b || URL.canParse(a) && URL.canParse(b) && addressForm(a) === addressForm(b), "sameAddress");
+  var serverMoved = /* @__PURE__ */ __name((stored, url) => stored !== null && !sameAddress(stored, url), "serverMoved");
   var FORGETTING = "(links being forgotten)";
   var FORGOTTEN = "(links forgotten)";
   var serverHalts = /* @__PURE__ */ __name((stored, url, initial) => serverMoved(stored, url) && !(initial && stored === FORGOTTEN), "serverHalts");
@@ -85,9 +91,12 @@ var plugins = (() => {
     if (/^\d{4}-\d\d-\d\d$/.test(s)) return s;
     if (s.startsWith("0001-01-01")) return null;
     const t = Date.parse(s);
-    return Number.isNaN(t) ? null : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+    if (Number.isNaN(t)) return null;
+    const iso = new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+    return iso.endsWith("T12:00:00Z") ? iso.slice(0, 10) : iso;
   }
   __name(normDate, "normDate");
+  var HASHTAG = /^[\p{L}\p{M}\p{N}\/-]+$/u;
   var LINE_BREAK = /[\x85\p{Zl}\p{Zp}]/gu;
   var BLANK = /(?! )[\t\f\v\p{Zs}]/gu;
   var DROPPED = new RegExp(`(?![\\t\\n])[\\p{Cc}${String.fromCodePoint(6158, 8203, 8204, 8205, 65279, 65532)}]`, "gu");
@@ -98,7 +107,7 @@ var plugins = (() => {
       done: Boolean(raw.done),
       due: normDate(raw.due),
       start: normDate(raw.start),
-      labels: [...new Set((raw.labels ?? []).map((s) => storable(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
+      labels: [...new Set((raw.labels ?? []).map((s) => storable(s).trim().toLowerCase()).filter((s) => HASHTAG.test(s)))].sort(cmpCodePoint),
       description: storable(raw.description ?? "").split("\n").map((s) => s.trimEnd()).join("\n").trim(),
       // no adapter stores a trailing blank (bj6.109)
       parent: raw.parent ?? null
@@ -117,6 +126,8 @@ var plugins = (() => {
     { created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0 }
   ), "zeroCounts");
   var isLoopback = /* @__PURE__ */ __name((host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]", "isLoopback");
+  var isSafeUrl = /* @__PURE__ */ __name((u) => u.protocol === "https:" || u.protocol === "http:" && isLoopback(u.hostname), "isSafeUrl");
+  var redact = /* @__PURE__ */ __name((text, token) => token ? String(text).split(token).join("***") : String(text), "redact");
   var inRange = /* @__PURE__ */ __name((n, lo, hi) => typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi, "inRange");
   function validate(pair, deps) {
     if (!deps.config.pairs.includes(pair)) return "pair is not in the configuration";
@@ -139,14 +150,14 @@ var plugins = (() => {
       projects.add(p.projectId);
       ids.add(p.id);
     }
-    if (c.baseUrl !== authBaseUrl) return "server address differs from the one the token is bound to";
+    if (!sameAddress(c.baseUrl, authBaseUrl)) return "server address differs from the one the token is bound to";
     let u;
     try {
       u = new URL(c.baseUrl);
     } catch {
       return "server address is not a URL";
     }
-    if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback(u.hostname))) return "server address must be https, or http to loopback";
+    if (!isSafeUrl(u)) return "server address must be https, or http to loopback";
     return null;
   }
   __name(configProblem, "configProblem");
@@ -282,12 +293,6 @@ var plugins = (() => {
       }
     }
     async function resolve(vid) {
-      if (isComplete) {
-        const loc = await remote.locate(pair.projectId, vid);
-        if (loc !== "in-scope") return { lost: loc === "gone" ? "gone" : "moved" };
-        const r = await remote.get(vid);
-        return r.projectId === pair.projectId ? { r } : { lost: "moved" };
-      }
       try {
         const r = await remote.get(vid);
         return r.projectId === pair.projectId ? { r } : { lost: "moved" };
@@ -327,11 +332,10 @@ var plugins = (() => {
         continue;
       }
       let r = remoteById.get(vid);
-      let assumed = false;
       if (!r) {
-        if (!isComplete && l.meta && !openGuids.has(l.guid)) {
+        const pg = l.parentGuid === null ? null : localByGuid.get(l.parentGuid)?.meta?.vikunjaId;
+        if (!isComplete && l.meta && !openGuids.has(l.guid) && (pg === void 0 ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
           r = { id: vid, projectId: pair.projectId, updated: "", task: l.meta.base, markerGuid: l.guid, reserved: [] };
-          assumed = true;
         } else {
           const res = await resolve(vid);
           if ("lost" in res) {
@@ -349,17 +353,17 @@ var plugins = (() => {
       const base = l.meta?.base ?? null;
       if (r.markerGuid === l.guid) {
         handledR.add(r.id);
-        j.pairs.push({ l, r, base, needMarker: false, mode: "linked", assumed });
+        j.pairs.push({ l, r, base, needMarker: false, mode: "linked" });
       } else if (r.markerGuid === null) {
         handledR.add(r.id);
-        j.pairs.push({ l, r, base, needMarker: true, mode: "adopt-remote", assumed });
+        j.pairs.push({ l, r, base, needMarker: true, mode: "adopt-remote" });
       } else {
         const other = localByGuid.get(r.markerGuid);
         if (other && !other.reserved.length) j.newLocal.push({ l, copy: true });
         else if (other) j.skipped++;
         else {
           handledR.add(r.id);
-          j.pairs.push({ l, r, base, needMarker: true, mode: "adopt-remote", assumed });
+          j.pairs.push({ l, r, base, needMarker: true, mode: "adopt-remote" });
         }
       }
     }
@@ -377,8 +381,9 @@ var plugins = (() => {
       } else j.skipped++;
     }
     if (!isComplete) {
+      const orphanIds = new Set(orphans.map((o) => o.id));
       for (const [guid, vid] of cache.knownLinks) {
-        if (localByGuid.has(guid) || remoteById.has(vid) || orphans.some((o) => o.id === vid)) continue;
+        if (localByGuid.has(guid) || remoteById.has(vid) || orphanIds.has(vid)) continue;
         let r;
         try {
           r = await remote.get(vid);
@@ -389,8 +394,10 @@ var plugins = (() => {
           }
           throw e;
         }
-        if (r.projectId === pair.projectId && r.markerGuid === guid && !r.reserved.length) orphans.push(r);
-        else j.goneKnown.push(guid);
+        if (r.projectId === pair.projectId && r.markerGuid === guid && !r.reserved.length) {
+          orphans.push(r);
+          orphanIds.add(r.id);
+        } else j.goneKnown.push(guid);
       }
     }
     for (const r of orphans) {
@@ -408,6 +415,87 @@ var plugins = (() => {
     return j;
   }
   __name(join, "join");
+  function matchNew(j, cache, isComplete, allowInitialMatch) {
+    const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
+    for (const r of j.parkedR) parkedRemote.set(r.id, r);
+    for (const r of j.liveR) parkedRemote.delete(r.id);
+    const unmatchedR = [...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched"));
+    const pairedL = new Set(j.pairs.map((p) => p.l.guid));
+    const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched") && !pairedL.has(l.guid)), (l) => keyOf(l.task));
+    const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
+    const parkRemote = [];
+    let newLocal = j.newLocal;
+    let newRemote = j.newRemote;
+    const takenL = /* @__PURE__ */ new Set();
+    const takenR = /* @__PURE__ */ new Set();
+    const markedR = new Map(unmatchedR.flatMap((r) => r.markerGuid === null ? [] : [[r.markerGuid, r]]));
+    for (const { l } of newLocal) {
+      const r = markedR.get(l.guid);
+      if (!r) continue;
+      j.pairs.push({ l, r, base: null, needMarker: false, mode: "match", unparkR: true });
+      takenL.add(l.guid);
+      takenR.add(r.id);
+    }
+    const tagR = groupBy(unmatchedR.filter((r) => !takenR.has(r.id)), (r) => keyOf(r.task));
+    for (const [k, xs] of groupBy(newLocal.filter((x) => !takenL.has(x.l.guid)), (x) => keyOf(x.l.task))) {
+      const tagged = tagR.get(k);
+      if (xs.length === 1 && tagged?.length === 1) {
+        const [x, r] = [
+          /** @type {{ l: LocalTask, copy: boolean }} */
+          xs[0],
+          /** @type {RemoteTask} */
+          tagged[0]
+        ];
+        j.pairs.push({ l: x.l, r, base: null, needMarker: true, mode: "match", unparkR: true });
+        takenL.add(x.l.guid);
+        takenR.add(r.id);
+      }
+    }
+    for (const [k, rs] of groupBy(newRemote, (r) => keyOf(r.task))) {
+      const tagged = tagL.get(k);
+      if (rs.length === 1 && tagged?.length === 1) {
+        const [r, l] = [
+          /** @type {RemoteTask} */
+          rs[0],
+          /** @type {LocalTask} */
+          tagged[0]
+        ];
+        j.pairs.push({ l, r, base: null, needMarker: true, mode: "match", unparkL: true });
+        takenL.add(l.guid);
+        takenR.add(r.id);
+      }
+    }
+    newLocal = newLocal.filter((x) => !takenL.has(x.l.guid));
+    newRemote = newRemote.filter((r) => !takenR.has(r.id));
+    if (allowInitialMatch) {
+      const nl = groupBy(newLocal, (x) => keyOf(x.l.task));
+      const nr = groupBy(newRemote, (r) => keyOf(r.task));
+      const drop = /* @__PURE__ */ new Set();
+      for (const [k, a] of nl) {
+        const b = nr.get(k);
+        if (!b) continue;
+        if (a.length === 1 && b.length === 1) {
+          j.pairs.push({ l: (
+            /** @type {{ l: LocalTask }} */
+            a[0].l
+          ), r: (
+            /** @type {RemoteTask} */
+            b[0]
+          ), base: null, needMarker: true, mode: "match" });
+        } else {
+          for (const x of a) parkLocal.push({ l: x.l, kind: "unmatched" });
+          for (const r of b) parkRemote.push({ r, kind: "unmatched" });
+        }
+        for (const x of a) drop.add(x.l.guid);
+        for (const r of b) drop.add(r.id);
+      }
+      newLocal = newLocal.filter((x) => !drop.has(x.l.guid));
+      newRemote = newRemote.filter((r) => !drop.has(r.id));
+    }
+    for (const r of j.dupRemote) parkRemote.push({ r, kind: "duplicate" });
+    return { parkedRemote, newLocal, newRemote, parkLocal, parkRemote };
+  }
+  __name(matchNew, "matchNew");
   async function audit(pair, deps) {
     const { store, remote } = deps;
     const local = await store.list(pair);
@@ -490,87 +578,15 @@ var plugins = (() => {
     const remoteTasks = [...new Map(listing.tasks.map((r) => [r.id, r])).values()];
     const tombRows = await store.readLog(pair, "tombstone");
     const conflictRows = await store.readLog(pair, "conflict");
+    const tombsOf = groupBy(tombRows, (row) => (
+      /** @type {string} */
+      row.entry.guid
+    ));
     const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true);
     counts.skipped += j.skipped;
     const { localByGuid, remoteById } = j;
     let retry = false;
-    const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
-    for (const r of j.parkedR) parkedRemote.set(r.id, r);
-    for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id);
-    const unmatchedR = [...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched"));
-    const pairedL = new Set(j.pairs.map((p) => p.l.guid));
-    const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched") && !pairedL.has(l.guid)), (l) => keyOf(l.task));
-    const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
-    const parkRemote = [];
-    let newLocal = j.newLocal;
-    let newRemote = j.newRemote;
-    const takenL = /* @__PURE__ */ new Set();
-    const takenR = /* @__PURE__ */ new Set();
-    const markedR = new Map(unmatchedR.flatMap((r) => r.markerGuid === null ? [] : [[r.markerGuid, r]]));
-    for (const { l } of newLocal) {
-      const r = markedR.get(l.guid);
-      if (!r) continue;
-      j.pairs.push({ l, r, base: null, needMarker: false, mode: "match", unparkR: true });
-      takenL.add(l.guid);
-      takenR.add(r.id);
-    }
-    const tagR = groupBy(unmatchedR.filter((r) => !takenR.has(r.id)), (r) => keyOf(r.task));
-    for (const [k, xs] of groupBy(newLocal.filter((x) => !takenL.has(x.l.guid)), (x) => keyOf(x.l.task))) {
-      const tagged = tagR.get(k);
-      if (xs.length === 1 && tagged?.length === 1) {
-        const [x, r] = [
-          /** @type {{ l: LocalTask, copy: boolean }} */
-          xs[0],
-          /** @type {RemoteTask} */
-          tagged[0]
-        ];
-        j.pairs.push({ l: x.l, r, base: null, needMarker: true, mode: "match", unparkR: true });
-        takenL.add(x.l.guid);
-        takenR.add(r.id);
-      }
-    }
-    for (const [k, rs] of groupBy(newRemote, (r) => keyOf(r.task))) {
-      const tagged = tagL.get(k);
-      if (rs.length === 1 && tagged?.length === 1) {
-        const [r, l] = [
-          /** @type {RemoteTask} */
-          rs[0],
-          /** @type {LocalTask} */
-          tagged[0]
-        ];
-        j.pairs.push({ l, r, base: null, needMarker: true, mode: "match", unparkL: true });
-        takenL.add(l.guid);
-        takenR.add(r.id);
-      }
-    }
-    newLocal = newLocal.filter((x) => !takenL.has(x.l.guid));
-    newRemote = newRemote.filter((r) => !takenR.has(r.id));
-    if (opts.allowInitialMatch) {
-      const nl = groupBy(newLocal, (x) => keyOf(x.l.task));
-      const nr = groupBy(newRemote, (r) => keyOf(r.task));
-      const drop = /* @__PURE__ */ new Set();
-      for (const [k, a] of nl) {
-        const b = nr.get(k);
-        if (!b) continue;
-        if (a.length === 1 && b.length === 1) {
-          j.pairs.push({ l: (
-            /** @type {{ l: LocalTask }} */
-            a[0].l
-          ), r: (
-            /** @type {RemoteTask} */
-            b[0]
-          ), base: null, needMarker: true, mode: "match" });
-        } else {
-          for (const x of a) parkLocal.push({ l: x.l, kind: "unmatched" });
-          for (const r of b) parkRemote.push({ r, kind: "unmatched" });
-        }
-        for (const x of a) drop.add(x.l.guid);
-        for (const r of b) drop.add(r.id);
-      }
-      newLocal = newLocal.filter((x) => !drop.has(x.l.guid));
-      newRemote = newRemote.filter((r) => !drop.has(r.id));
-    }
-    for (const r of j.dupRemote) parkRemote.push({ r, kind: "duplicate" });
+    const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
     const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
     const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
     rep.cycles = badL.size + badR.size;
@@ -593,7 +609,7 @@ var plugins = (() => {
       const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
       const Rv = { ...r.task, parent: rp };
       const Lv = { ...l.task, parent: lp === void 0 ? rp : lp };
-      return { Lv, Rv, m: mergeFields(Lv, Rv, p.base) };
+      return { Lv, Rv, m: mergeFields(Lv, Rv, p.base), unlinked: lp === void 0 };
     }, "mergeOf");
     const merged = new Map(j.pairs.map((p) => [p, mergeOf(p)]));
     const rowsOf = new Map([...groupBy(conflictRows, (row) => (
@@ -641,15 +657,16 @@ var plugins = (() => {
     const open = [];
     const tombOnce = /* @__PURE__ */ __name(async (entry) => {
       const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
-      return tombRows.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+      return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
     }, "tombOnce");
     for (const p of j.pairs) {
       const { l, r } = p;
-      const { Lv, Rv, m } = (
+      const { Lv, Rv, m, unlinked } = (
         /** @type {ReturnType<typeof mergeOf>} */
         merged.get(p)
       );
       const { toLocal, toRemote: toRemote2, nb } = m;
+      if (unlinked && p.base) put(nb, "parent", p.base.parent);
       const history = [];
       const fresh = [];
       const drop = [];
@@ -699,13 +716,12 @@ var plugins = (() => {
           const hist = [];
           for (const e of history) hist.push(await store.log(pair, "history", e));
           const unlog = /* @__PURE__ */ __name(async () => {
-            for (const id of hist) await store.dropLog(pair, "history", id);
+            if (hist.length) await store.dropLog(pair, "history", hist);
           }, "unlog");
           if (has(toRemote2) || p.needMarker) {
             let res;
             try {
-              const expectRemote = p.assumed ? { ...r.task, parent: (await remote.get(r.id)).task.parent } : r.task;
-              res = await remote.update(r.id, toRemote2, expectRemote, p.needMarker ? l.guid : void 0, pair.projectId);
+              res = await remote.update(r.id, toRemote2, r.task, p.needMarker ? l.guid : void 0, pair.projectId);
             } catch (e) {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
@@ -734,33 +750,31 @@ var plugins = (() => {
             }
             counts.updated++;
           }
-          if (p.unparkL) await store.park(l.guid, null);
+          if (p.unparkL) await store.park(l.guid, null, pair);
           if (p.unparkR) await remote.park(r.id, null, pair.projectId);
           if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
-          for (const row of drop) await store.dropLog(pair, "conflict", row.id);
+          if (drop.length) await store.dropLog(pair, "conflict", drop.map((row) => row.id));
           for (const e of fresh) await store.log(pair, "conflict", e);
         }
       });
     }
     if (isComplete) {
       const live = new Set(j.liveL.map((l) => l.guid));
-      const tombTitle = /* @__PURE__ */ new Map();
-      for (const t of tombRows) if (!tombTitle.has(t.entry.guid)) tombTitle.set(t.entry.guid, t.entry.survivor.title);
       for (const row of conflictRows) {
         const e = (
           /** @type {ConflictEntry} */
           row.entry
         );
         if (live.has(e.guid) || remoteById.has(e.vikunjaId)) continue;
-        const title = tombTitle.get(e.guid) ?? e.guid;
+        const title = tombsOf.get(e.guid)?.[0]?.entry.survivor.title ?? e.guid;
         steps.push({
           stage: 80,
           writes: [{ op: "resolve", side: "thymer", ref: row.id, title }],
           async run() {
             await store.log(pair, "history", e);
-            await store.dropLog(pair, "conflict", row.id);
+            await store.dropLog(pair, "conflict", [row.id]);
           }
         });
       }
@@ -800,7 +814,8 @@ var plugins = (() => {
     }, "lineDepth");
     for (const { l, copy } of newLocal) {
       steps.push({
-        stage: 10 + lineDepth(l.guid),
+        stage: 10,
+        depth: lineDepth(l.guid),
         writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
         async run() {
           if (waiting.has(l.guid)) return;
@@ -823,7 +838,8 @@ var plugins = (() => {
     }, "remoteDepth");
     for (const r of newRemote) {
       steps.push({
-        stage: 10 + remoteDepth(r.id),
+        stage: 10,
+        depth: remoteDepth(r.id),
         writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
         async run() {
           const pp = rpar(r);
@@ -852,11 +868,12 @@ var plugins = (() => {
       );
       const l = e.side === "vikunja" ? localByGuid.get(e.guid) : void 0;
       const pg = l ? lpar(l) : null;
-      const up = l ? pg === null ? void 0 : tickedByGuid.get(pg) : e.survivor.parent === null ? void 0 : tickedByVid.get(e.survivor.parent);
+      const up = l ? pg === null ? void 0 : tickedByGuid.get(pg) : e.vikunjaId === 0 || e.survivor.parent === null ? void 0 : tickedByVid.get(e.survivor.parent);
       return up && up !== row && guard < 1e3 ? 1 + restoreDepth(up, guard + 1) : 0;
     }, "restoreDepth");
     const restoring = new Map(j.liveL.flatMap((l) => l.restores === void 0 ? [] : [[l.restores, l]]));
     const restoredAs = /* @__PURE__ */ new Map();
+    const restoredIn = /* @__PURE__ */ new Map();
     for (const row of ticked) {
       const e = (
         /** @type {TombstoneEntry} */
@@ -867,10 +884,11 @@ var plugins = (() => {
         const pg = t.parent === null ? null : idToGuid.get(t.parent) ?? restoredAs.get(t.parent) ?? null;
         return { pg, t: { ...t, parent: pg === null ? null : guidToId.get(pg) ?? null } };
       }, "nest");
-      const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", row.id), "drop");
+      const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", [row.id]), "drop");
       const recreate = /* @__PURE__ */ __name(async () => {
         const { pg, t } = nest(sv);
         const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id }, pg, e.recordGuid);
+        if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
         await drop();
         await createTask(guid, t);
         if (e.vikunjaId !== 0) restoredAs.set(e.vikunjaId, guid);
@@ -885,7 +903,7 @@ var plugins = (() => {
         /** @type {PlannedWrite["op"]} */
         "restore"
       );
-      let stage = 30 + restoreDepth(row);
+      let stage = 30;
       const marked = restoring.get(row.id);
       if (marked) {
         op = "resolve";
@@ -932,9 +950,9 @@ var plugins = (() => {
           body = /* @__PURE__ */ __name(async () => {
             const { pg, t } = nest(c.task);
             const guid = await createLine(c.id, t, pg, e.recordGuid);
+            if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
             if (c.reserved.length) await remote.park(c.id, null, pair.projectId);
-            await markLine(guid, c.id, t, c.task);
-            counts.restored++;
+            if (await markLine(guid, c.id, t, c.task)) counts.restored++;
             await drop();
           }, "body");
         }
@@ -945,7 +963,7 @@ var plugins = (() => {
         if (l?.meta) {
           op = "resolve";
           body = /* @__PURE__ */ __name(async () => {
-            if (l.reserved.length) await store.park(l.guid, null);
+            if (l.reserved.length) await store.park(l.guid, null, pair);
             await drop();
           }, "body");
         } else if (l) {
@@ -953,14 +971,14 @@ var plugins = (() => {
             const pg = lpar(l);
             const t = { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null };
             await createTask(l.guid, t);
-            if (l.reserved.length) await store.park(l.guid, null);
+            if (l.reserved.length) await store.park(l.guid, null, pair);
             counts.restored++;
             await drop();
           }, "body");
         } else side = "thymer";
       }
       if (op === "resolve" && !marked) stage = 80;
-      steps.push({ stage, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
+      steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
     const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
@@ -969,22 +987,18 @@ var plugins = (() => {
         writes: [{ ...write, op: del ? "delete" : "park" }],
         async run() {
           if (kind === "moved") {
-            await park("moved");
-            counts.parked++;
+            if (await park("moved") === "stale") counts.stale++;
+            else counts.parked++;
             return;
           }
           const tomb = await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
-          if (del) {
-            if (await remove() === "stale") {
-              await store.dropLog(pair, "tombstone", tomb);
-              counts.stale++;
-              return;
-            }
-            counts.deleted++;
-          } else {
-            await park("deleted");
-            counts.parked++;
+          if (await (del ? remove() : park("deleted")) === "stale") {
+            await store.dropLog(pair, "tombstone", [tomb]);
+            counts.stale++;
+            return;
           }
+          if (del) counts.deleted++;
+          else counts.parked++;
         }
       });
     }, "lose");
@@ -993,7 +1007,7 @@ var plugins = (() => {
         /** @type {const} */
         "vikunja"
       ), recordGuid: l.recordGuid, survivor: { ...l.task }, base: l.meta?.base ?? null };
-      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k), () => store.remove(l.guid, pair));
+      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair));
     }
     for (const { r, guid, kind } of j.lostLocal) {
       const lost = { guid, vikunjaId: r.id, side: (
@@ -1007,7 +1021,10 @@ var plugins = (() => {
         stage: 70,
         writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title, why: kind }],
         async run() {
-          await store.park(l.guid, kind);
+          if (await store.park(l.guid, kind, pair) === "stale") {
+            counts.stale++;
+            return;
+          }
           counts.parked++;
           if (kind === "duplicate") counts.repaired++;
         }
@@ -1018,13 +1035,16 @@ var plugins = (() => {
         stage: 70,
         writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
         async run() {
-          await remote.park(r.id, kind, pair.projectId);
+          if (await remote.park(r.id, kind, pair.projectId) === "stale") {
+            counts.stale++;
+            return;
+          }
           counts.parked++;
           if (kind === "duplicate") counts.repaired++;
         }
       });
     }
-    steps.sort((a, b) => a.stage - b.stage);
+    steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
     const plan = steps.flatMap((s) => s.writes);
     const links = Math.max(j.pairs.length + j.lostRemote.length + j.lostLocal.length, cache.knownLinks.size);
     const risky = plan.filter((w) => w.op === "park" || w.op === "delete");
@@ -1040,15 +1060,16 @@ var plugins = (() => {
       return;
     }
     rep.plan = plan;
-    const finish = server === FORGOTTEN ? async () => {
-      if (!retry) await store.setServer(pair, deps.config.baseUrl);
+    const clear = roles.rebuild === true && isComplete;
+    const finish = server === FORGOTTEN || clear ? async () => {
+      if (clear) await store.clearRebuild(pair);
+      if (server === FORGOTTEN && !retry) await store.setServer(pair, deps.config.baseUrl);
     } : null;
     if (!await execute(pair, deps, opts, rep, steps, setup, finish)) return;
     if (opts.allowInitialMatch && retry) {
       rep.halted = "incomplete";
       rep.reason = "a task changed during the apply; run Activate pair again";
     }
-    if (roles.rebuild && isComplete) await store.clearRebuild(pair);
     for (const l of local) {
       const id = guidToId.get(l.guid);
       if (id === void 0) cache.knownLinks.delete(l.guid);
@@ -1058,6 +1079,7 @@ var plugins = (() => {
       }
     }
     for (const [g, id] of guidToId) cache.knownLinks.set(g, id);
+    for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
     for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g);
     if (isComplete) cache.onePage = listing.onePage;
@@ -1151,19 +1173,19 @@ var plugins = (() => {
           await s.run();
         }
         if (opts.kind === "full" && held) {
+          const trim = /* @__PURE__ */ __name(async (kind, rows) => {
+            for (let i = 0; i < rows.length; i += TRIM_CHUNK) {
+              await renew();
+              await store.dropLog(pair, kind, rows.slice(i, i + TRIM_CHUNK).map((r) => r.id));
+            }
+          }, "trim");
           const tombs = await store.readLog(pair, "tombstone");
           if (tombs.length > TOMBSTONE_KEEP) {
             const byAge = tombs.map((row, i) => ({ row, i })).filter((x) => x.row.picked !== true).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
-            for (const { row } of byAge.slice(0, tombs.length - TOMBSTONE_KEEP)) {
-              await renew();
-              await store.dropLog(pair, "tombstone", row.id);
-            }
+            await trim("tombstone", byAge.slice(0, tombs.length - TOMBSTONE_KEEP).map((x) => x.row));
           }
           const hist = await store.readLog(pair, "history");
-          for (const row of hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP))) {
-            await renew();
-            await store.dropLog(pair, "history", row.id);
-          }
+          await trim("history", hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP)));
         }
         if (finish) {
           await renew();
@@ -1224,7 +1246,7 @@ var plugins = (() => {
         if (finished.kind === "full") persist = { lastFull: lastFull = state.now };
       }
     }
-    const isDue = lastFull === null || state.now - lastFull >= state.fullMinutes * 6e4;
+    const isDue = lastFull === null || lastFull > state.now || state.now - lastFull >= state.fullMinutes * 6e4;
     const auto = isDue ? "full" : "incremental";
     const want = command ? event.kind ?? "full" : event.type === "load" || event.type === "token" ? "full" : event.type === "focus" ? "incremental" : event.type === "visible" || event.type === "tick" ? auto : finished && pending ? pending === "full" || isDue ? "full" : "incremental" : null;
     const merge = /* @__PURE__ */ __name((a, b) => a === "full" || b === "full" ? "full" : a ?? b, "merge");
@@ -1236,7 +1258,9 @@ var plugins = (() => {
     }), "out");
     if (want === null || authHalt) return out();
     if (command) {
-      return out(state.running && !finished ? void 0 : want);
+      if (state.running && !finished) return out();
+      if (!event.dry && (want === "full" || pending !== "full")) pending = null;
+      return out(want);
     }
     if (!state.active || !visible) {
       if (state.active && (event.type === "load" || event.type === "token")) pending = merge(pending, "full");
@@ -1304,11 +1328,10 @@ var plugins = (() => {
     if (!p.year || p.month === void 0 || !p.day) return null;
     if (p.hours === void 0) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
     const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
-    if (Number.isNaN(d.getTime())) return null;
-    const iso = d.toISOString();
-    return iso.endsWith("T12:00:00.000Z") ? iso.slice(0, 10) : iso;
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   __name(dateOf, "dateOf");
+  var dateAt = /* @__PURE__ */ __name((segs, DT) => segs.findIndex((s) => s.type === "datetime" && new DT(s.text).getParts().year), "dateAt");
   function readLine(sdk, line, notes) {
     const segments = (
       /** @type {Seg[]} */
@@ -1325,7 +1348,7 @@ var plugins = (() => {
     }
     let start = null;
     let due = null;
-    const when = segments.find((s) => s.type === "datetime");
+    const when = segments[dateAt(segments, sdk.DateTime)];
     if (when) {
       const dt = new sdk.DateTime(when.text);
       const end = dt.getRangeEnd();
@@ -1346,6 +1369,7 @@ var plugins = (() => {
   __name(readLine, "readLine");
   function readMeta(stored) {
     const m = json(stored);
+    if (Number.isInteger(m?.v) && m.v > META_VERSION) return { v: m.v, vikunjaId: m.vikunjaId, base: normalize({}) };
     if (!m || !Number.isInteger(m.v) || !Number.isInteger(m.vikunjaId) || typeof m.base !== "object" || m.base === null) return null;
     const base = (
       /** @type {Record<string, unknown>} */
@@ -1398,7 +1422,8 @@ var plugins = (() => {
       if (!drop(s)) return;
       dead.add(i);
       const before = segs[i - 1];
-      if (before && isBlank(before)) dead.add(i - 1);
+      const next = segs.slice(i + 1).find((n) => !drop(n));
+      if (before && isBlank(before) && (!next || next.type === "text" && /^\s/.test(next.text))) dead.add(i - 1);
     });
     return segs.filter((_, i) => !dead.has(i));
   }
@@ -1406,8 +1431,8 @@ var plugins = (() => {
   var withTag = /* @__PURE__ */ __name((segs, name) => [...segs, ...endsWithSpace(segs) ? [] : [tx(" ")], { type: "hashtag", text: `#${name}` }], "withTag");
   function setTitle(segs, title) {
     const isTitle = /* @__PURE__ */ __name((s) => TITLE_TYPES.has(s.type), "isTitle");
-    const a = segs.findIndex(isTitle);
-    if (a < 0) return [tx(title + (segs.length ? " " : "")), ...segs];
+    const a = segs.findIndex((s) => isTitle(s) && !isBlank(s));
+    if (a < 0) return [tx(title + (segs[0] && !isBlank(segs[0]) ? " " : "")), ...segs];
     let b = a;
     while (b < segs.length && isTitle(
       /** @type {Seg} */
@@ -1429,7 +1454,7 @@ var plugins = (() => {
   __name(setTitle, "setTitle");
   function setLabels(segs, labels) {
     const want = new Set(labels);
-    let out = without(segs, (s) => s.type === "hashtag" && !reservedKind(tagName(s)) && !foreign(tagName(s)) && !want.has(tagName(s)));
+    let out = without(segs, (s) => s.type === "hashtag" && HASHTAG.test(tagName(s)) && !reservedKind(tagName(s)) && !foreign(tagName(s)) && !want.has(tagName(s)));
     const have = new Set(out.filter((s) => s.type === "hashtag").map(tagName));
     for (const l of labels) if (!have.has(l)) out = withTag(out, l);
     return out;
@@ -1443,7 +1468,7 @@ var plugins = (() => {
   }
   __name(stamp, "stamp");
   function setDates(segs, start, due, DT) {
-    const i = segs.findIndex((s) => s.type === "datetime");
+    const i = dateAt(segs, DT);
     const first = start ?? due;
     const seg = first === null ? null : { type: "datetime", text: (start !== null && due !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, first)).value() };
     if (i >= 0) return seg ? [...segs.slice(0, i), seg, ...segs.slice(i + 1)] : without(segs, (s) => s === segs[i]);
@@ -1459,6 +1484,12 @@ var plugins = (() => {
     return col;
   }
   __name(collectionOf, "collectionOf");
+  async function recordCollection(data, guids, recGuid) {
+    if (!recGuid) return void 0;
+    for (const c of await data.getAllCollections()) if (guids.includes(c.getGuid()) && (await c.getAllRecords()).some((r) => r.guid === recGuid)) return c.getGuid();
+    return void 0;
+  }
+  __name(recordCollection, "recordCollection");
   async function* workspaceLines(data) {
     for (const c of await data.getAllCollections()) {
       for (const r of await c.getAllRecords()) yield* await r.getLineItems(false);
@@ -1466,12 +1497,14 @@ var plugins = (() => {
   }
   __name(workspaceLines, "workspaceLines");
   async function lineOf(data, guid) {
-    const line = await data.getLineItem(guid);
-    if (line) return line;
+    return await data.getLineItem(guid) ?? rescan(data, guid);
+  }
+  __name(lineOf, "lineOf");
+  async function rescan(data, guid) {
     for await (const l of workspaceLines(data)) if (l.guid === guid) return l;
     return null;
   }
-  __name(lineOf, "lineOf");
+  __name(rescan, "rescan");
   async function scan(data, pair) {
     const recs = await (await collectionOf(data, pair)).getAllRecords();
     return Promise.all(recs.map(async (rec) => {
@@ -1500,7 +1533,15 @@ var plugins = (() => {
   function createTaskStore(sdk) {
     const data = sdk.data;
     const collection = /* @__PURE__ */ __name((pair) => collectionOf(data, pair), "collection");
-    const scanPair = /* @__PURE__ */ __name((pair) => scan(data, pair), "scanPair");
+    const logs = /* @__PURE__ */ new Set();
+    const scanPair = /* @__PURE__ */ __name(async (pair) => {
+      const all = await scan(data, pair);
+      for (const s of all) {
+        if (inScope(s)) logs.delete(s.rec.guid);
+        else logs.add(s.rec.guid);
+      }
+      return all;
+    }, "scanPair");
     const createLine = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "createLine");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
@@ -1550,6 +1591,7 @@ var plugins = (() => {
       return m.has(recGuid);
     }
     __name(inCollection, "inCollection");
+    const outside = /* @__PURE__ */ __name(async (pair, recGuid) => logs.has(recGuid) || !!pair && !await inCollection(pair, recGuid), "outside");
     const logTails = /* @__PURE__ */ new Map();
     const logRole = /* @__PURE__ */ __name((kind) => kind === "tombstone" ? "tombstones" : "conflicts", "logRole");
     async function logHolder(pair, kind) {
@@ -1650,10 +1692,10 @@ var plugins = (() => {
         /** @param {Pair} [pair] known: a line or a new parent outside the pair's collection is out of scope (bj6.111, bj6.200) */
         async update(guid, changed, expect, parentGuid, pair) {
           const hit = await data.getLineItem(guid);
-          const first = hit ?? await lineOf(data, guid);
+          const first = hit ?? await rescan(data, guid);
           if (!first || first.getTaskStatus() === null) return "stale";
           const rec = first.getRecord();
-          if (pair && !await inCollection(pair, rec.guid)) return "stale";
+          if (await outside(pair, rec.guid)) return "stale";
           let dest = null;
           if (parentGuid !== void 0) {
             const np = parentGuid === null ? null : await lineOf(data, parentGuid);
@@ -1724,7 +1766,7 @@ var plugins = (() => {
             more = texts.slice(notes.length);
           }
           ok("update", await Promise.all(jobs));
-          let prev = kids.at(-1) ?? null;
+          let prev = notes.at(-1) ?? null;
           for (const text of more) {
             prev = await createLine(rec, line, prev, "text", noteSegments(text), null);
             ok("update", [prev]);
@@ -1736,8 +1778,12 @@ var plugins = (() => {
           const line = await fresh("setMeta", guid);
           ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
         },
-        async park(guid, kind) {
+        /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
+        async park(guid, kind, pair) {
+          const home = (await fresh("park", guid)).getRecord().guid;
+          if (await outside(pair, home)) return "stale";
           const line = await fresh("park", guid);
+          if (line.getRecord().guid !== home) return "stale";
           const segments = (
             /** @type {Seg[]} */
             line.segments
@@ -1748,6 +1794,7 @@ var plugins = (() => {
             next
           )]);
           if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
+          return "done";
         },
         /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */
         async remove(guid, pair) {
@@ -1835,9 +1882,9 @@ ${logRole(kind)}`;
             }
           );
         },
-        async dropLog(pair, kind, id) {
+        async dropLog(pair, kind, ids) {
           const { holder } = await logHolder(pair, kind);
-          if (holder) await dropEntries(holder.lines, [id], "dropLog");
+          if (holder) await dropEntries(holder.lines, ids, "dropLog");
         },
         async server(pair) {
           return serverOn((await claimed(pair, "target"))?.claim);
@@ -1927,7 +1974,6 @@ ${logRole(kind)}`;
   var ZERO_DATE = "0001-01-01T00:00:00Z";
   var KINDS = ["deleted", "moved", "duplicate", "unmatched"];
   var RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
-  var HASHTAG = /^[\p{L}\p{N}\/-]+$/u;
   var MARKER_LABEL = /^thymer-sync:(.+)$/i;
   var FOREIGN = /^vikunja-(deleted|moved|duplicate|unmatched)$/i;
   var isLabel = /* @__PURE__ */ __name((title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLowerCase()) && !FOREIGN.test(title), "isLabel");
@@ -1944,50 +1990,61 @@ ${logRole(kind)}`;
     return { class: "insecure", message, origin, fix: "Use an https:// address. Plain http:// is accepted only for localhost, 127.x.x.x and [::1]." };
   }
   __name(insecure, "insecure");
-  function normalizeBase(baseUrl, origin) {
+  function normalizeBaseUrl(baseUrl, origin = "") {
     let u;
     try {
       u = new URL(baseUrl);
     } catch {
       throw insecure("the server address is not a valid URL", origin);
     }
-    if (!(u.protocol === "https:" || u.protocol === "http:" && isLoopback(u.hostname))) throw insecure("the server address must use https (plain http only to loopback)", origin);
-    return (u.origin + u.pathname).replace(/\/+$/, "");
+    if (!isSafeUrl(u)) throw insecure("the server address must use https (plain http only to loopback)", origin);
+    return addressForm(u.href);
   }
-  __name(normalizeBase, "normalizeBase");
-  function dateIn(s) {
-    if (!s || String(s).startsWith("0001-01-01")) return null;
-    const t = Date.parse(String(s));
-    if (Number.isNaN(t)) return null;
-    const iso = new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
-    return iso.endsWith("T12:00:00Z") ? iso.slice(0, 10) : iso;
-  }
-  __name(dateIn, "dateIn");
+  __name(normalizeBaseUrl, "normalizeBaseUrl");
   var dateOut = /* @__PURE__ */ __name((d) => d === null ? ZERO_DATE : /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d, "dateOut");
-  var ENTITY = (
-    /** @type {Record<string, string>} */
-    { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " }
-  );
+  var ENTITY = new Map(`quot:22 amp:26 apos:27 lt:3c gt:3e nbsp:a0 iexcl:a1 cent:a2 pound:a3 curren:a4 yen:a5 brvbar:a6 sect:a7 uml:a8 copy:a9 ordf:aa laquo:ab not:ac shy:ad 
+reg:ae macr:af deg:b0 plusmn:b1 sup2:b2 sup3:b3 acute:b4 micro:b5 para:b6 middot:b7 cedil:b8 sup1:b9 ordm:ba raquo:bb frac14:bc frac12:bd frac34:be 
+iquest:bf Agrave:c0 Aacute:c1 Acirc:c2 Atilde:c3 Auml:c4 Aring:c5 AElig:c6 Ccedil:c7 Egrave:c8 Eacute:c9 Ecirc:ca Euml:cb Igrave:cc Iacute:cd Icirc:ce 
+Iuml:cf ETH:d0 Ntilde:d1 Ograve:d2 Oacute:d3 Ocirc:d4 Otilde:d5 Ouml:d6 times:d7 Oslash:d8 Ugrave:d9 Uacute:da Ucirc:db Uuml:dc Yacute:dd THORN:de 
+szlig:df agrave:e0 aacute:e1 acirc:e2 atilde:e3 auml:e4 aring:e5 aelig:e6 ccedil:e7 egrave:e8 eacute:e9 ecirc:ea euml:eb igrave:ec iacute:ed icirc:ee 
+iuml:ef eth:f0 ntilde:f1 ograve:f2 oacute:f3 ocirc:f4 otilde:f5 ouml:f6 divide:f7 oslash:f8 ugrave:f9 uacute:fa ucirc:fb uuml:fc yacute:fd thorn:fe 
+yuml:ff OElig:152 oelig:153 Scaron:160 scaron:161 Yuml:178 fnof:192 circ:2c6 tilde:2dc Alpha:391 Beta:392 Gamma:393 Delta:394 Epsilon:395 Zeta:396 
+Eta:397 Theta:398 Iota:399 Kappa:39a Lambda:39b Mu:39c Nu:39d Xi:39e Omicron:39f Pi:3a0 Rho:3a1 Sigma:3a3 Tau:3a4 Upsilon:3a5 Phi:3a6 Chi:3a7 Psi:3a8 
+Omega:3a9 alpha:3b1 beta:3b2 gamma:3b3 delta:3b4 epsilon:3b5 zeta:3b6 eta:3b7 theta:3b8 iota:3b9 kappa:3ba lambda:3bb mu:3bc nu:3bd xi:3be omicron:3bf 
+pi:3c0 rho:3c1 sigmaf:3c2 sigma:3c3 tau:3c4 upsilon:3c5 phi:3c6 chi:3c7 psi:3c8 omega:3c9 thetasym:3d1 upsih:3d2 piv:3d6 ensp:2002 emsp:2003 
+thinsp:2009 zwnj:200c zwj:200d lrm:200e rlm:200f ndash:2013 mdash:2014 lsquo:2018 rsquo:2019 sbquo:201a ldquo:201c rdquo:201d bdquo:201e dagger:2020 
+Dagger:2021 bull:2022 hellip:2026 permil:2030 prime:2032 Prime:2033 lsaquo:2039 rsaquo:203a oline:203e frasl:2044 euro:20ac image:2111 weierp:2118 
+real:211c trade:2122 alefsym:2135 larr:2190 uarr:2191 rarr:2192 darr:2193 harr:2194 crarr:21b5 lArr:21d0 uArr:21d1 rArr:21d2 dArr:21d3 hArr:21d4 
+forall:2200 part:2202 exist:2203 empty:2205 nabla:2207 isin:2208 notin:2209 ni:220b prod:220f sum:2211 minus:2212 lowast:2217 radic:221a prop:221d 
+infin:221e ang:2220 and:2227 or:2228 cap:2229 cup:222a int:222b there4:2234 sim:223c cong:2245 asymp:2248 ne:2260 equiv:2261 le:2264 ge:2265 sub:2282 
+sup:2283 nsub:2284 sube:2286 supe:2287 oplus:2295 otimes:2297 perp:22a5 sdot:22c5 lceil:2308 rceil:2309 lfloor:230a rfloor:230b lang:2329 rang:232a 
+loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => {
+    const [name, hex] = (
+      /** @type {[string, string]} */
+      e.split(":")
+    );
+    return [name, String.fromCodePoint(parseInt(hex, 16))];
+  }));
+  var ANY_CASE = /^(amp|lt|gt|quot|apos|nbsp)$/i;
   var chr = /* @__PURE__ */ __name((n) => Number.isInteger(n) && n >= 0 && n <= 1114111 ? String.fromCodePoint(n) : "", "chr");
-  var decode = /* @__PURE__ */ __name((s) => s.replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (m, d, h2, n) => d ? chr(Number(d)) : h2 ? chr(parseInt(h2, 16)) : ENTITY[String(n).toLowerCase()] ?? m), "decode");
-  var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, "&#91;thymer:"), "escapeHtml");
+  var decode = /* @__PURE__ */ __name((s) => s.replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (m, d, h2, n) => d ? chr(Number(d)) : h2 ? chr(parseInt(h2, 16)) : ENTITY.get(n) ?? (ANY_CASE.test(n) ? ENTITY.get(n.toLowerCase()) : void 0) ?? m), "decode");
+  var UNMARKED = `[${String.fromCodePoint(8203)}thymer:`;
+  var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, UNMARKED), "escapeHtml");
   function htmlToText(html) {
-    if (!/<[a-z!/]/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
+    if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
     const lines = [];
     let cur = "";
     let bullet = false;
     let pre = false;
     let lead = false;
-    const kept = /* @__PURE__ */ new Set();
     let first = true;
     const push = /* @__PURE__ */ __name(() => {
-      if (pre) kept.add(lines.length);
       lines.push(cur.trimEnd());
       if (pre || cur.trim()) first = false;
       cur = "";
     }, "push");
     const flush = /* @__PURE__ */ __name(() => cur.trim() ? push() : void (cur = ""), "flush");
-    for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9]*)[^<>]*>|[^<]+|</gi)) {
+    for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9:-]*)(?=[\s>]|\/>)[^<>]*>|[^<]+|</gi)) {
       const [tok, close, name] = m;
       if (tok.startsWith("<!--")) continue;
       if (!name) {
@@ -2011,19 +2068,21 @@ ${logRole(kind)}`;
       else if (tag === "li") {
         flush();
         bullet = !close;
-      } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr)$/.test(tag)) flush();
+      } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr|td|th)$/.test(tag)) flush();
       if (tag === "pre") lead = pre = !close;
     }
     flush();
     let a = 0;
     let b = lines.length;
-    while (a < b && !kept.has(a) && !lines[a]) a++;
-    while (b > a && !kept.has(b - 1) && !lines[b - 1]) b--;
+    while (a < b && !lines[a]) a++;
+    while (b > a && !lines[b - 1]) b--;
     return lines.slice(a, b).join("\n");
   }
   __name(htmlToText, "htmlToText");
   var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "textToHtml");
-  var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
+  var BR_TOKEN_END = /^<br[^>]*>\s*\[thymer:[^\]]*\](?:\s*<br\s*\/?>)?\s*<\/p>/i;
+  var OLD_ESCAPE = /&#0*91;(?=thymer:)/gi;
+  var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(OLD_ESCAPE, UNMARKED).replace(COMMENT, "").replace(TOKEN_TAIL, (m) => BR_TOKEN_END.test(m) ? "</p>" : "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
   var pairParents = /* @__PURE__ */ __name((t) => (t.related_tasks?.parenttask ?? []).filter((p) => p.project_id === void 0 || p.project_id === t.project_id).map((p) => p.id), "pairParents");
   function toRemote(t) {
     const labels = [];
@@ -2050,18 +2109,17 @@ ${logRole(kind)}`;
       id: t.id,
       projectId: t.project_id,
       updated: String(t.updated),
-      task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
+      task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
       markerGuid: comment?.[1] ?? token?.[1] ?? marker,
       reserved
     };
   }
   __name(toRemote, "toRemote");
   function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, pace = {} }) {
-    const base = normalizeBase(baseUrl, origin);
+    const base = normalizeBaseUrl(baseUrl, origin);
     const api = `${base}/api/v1`;
     const baseOrigin = new URL(base).origin;
-    const redact2 = /* @__PURE__ */ __name((s) => token ? String(s).split(token).join("***") : String(s), "redact");
-    const fail = /* @__PURE__ */ __name((cls, status, message) => ({ class: cls, ...status === void 0 ? {} : { status }, message: redact2(message) }), "fail");
+    const fail = /* @__PURE__ */ __name((cls, status, message) => ({ class: cls, ...status === void 0 ? {} : { status }, message: redact(message, token) }), "fail");
     const wrong = /* @__PURE__ */ __name((what, kind) => fail("server", void 0, `${what}: the answer is not a ${kind}`), "wrong");
     const hasId = /* @__PURE__ */ __name((b) => b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number", "hasId");
     const isNamed = /* @__PURE__ */ __name((b) => hasId(b) && typeof b.title === "string", "isNamed");
@@ -2077,7 +2135,6 @@ ${logRole(kind)}`;
       throw wrong(what, kind);
     }, "row");
     let tail = Promise.resolve();
-    let compositeOk = true;
     let labelIndex = null;
     let hook = null;
     async function once(method, path, { query, body, auth = true }) {
@@ -2243,21 +2300,21 @@ ${logRole(kind)}`;
           let cur = null;
           let prev = 0;
           for (; ; ) {
-            const filter = cur === null ? `${project} && updated >= '${o.since}'` : compositeOk ? `${project} && (updated > '${cur.u}' || (updated = '${cur.u}' && id > ${cur.id}))` : `${project} && updated >= '${cur.u}'`;
+            const filter = cur === null ? `${project} && updated >= '${o.since}'` : pace.noComposite !== base ? `${project} && (updated > '${cur.u}' || (updated = '${cur.u}' && id > ${cur.id}))` : `${project} && updated >= '${cur.u}'`;
             let r;
             try {
               r = await request("GET", "/tasks", { query: [["filter", filter], ["sort_by", "updated"], ["sort_by", "id"], ["order_by", "asc"], ["order_by", "asc"], ["per_page", String(PAGE)]] });
             } catch (e) {
-              if (cur !== null && compositeOk && isTyped(e) && /** @type {RemoteError} */
+              if (cur !== null && pace.noComposite !== base && isTyped(e) && /** @type {RemoteError} */
               e.status === 400) {
-                compositeOk = false;
+                pace.noComposite = base;
                 continue;
               }
               throw e;
             }
             pages++;
             const rows = arr(r, "GET /tasks");
-            if (rows.length && rows.every((t) => found.has(t.id))) {
+            if (rows.every((t) => found.has(t.id))) {
               needsFull = promised(r, 1) || rows.length > 1 && rows.length >= prev;
               break;
             }
@@ -2283,14 +2340,6 @@ ${logRole(kind)}`;
         const raw = await getRaw(id);
         return raw ? toRemote(raw) : { id, projectId: 0, updated: "", task: normalize({}), markerGuid: null, reserved: [] };
       },
-      async locate(projectId, id) {
-        try {
-          return (await getRaw(id))?.project_id === projectId ? "in-scope" : "elsewhere";
-        } catch (e) {
-          if (isTyped(e) && e.class === "missing") return "gone";
-          throw e;
-        }
-      },
       async create(projectId, t, markerGuid) {
         const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
         const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start) };
@@ -2314,15 +2363,15 @@ ${logRole(kind)}`;
         if (changed.done !== void 0 && changed.done !== cur.task.done) put2("done", changed.done);
         if (changed.due !== void 0 && changed.due !== cur.task.due) put2("due_date", dateOut(changed.due));
         if (changed.start !== void 0 && changed.start !== cur.task.start) put2("start_date", dateOut(changed.start));
-        const marker = markerGuid === void 0 ? cur.markerGuid : markerGuid;
-        if (changed.description !== void 0 && changed.description !== cur.task.description) put2("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
-        else if (marker !== cur.markerGuid) put2("description", withMarker(String(raw.description ?? ""), marker));
-        if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []
         );
         const dropMarkerLabel = markerGuid !== void 0 && rawLabels.some((l) => MARKER_LABEL.test(l.title));
+        const marker = markerGuid === void 0 ? cur.markerGuid : markerGuid;
+        if (changed.description !== void 0 && changed.description !== cur.task.description) put2("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
+        else if (marker !== cur.markerGuid || dropMarkerLabel) put2("description", withMarker(String(raw.description ?? ""), marker));
+        if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
         const relabel = changed.labels !== void 0 && !same(changed.labels, cur.task.labels);
         if (relabel || dropMarkerLabel) {
           const keep = rawLabels.filter((l) => !(markerGuid !== void 0 && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
@@ -2342,8 +2391,15 @@ ${logRole(kind)}`;
         return "done";
       },
       async park(id, kind, projectId) {
-        const raw = await getRaw(id);
-        if (!raw || outside(raw, projectId)) return;
+        let raw;
+        try {
+          raw = await getRaw(id);
+        } catch (e) {
+          if (projectId !== void 0 && isTyped(e) && /** @type {RemoteError} */
+          e.class === "missing") return "done";
+          throw e;
+        }
+        if (!raw || outside(raw, projectId)) return "stale";
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []
@@ -2357,6 +2413,7 @@ ${logRole(kind)}`;
           const description = withMarker(String(raw.description ?? ""), null);
           if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
         }
+        return "done";
       },
       async remove(id, projectId) {
         if (projectId !== void 0) {
@@ -2427,23 +2484,30 @@ ${logRole(kind)}`;
     }
   }
   __name(readAuth, "readAuth");
-  function redact(text) {
-    const t = readAuth()?.token;
-    return t ? text.split(t).join("***") : text;
+  function redactText(text) {
+    return redact(text, readAuth()?.token);
   }
-  __name(redact, "redact");
+  __name(redactText, "redactText");
   function instanceId() {
-    let id = localStorage.getItem(INSTANCE_KEY);
-    if (!id) {
-      id = globalThis.crypto.randomUUID();
-      localStorage.setItem(INSTANCE_KEY, id);
+    try {
+      let id = localStorage.getItem(INSTANCE_KEY);
+      if (!id) {
+        id = globalThis.crypto.randomUUID();
+        localStorage.setItem(INSTANCE_KEY, id);
+      }
+      return id;
+    } catch {
+      return globalThis.crypto.randomUUID();
     }
-    return id;
   }
   __name(instanceId, "instanceId");
   function readLastFull(id) {
-    const n = Number(localStorage.getItem(lastFullKey(id)));
-    return n > 0 ? n : null;
+    try {
+      const n = Number(localStorage.getItem(lastFullKey(id)));
+      return n > 0 ? n : null;
+    } catch {
+      return null;
+    }
   }
   __name(readLastFull, "readLastFull");
   function readConfig(conf) {
@@ -2514,10 +2578,12 @@ ${logRole(kind)}`;
     unloaded = false;
     /** Set when the first connection check ends: automatic runs wait for it, so a rejected token is sent once (bj6.212). */
     checked = false;
-    /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number }} */
+    /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number, noComposite?: string }} */
     pace = {};
     /** The lease confirmation wait of the server question; undefined: the engine's timer. @type {((ms: number) => Promise<void>) | undefined} */
     sleep;
+    /** The settings actions that run, each with every button drawn for it: a redraw draws them disabled (bj6.332). @type {Map<string, HTMLButtonElement[]>} */
+    busy = /* @__PURE__ */ new Map();
     lastText = "not synced yet";
     warning = "";
     onLoad() {
@@ -2582,7 +2648,12 @@ ${logRole(kind)}`;
       const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active }, ev);
       s.pending = d.pending;
       if (d.halt !== void 0) s.authHalt = d.halt === "auth";
-      if (d.persist?.lastFull !== void 0) localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
+      if (d.persist?.lastFull !== void 0) {
+        try {
+          localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
+        } catch {
+        }
+      }
       if (d.halt === "auth") this.haltAuth();
       return d;
     }
@@ -2603,6 +2674,7 @@ ${logRole(kind)}`;
       s.running = kind;
       const job = this.chain.then(async () => {
         let report = null;
+        let sent;
         try {
           report = s.authHalt && !loud || this.unloaded ? null : await this.locked(pair, loud, async () => {
             const made = this.makeRemote();
@@ -2611,6 +2683,7 @@ ${logRole(kind)}`;
               if (loud) this.show(made.error);
               return null;
             }
+            sent = made.auth.token;
             return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, sleep: this.sleep, config: this.cfg, authBaseUrl: made.auth.baseUrl, cancelled: /* @__PURE__ */ __name(() => this.unloaded, "cancelled") });
           });
         } catch (e) {
@@ -2621,7 +2694,8 @@ ${logRole(kind)}`;
         }
         if (report) {
           this.setStatus(describeReport(report));
-          const d = this.dispatch(pair, { type: "finished", report });
+          const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");
+          const d = this.dispatch(pair, stale ? { type: "token" } : { type: "finished", report });
           if (d.run) this.autoRun(pair, d.run);
         }
         return report;
@@ -2629,9 +2703,9 @@ ${logRole(kind)}`;
       this.chain = job.catch(() => null);
       return job;
     }
-    /** A command run: decide first (a busy or halted pair refuses), then one engine call. @template {RunReport} R @param {Pair} pair @param {(deps: Deps) => Promise<R>} body */
-    async runCommand(pair, body) {
-      const d = this.dispatch(pair, { type: "command" });
+    /** A command run: decide first (a busy or halted pair refuses), then one engine call. A `dry` one keeps the pending run (bj6.299). @template {RunReport} R @param {Pair} pair @param {(deps: Deps) => Promise<R>} body */
+    async runCommand(pair, body, dry = false) {
+      const d = this.dispatch(pair, { type: "command", dry });
       if (!d.run) {
         this.show(this.pairState(pair.id).authHalt ? "Syncing is stopped: the token was rejected. Change the token first." : "A run is going for this pair. Try again when it ends.");
         return null;
@@ -2658,7 +2732,7 @@ ${logRole(kind)}`;
     makeRemote() {
       const auth = readAuth();
       if (!auth) return { error: NO_TOKEN };
-      if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
+      if (!sameAddress(auth.baseUrl, this.cfg.baseUrl)) return { error: ADDRESS_DIFFERS };
       try {
         return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), origin: globalThis.location?.origin ?? "", pace: this.pace }), auth };
       } catch (e) {
@@ -2673,29 +2747,29 @@ ${logRole(kind)}`;
       return c;
     }
     // ---- commands ------------------------------------------------------------------
-    /** The pair of the open collection, else every pair. @returns {Pair[]} */
-    pairsFor() {
-      const guid = this.ui.getActivePanel()?.getActiveCollection()?.getGuid();
+    /** The pair of the open collection or record, else every pair. @returns {Promise<Pair[]>} */
+    async pairsFor() {
+      const panel = this.ui.getActivePanel();
+      const guid = panel?.getActiveCollection()?.getGuid() ?? await recordCollection(this.data, this.cfg.pairs.map((p) => p.collectionGuid), panel?.getActiveRecord()?.guid);
       const own = this.cfg.pairs.filter((p) => p.collectionGuid === guid);
       if (!this.cfg.pairs.length) this.show("Add a pair in the settings first.");
       return own.length ? own : this.cfg.pairs;
     }
     /** @param {(p: Pair) => Promise<void>} fn */
     async eachPair(fn) {
-      for (const p of this.pairsFor()) await fn(p);
+      for (const p of await this.pairsFor()) await fn(p);
     }
     /** @param {Pair} pair @param {PlannedWrite[]} [confirmedPlan] The plan the user saw; the engine halts with plan-changed if the run plans anything else. */
     async syncNow(pair, confirmedPlan) {
       const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, confirmedPlan }));
       if (r?.halted === "breaker" && !confirmedPlan) {
-        const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.title ?? w.ref}`).join("\n");
         if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:
-${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
+${planLines(r.breaker ?? [])}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       }
     }
     /** @param {Pair} pair */
     async dryRun(pair) {
-      const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }));
+      const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }), true);
       if (r?.plan && !r.halted && !r.errors.length) this.show(`Plan: ${planText(r.plan)}`);
     }
     /** @param {Pair} pair */
@@ -2715,7 +2789,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
             { kind: "full", mode: "dry", errors: [e] }
           );
         }
-      });
+      }, true);
       return void r;
     }
     /** The first open record the pair can adopt. The settings panel is often the active one and has no record (bj6.13), so every open panel counts. @param {Pair} pair @returns {Promise<{ guid: string, name: string } | null>} */
@@ -2728,18 +2802,18 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
       return null;
     }
     /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
-    async activate(pairId) {
+    async activate(pairId, ...buttons) {
       let pair;
       let roles;
       try {
-        for (const p of pairId ? this.cfg.pairs.filter((x) => x.id === pairId) : this.pairsFor()) {
-          if (!p.active) {
-            pair = p;
+        for (const p2 of pairId ? this.cfg.pairs.filter((x) => x.id === pairId) : await this.pairsFor()) {
+          if (!p2.active) {
+            pair = p2;
             break;
           }
-          roles = await this.store.roles(p);
-          if (!roles.target.length || await this.linkedElsewhere(p, this.cfg.baseUrl, this.cfg.baseUrl)) {
-            pair = p;
+          roles = await this.store.roles(p2);
+          if (!roles.target.length || await this.linkedElsewhere(p2, this.cfg.baseUrl, this.cfg.baseUrl)) {
+            pair = p2;
             break;
           }
         }
@@ -2749,6 +2823,24 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         return this.show(describe(e));
       }
       if (!pair || !roles) return this.cfg.pairs.length ? this.show("Every pair is already active.") : void 0;
+      const [p, r] = [pair, roles];
+      await this.alone("activate", () => this.activatePair(p, r), ...buttons);
+    }
+    /** One run per `key` at a time, for buttons and commands alike; the key's buttons are disabled meanwhile (bj6.302, bj6.333).
+     * @param {string} key @param {() => Promise<unknown>} fn @param {HTMLButtonElement[]} drawn */
+    async alone(key, fn, ...drawn) {
+      if (this.busy.has(key)) return;
+      this.busy.set(key, drawn);
+      for (const b of drawn) b.disabled = true;
+      try {
+        await fn();
+      } finally {
+        this.busy.delete(key);
+        for (const b of drawn) b.disabled = false;
+      }
+    }
+    /** The activation of the pair activate() took. @param {Pair} pair @param {{ target: string[] }} roles */
+    async activatePair(pair, roles) {
       if (!roles.target.length) {
         const open = await this.openFreeRecord(pair);
         if (open && await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
@@ -2760,7 +2852,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
           await this.store.ensureRecords(pair, { createTarget: name });
         }
       }
-      const dry = /* @__PURE__ */ __name(() => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false })), "dry");
+      const dry = /* @__PURE__ */ __name(() => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }), true), "dry");
       let r = await dry();
       if (r?.halted === "server") {
         if (!await this.moveServer([pair], this.cfg.baseUrl)) return;
@@ -2780,24 +2872,24 @@ ${planLines(plan)}`, "Confirm")) return;
       const made = this.makeRemote();
       if ("error" in made) return this.show(made.error);
       const c = await made.remote.check();
-      this.noteCheck(c);
+      this.noteCheck(c, made.auth.token);
       this.show(c.result === "ok" ? `Connection ok (Vikunja ${c.version ?? "unknown"}). ${c.warning ?? ""}` : `${c.result === "network" ? "Network or CORS problem" : c.result}. Origin: ${c.origin}. ${c.fix ?? ""}`);
     }
     /** The version warning at plugin load. */
     async checkVersion() {
       const made = this.makeRemote();
       if ("error" in made) return;
-      this.noteCheck(await made.remote.check());
+      this.noteCheck(await made.remote.check(), made.auth.token);
     }
-    /** The status after a connection check; a rejected token halts every pair. @param {{ result: string, warning?: string }} c */
-    noteCheck(c) {
+    /** The status after a connection check; a rejected token halts every pair, unless it is replaced by now (bj6.285). @param {{ result: string, warning?: string }} c @param {string} token The one the check sent. */
+    noteCheck(c, token) {
       this.warning = c.warning ?? "";
-      if (c.result === "auth") this.haltAuth();
+      if (c.result === "auth" && token === readAuth()?.token) this.haltAuth();
       else this.setStatus(this.lastText);
     }
     /** @param {"conflicts" | "tombstones"} kind */
     async openLog(kind) {
-      const pair = this.pairsFor()[0];
+      const pair = (await this.pairsFor())[0];
       if (!pair) return;
       const roles = await this.store.roles(pair);
       const guid = roles[kind][0];
@@ -2817,6 +2909,7 @@ ${planLines(plan)}`, "Confirm")) return;
     async renderSettings(panel) {
       const root = panel.getElement();
       if (!root) return;
+      panel.setTitle("Vikunja Sync");
       const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
       const draft = JSON.parse(JSON.stringify(this.cfg));
       const auth = readAuth();
@@ -2841,7 +2934,7 @@ ${planLines(plan)}`, "Confirm")) return;
         /** @type {HTMLInputElement} */
         h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" })
       );
-      const differs = auth && auth.baseUrl !== this.cfg.baseUrl ? h("p", { textContent: ADDRESS_DIFFERS }) : null;
+      const differs = auth && !sameAddress(auth.baseUrl, this.cfg.baseUrl) ? h("p", { textContent: ADDRESS_DIFFERS }) : null;
       let projects = [];
       const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
         localStorage.removeItem(AUTH_KEY);
@@ -2850,6 +2943,18 @@ ${planLines(plan)}`, "Confirm")) return;
         token.placeholder = "API token";
         this.setStatus(NO_TOKEN);
       }), "onclick") });
+      const once = /* @__PURE__ */ __name((key, label, fn) => {
+        const button = (
+          /** @type {HTMLButtonElement} */
+          h("button", { textContent: label, onclick: /* @__PURE__ */ __name(() => void this.guard(() => fn(button)), "onclick") })
+        );
+        const running = this.busy.get(key);
+        if (running) {
+          button.disabled = true;
+          running.push(button);
+        }
+        return button;
+      }, "once");
       const rows = h("div");
       const draw = /* @__PURE__ */ __name(() => {
         rows.replaceChildren(...draft.pairs.map((p) => h(
@@ -2876,11 +2981,11 @@ ${planLines(plan)}`, "Confirm")) return;
           v, "Preferred side"),
           h("span", { textContent: p.active ? " active " : " inactive " }),
           // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
-          h("button", { textContent: p.active ? "Re-activate" : "Activate", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
+          once("activate", p.active ? "Re-activate" : "Activate", async (button) => {
             const saved = this.cfg.pairs.find((x) => x.id === p.id);
             if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
-            await this.activate(p.id);
-          }), "onclick") }),
+            await this.activate(p.id, button);
+          }),
           h("button", { textContent: "Remove", onclick: /* @__PURE__ */ __name(() => {
             draft.pairs = draft.pairs.filter((x) => x !== p);
             draw();
@@ -2898,12 +3003,12 @@ ${planLines(plan)}`, "Confirm")) return;
         field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => draft.fullMinutes = Number(v))),
         rows,
         h("button", { textContent: "Add pair", onclick: /* @__PURE__ */ __name(() => {
-          draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols[0]?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false });
+          draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols.find((c) => !draft.pairs.some((p) => p.collectionGuid === c.getGuid()))?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false });
           draw();
         }, "onclick") }),
-        h("button", { textContent: "Save", onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
+        once("save", "Save", (button) => this.alone("save", async () => {
           if (await this.saveSettings(draft, token.value)) token.value = "";
-        }), "onclick") }),
+        }, button)),
         h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") })
       );
       projects = await this.loadProjects();
@@ -2911,22 +3016,23 @@ ${planLines(plan)}`, "Confirm")) return;
     }
     /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
     async loadProjects() {
+      if (this.unloaded) return [];
       const made = this.makeRemote();
       if ("error" in made) return [];
       try {
         return await made.remote.projects();
       } catch (e) {
-        if (isTyped(e) && e.class === "auth") this.haltAuth();
+        if (isTyped(e) && e.class === "auth" && made.auth.token === readAuth()?.token) this.haltAuth();
         return [];
       }
     }
     /** @param {Config} draft @param {string} typedToken @returns {Promise<boolean>} false when nothing was saved */
     async saveSettings(draft, typedToken) {
-      const next = { ...draft, baseUrl: draft.baseUrl.trim().replace(/\/+$/, "") };
+      const next = { ...draft };
       const token = typedToken.trim();
       const auth = readAuth();
       try {
-        createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), pace: this.pace });
+        next.baseUrl = normalizeBaseUrl(draft.baseUrl.trim());
       } catch (e) {
         this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
         return false;
@@ -2936,7 +3042,7 @@ ${planLines(plan)}`, "Confirm")) return;
         this.show(`Not saved: ${problem}.`);
         return false;
       }
-      const rebind = !auth || auth.baseUrl !== next.baseUrl;
+      const rebind = !auth || !sameAddress(auth.baseUrl, next.baseUrl);
       if (rebind && !token) {
         this.show("Enter the token for this server address.");
         return false;
@@ -2966,7 +3072,7 @@ ${planLines(plan)}`, "Confirm")) return;
     async linkedElsewhere(pair, url, old) {
       const stored = await this.store.server(pair);
       if (stored !== null) return serverMoved(stored, url);
-      return (old !== url || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
+      return (!sameAddress(old, url) || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
     }
     /**
      * The server question (bj6.196). Same server: the links stay and `url` is stored as theirs. Another server: the links
@@ -2997,8 +3103,8 @@ ${planLines(plan)}`, "Confirm")) return;
       try {
         try {
           for (const p of todo) {
-            held.push(p);
             await this.serial(p, async () => {
+              held.push(p);
               const mine = await takeLease(p, this.leaseDeps());
               if (mine) return void read.set(p.id, mine.server);
               held.pop();
@@ -3012,12 +3118,15 @@ ${planLines(plan)}`, "Confirm")) return;
         try {
           for (const p of todo) {
             this.caches.delete(p.id);
-            Object.assign(this.pairState(p.id), { pending: null, authHalt: false });
+            this.pairState(p.id).pending = null;
             const stored = read.get(p.id);
             if (stored === FORGOTTEN) continue;
             const forget = !yes || stored === FORGETTING;
-            if (forget) forgot.add(p.id);
-            await this.leasedWrite(p, () => forget ? this.store.forgetLinks(p) : this.store.setServer(p, url));
+            await this.leasedWrite(p, () => {
+              if (!forget) return this.store.setServer(p, url);
+              forgot.add(p.id);
+              return this.store.forgetLinks(p);
+            });
           }
         } catch (e) {
           this.show(`The server address is not changed: ${describe(e)}${forgot.size ? ". If links were forgotten in part, syncing stays stopped until Activate pair." : ""}`);
@@ -3067,30 +3176,38 @@ ${planLines(plan)}`, "Confirm")) return;
     // ---- messages ----------------------------------------------------------------------
     /** @param {string} text */
     setStatus(text) {
-      this.lastText = redact(text);
+      this.lastText = redactText(text);
       const label = this.warning ? `${this.lastText} (${this.warning})` : this.lastText;
       this.bar?.setLabel(`Vikunja: ${label}`);
       this.bar?.setTooltip(label);
     }
     /** The token never reaches a message. @param {string} text */
     show(text) {
-      this.ui.addToaster({ title: "Vikunja Sync", message: redact(text), dismissible: true, autoDestroyTime: 1e4 });
+      this.ui.addToaster({ title: "Vikunja Sync", message: redactText(text), dismissible: true, autoDestroyTime: 1e4 });
     }
     /** @param {string} title @param {string} message @param {string} primaryLabel @param {string} [cancelLabel] @returns {Promise<boolean | null>} null: no answer in 120 s */
     ask(title, message, primaryLabel, cancelLabel = "Cancel") {
+      if (this.unloaded) return Promise.resolve(null);
       return new Promise((resolve) => {
         let toaster;
+        let ended = false;
+        const unload = /* @__PURE__ */ __name(() => end(null), "unload");
         const end = /* @__PURE__ */ __name((v) => {
+          if (ended) return;
+          ended = true;
           clearTimeout(giveUp);
+          this.cleanup = this.cleanup.filter((f) => f !== unload);
           toaster?.destroy();
           resolve(v);
         }, "end");
         const giveUp = setTimeout(() => end(null), ASK_MS);
-        toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel, onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
+        this.cleanup.push(unload);
+        toaster = this.ui.addToaster({ title, message: redactText(message), dismissible: false, primaryLabel, cancelLabel, onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
       });
     }
     /** @param {() => Promise<unknown>} fn */
     async guard(fn) {
+      if (this.unloaded) return;
       try {
         await fn();
       } catch (e) {

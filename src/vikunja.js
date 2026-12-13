@@ -6,25 +6,20 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, isLoopback, isTyped, normalize, same, sameTask, timer } from "./engine.js";
+import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, addressForm, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
 
 /**
- * @typedef {import("./engine.js").Task} Task
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
  * @typedef {import("./engine.js").RemoteError} RemoteError
  * @typedef {import("./engine.js").ReservedKind} ReservedKind
  * @typedef {import("./engine.js").TaskRemote} TaskRemote
- * @typedef {Omit<TaskRemote, "update" | "park"> & {
- *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number): Promise<"done" | "stale">,
- *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<void>,
- *   projects(): Promise<Array<{ id: number, title: string }>>,
- * }} VikunjaRemote The port plus the project list the settings panel needs; `projectId` is the pair's project, and a task of another one is not written.
+ * @typedef {TaskRemote & { projects(): Promise<Array<{ id: number, title: string }>> }} VikunjaRemote The port plus the project list the settings panel needs.
  * @typedef {{ class: "insecure", message: string, origin: string, fix: string }} InsecureError
  * @typedef {{ baseUrl: string, token: string, fetch: typeof fetch, origin?: string,
  *   sleep?: (ms: number) => Promise<void>, now?: () => number, random?: () => number,
- *   timeoutMs?: number, pace?: { at?: number } }} RemoteOptions
+ *   timeoutMs?: number, pace?: { at?: number, noComposite?: string } }} RemoteOptions
  *   `origin` is the plugin's own origin, named in the CORS fix. `pace` holds the last request
- *   start: remotes given the same object share one pace. The other optional fields are for
+ *   start and the address that rejected the composite list filter: remotes given the same object share both. The other optional fields are for
  *   tests: the clock, the sleep, the jitter source and the request timeout.
  */
 
@@ -35,7 +30,6 @@ const ZERO_DATE = "0001-01-01T00:00:00Z";
 /** @type {ReservedKind[]} */
 const KINDS = ["deleted", "moved", "duplicate", "unmatched"];
 const RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
-const HASHTAG = /^[\p{L}\p{N}\/-]+$/u;
 const MARKER_LABEL = /^thymer-sync:(.+)$/i;
 /** Thymer's reserved tags: state of the other side, never a label here (bj6.36). */
 const FOREIGN = /^vikunja-(deleted|moved|duplicate|unmatched)$/i;
@@ -61,40 +55,55 @@ function insecure(message, origin) {
   return { class: "insecure", message, origin, fix: "Use an https:// address. Plain http:// is accepted only for localhost, 127.x.x.x and [::1]." };
 }
 
-/** One normal form of the address: https, or http to loopback; no trailing slash. @param {string} baseUrl @param {string} origin */
-function normalizeBase(baseUrl, origin) {
+/** One normal form of the address: https, or http to loopback; no trailing slash. Throws `insecure`. @param {string} baseUrl @param {string} [origin] */
+export function normalizeBaseUrl(baseUrl, origin = "") {
   let u;
   try {
     u = new URL(baseUrl);
   } catch {
     throw insecure("the server address is not a valid URL", origin);
   }
-  if (!(u.protocol === "https:" || (u.protocol === "http:" && isLoopback(u.hostname)))) throw insecure("the server address must use https (plain http only to loopback)", origin);
-  return (u.origin + u.pathname).replace(/\/+$/, "");
+  if (!isSafeUrl(u)) throw insecure("the server address must use https (plain http only to loopback)", origin);
+  return addressForm(u.href);
 }
 
 // ---------------------------------------------------------------- conversions
 
-/** @param {unknown} s @returns {string | null} a date, a UTC date-time to the second, or none */
-function dateIn(s) {
-  if (!s || String(s).startsWith("0001-01-01")) return null;
-  const t = Date.parse(String(s));
-  if (Number.isNaN(t)) return null;
-  const iso = new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
-  return iso.endsWith("T12:00:00Z") ? iso.slice(0, 10) : iso;
-}
-
 /** @param {string | null} d */
 const dateOut = (d) => (d === null ? ZERO_DATE : /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d);
 
-const ENTITY = /** @type {Record<string, string>} */ ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " });
+/** The HTML 4.01 named character references (what PHP `htmlentities` and Java `escapeHtml4` write) and `apos`, as name:hex (bj6.324). */
+export const ENTITY = new Map(`quot:22 amp:26 apos:27 lt:3c gt:3e nbsp:a0 iexcl:a1 cent:a2 pound:a3 curren:a4 yen:a5 brvbar:a6 sect:a7 uml:a8 copy:a9 ordf:aa laquo:ab not:ac shy:ad 
+reg:ae macr:af deg:b0 plusmn:b1 sup2:b2 sup3:b3 acute:b4 micro:b5 para:b6 middot:b7 cedil:b8 sup1:b9 ordm:ba raquo:bb frac14:bc frac12:bd frac34:be 
+iquest:bf Agrave:c0 Aacute:c1 Acirc:c2 Atilde:c3 Auml:c4 Aring:c5 AElig:c6 Ccedil:c7 Egrave:c8 Eacute:c9 Ecirc:ca Euml:cb Igrave:cc Iacute:cd Icirc:ce 
+Iuml:cf ETH:d0 Ntilde:d1 Ograve:d2 Oacute:d3 Ocirc:d4 Otilde:d5 Ouml:d6 times:d7 Oslash:d8 Ugrave:d9 Uacute:da Ucirc:db Uuml:dc Yacute:dd THORN:de 
+szlig:df agrave:e0 aacute:e1 acirc:e2 atilde:e3 auml:e4 aring:e5 aelig:e6 ccedil:e7 egrave:e8 eacute:e9 ecirc:ea euml:eb igrave:ec iacute:ed icirc:ee 
+iuml:ef eth:f0 ntilde:f1 ograve:f2 oacute:f3 ocirc:f4 otilde:f5 ouml:f6 divide:f7 oslash:f8 ugrave:f9 uacute:fa ucirc:fb uuml:fc yacute:fd thorn:fe 
+yuml:ff OElig:152 oelig:153 Scaron:160 scaron:161 Yuml:178 fnof:192 circ:2c6 tilde:2dc Alpha:391 Beta:392 Gamma:393 Delta:394 Epsilon:395 Zeta:396 
+Eta:397 Theta:398 Iota:399 Kappa:39a Lambda:39b Mu:39c Nu:39d Xi:39e Omicron:39f Pi:3a0 Rho:3a1 Sigma:3a3 Tau:3a4 Upsilon:3a5 Phi:3a6 Chi:3a7 Psi:3a8 
+Omega:3a9 alpha:3b1 beta:3b2 gamma:3b3 delta:3b4 epsilon:3b5 zeta:3b6 eta:3b7 theta:3b8 iota:3b9 kappa:3ba lambda:3bb mu:3bc nu:3bd xi:3be omicron:3bf 
+pi:3c0 rho:3c1 sigmaf:3c2 sigma:3c3 tau:3c4 upsilon:3c5 phi:3c6 chi:3c7 psi:3c8 omega:3c9 thetasym:3d1 upsih:3d2 piv:3d6 ensp:2002 emsp:2003 
+thinsp:2009 zwnj:200c zwj:200d lrm:200e rlm:200f ndash:2013 mdash:2014 lsquo:2018 rsquo:2019 sbquo:201a ldquo:201c rdquo:201d bdquo:201e dagger:2020 
+Dagger:2021 bull:2022 hellip:2026 permil:2030 prime:2032 Prime:2033 lsaquo:2039 rsaquo:203a oline:203e frasl:2044 euro:20ac image:2111 weierp:2118 
+real:211c trade:2122 alefsym:2135 larr:2190 uarr:2191 rarr:2192 darr:2193 harr:2194 crarr:21b5 lArr:21d0 uArr:21d1 rArr:21d2 dArr:21d3 hArr:21d4 
+forall:2200 part:2202 exist:2203 empty:2205 nabla:2207 isin:2208 notin:2209 ni:220b prod:220f sum:2211 minus:2212 lowast:2217 radic:221a prop:221d 
+infin:221e ang:2220 and:2227 or:2228 cap:2229 cup:222a int:222b there4:2234 sim:223c cong:2245 asymp:2248 ne:2260 equiv:2261 le:2264 ge:2265 sub:2282 
+sup:2283 nsub:2284 sube:2286 supe:2287 oplus:2295 otimes:2297 perp:22a5 sdot:22c5 lceil:2308 rceil:2309 lfloor:230a rfloor:230b lang:2329 rang:232a 
+loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => {
+  const [name, hex] = /** @type {[string, string]} */ (e.split(":"));
+  return [name, String.fromCodePoint(parseInt(hex, 16))];
+}));
+// Names are case-sensitive (`&Eacute;` is not `&eacute;`); these also decode in any case.
+const ANY_CASE = /^(amp|lt|gt|quot|apos|nbsp)$/i;
 /** @param {number} n */
 const chr = (n) => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "");
 /** @param {string} s */
 const decode = (s) =>
-  s.replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (m, d, h, n) => (d ? chr(Number(d)) : h ? chr(parseInt(h, 16)) : (ENTITY[String(n).toLowerCase()] ?? m)));
+  s.replace(/&(?:#(\d+)|#x([\da-f]+)|(\w+));/gi, (m, d, h, n) => (d ? chr(Number(d)) : h ? chr(parseInt(h, 16)) : (ENTITY.get(n) ?? (ANY_CASE.test(n) ? ENTITY.get(n.toLowerCase()) : undefined) ?? m)));
+/** A user's `[thymer:` with a zero-width space: the editor keeps it, TOKEN_TAIL does not match it, normalize drops it (bj6.324). */
+const UNMARKED = `[${String.fromCodePoint(0x200b)}thymer:`;
 /** @param {string} s */
-const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, "&#91;thymer:");
+const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, UNMARKED);
 
 /**
  * The editor's HTML to plain lines: a linear scan over tags. A paragraph is a line (an
@@ -103,23 +112,21 @@ const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace
  * plain text and stays as it is. @param {string} html
  */
 export function htmlToText(html) {
-  if (!/<[a-z!/]/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
+  if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
   /** @type {string[]} */ const lines = [];
   let cur = "";
   let bullet = false;
   let pre = false; // inside <pre>: each newline of the text ends a line, tabs stay
   let lead = false; // just after <pre>: HTML drops one newline
-  /** @type {Set<number>} */ const kept = new Set(); // indices of preformatted lines: the edge trim leaves them alone
   let first = true; // no text line yet: the raw indent of the first one is dropped (an entity stays here; normalize trims it)
   const push = () => {
-    if (pre) kept.add(lines.length);
     lines.push(cur.trimEnd());
     if (pre || cur.trim()) first = false;
     cur = "";
   };
   const flush = () => (cur.trim() ? push() : void (cur = ""));
   // Each branch is linear: an unclosed comment runs to the end, and a tag body stops at `<`.
-  for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9]*)[^<>]*>|[^<]+|</gi)) {
+  for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9:-]*)(?=[\s>]|\/>)[^<>]*>|[^<]+|</gi)) {
     const [tok, close, name] = m;
     if (tok.startsWith("<!--")) continue;
     if (!name) {
@@ -144,15 +151,15 @@ export function htmlToText(html) {
     else if (tag === "li") {
       flush();
       bullet = !close;
-    } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr)$/.test(tag)) flush();
+    } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr|td|th)$/.test(tag)) flush();
     if (tag === "pre") lead = pre = !close; // after the flush: a closing tag still flushes its last line as preformatted
   }
   flush();
-  // Trim the text's blank edge lines but not preformatted lines (the first line's raw indent went in the scan).
+  // Trim the blank edge lines, as normalize does (the first line's raw indent went in the scan).
   let a = 0;
   let b = lines.length;
-  while (a < b && !kept.has(a) && !lines[a]) a++;
-  while (b > a && !kept.has(b - 1) && !lines[b - 1]) b--;
+  while (a < b && !lines[a]) a++;
+  while (b > a && !lines[b - 1]) b--;
   return lines.slice(a, b).join("\n");
 }
 
@@ -160,8 +167,12 @@ export function htmlToText(html) {
  * first line, so htmlToText reads it back unchanged with no entity (bj6.191). @param {string} text */
 export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""));
 
-/** The description HTML with its marker removed, then `guid` written as the last line. @param {string} html @param {string | null} guid */
-const withMarker = (html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : "");
+/** A token after a `br` shares its paragraph: the `</p>` right after it stays. */
+const BR_TOKEN_END = /^<br[^>]*>\s*\[thymer:[^\]]*\](?:\s*<br\s*\/?>)?\s*<\/p>/i;
+/** The escape an earlier build wrote; the web editor decodes it to a bare `[`, which would read as the marker (bj6.335). */
+const OLD_ESCAPE = /&#0*91;(?=thymer:)/gi;
+/** The description HTML with its marker removed and old escapes rewritten, then `guid` written as the last line. @param {string} html @param {string | null} guid */
+const withMarker = (html, guid) => html.replace(OLD_ESCAPE, UNMARKED).replace(COMMENT, "").replace(TOKEN_TAIL, (m) => (BR_TOKEN_END.test(m) ? "</p>" : "")) + (guid ? `<p>[thymer:${guid}]</p>` : "");
 
 /**
  * The parenttask ids that lie in the task's own project (the sync pair); a parent in another project is none of the plugin's business.
@@ -191,7 +202,7 @@ function toRemote(t) {
     id: t.id,
     projectId: t.project_id,
     updated: String(t.updated),
-    task: normalize({ title: t.title, done: t.done, due: dateIn(t.due_date), start: dateIn(t.start_date), labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
+    task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
     markerGuid: comment?.[1] ?? token?.[1] ?? marker,
     reserved,
   };
@@ -206,13 +217,11 @@ function toRemote(t) {
  * @returns {VikunjaRemote}
  */
 export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, pace = {} }) {
-  const base = normalizeBase(baseUrl, origin);
+  const base = normalizeBaseUrl(baseUrl, origin);
   const api = `${base}/api/v1`;
   const baseOrigin = new URL(base).origin;
-  /** @param {unknown} s */
-  const redact = (s) => (token ? String(s).split(token).join("***") : String(s)); // an empty token would split between every character
   /** @param {RemoteError["class"]} cls @param {number | undefined} status @param {string} message @returns {RemoteError} */
-  const fail = (cls, status, message) => ({ class: cls, ...(status === undefined ? {} : { status }), message: redact(message) });
+  const fail = (cls, status, message) => ({ class: cls, ...(status === undefined ? {} : { status }), message: redact(message, token) });
 
   /** The one error for an answer of the wrong shape. @param {string} what e.g. "GET /labels" @param {string} kind */
   const wrong = (what, kind) => fail("server", undefined, `${what}: the answer is not a ${kind}`);
@@ -237,7 +246,6 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   };
 
   let tail = Promise.resolve();
-  let compositeOk = true;
   /** @type {Map<string, { id: number, title: string }> | null} */
   let labelIndex = null;
   /** @type {(() => Promise<void>) | null} */
@@ -425,21 +433,21 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         let prev = 0;
         for (;;) {
           const filter = cur === null ? `${project} && updated >= '${o.since}'`
-            : compositeOk ? `${project} && (updated > '${cur.u}' || (updated = '${cur.u}' && id > ${cur.id}))`
+            : pace.noComposite !== base ? `${project} && (updated > '${cur.u}' || (updated = '${cur.u}' && id > ${cur.id}))`
             : `${project} && updated >= '${cur.u}'`;
           let r;
           try {
             r = await request("GET", "/tasks", { query: [["filter", filter], ["sort_by", "updated"], ["sort_by", "id"], ["order_by", "asc"], ["order_by", "asc"], ["per_page", String(PAGE)]] });
           } catch (e) {
-            if (cur !== null && compositeOk && isTyped(e) && /** @type {RemoteError} */ (e).status === 400) {
-              compositeOk = false; // the server does not take the composite filter: page by `updated >=`
+            if (cur !== null && pace.noComposite !== base && isTyped(e) && /** @type {RemoteError} */ (e).status === 400) {
+              pace.noComposite = base; // the server does not take the composite filter: page by `updated >=`
               continue;
             }
             throw e;
           }
           pages++;
           const rows = arr(r, "GET /tasks");
-          if (rows.length && rows.every((t) => found.has(t.id))) {
+          if (rows.every((t) => found.has(t.id))) {
             // a page of tasks all seen: ties beyond a page; only a full listing is complete. A shorter page is the repeat of the last rows: the end (no header, bj6.90).
             // shortcut: with no header and no composite filter, k>=2 tasks written in the same second still give prev === k and needsFull true; the page cap is unknown, so that cannot be told from a clamped page. A single row cannot be a clamped page (bj6.117).
             needsFull = promised(r, 1) || (rows.length > 1 && rows.length >= prev);
@@ -462,15 +470,6 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const raw = await getRaw(id);
       // Not visible: project 0 is no real Vikunja project, so the engine reads the task as moved out of the pair.
       return raw ? toRemote(raw) : { id, projectId: 0, updated: "", task: normalize({}), markerGuid: null, reserved: [] };
-    },
-
-    async locate(projectId, id) {
-      try {
-        return (await getRaw(id))?.project_id === projectId ? "in-scope" : "elsewhere";
-      } catch (e) {
-        if (isTyped(e) && e.class === "missing") return "gone";
-        throw e;
-      }
     },
 
     async create(projectId, t, markerGuid) {
@@ -499,13 +498,14 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       if (changed.done !== undefined && changed.done !== cur.task.done) put("done", changed.done);
       if (changed.due !== undefined && changed.due !== cur.task.due) put("due_date", dateOut(changed.due));
       if (changed.start !== undefined && changed.start !== cur.task.start) put("start_date", dateOut(changed.start));
-      const marker = markerGuid === undefined ? cur.markerGuid : markerGuid;
-      if (changed.description !== undefined && changed.description !== cur.task.description) put("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
-      else if (marker !== cur.markerGuid) put("description", withMarker(String(raw.description ?? ""), marker));
-      if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
-
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const dropMarkerLabel = markerGuid !== undefined && rawLabels.some((l) => MARKER_LABEL.test(l.title));
+      const marker = markerGuid === undefined ? cur.markerGuid : markerGuid;
+      if (changed.description !== undefined && changed.description !== cur.task.description) put("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
+      // A dropped marker label may be the only place the marker is: write it to the description first (bj6.276).
+      else if (marker !== cur.markerGuid || dropMarkerLabel) put("description", withMarker(String(raw.description ?? ""), marker));
+      if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
+
       const relabel = changed.labels !== undefined && !same(changed.labels, cur.task.labels);
       if (relabel || dropMarkerLabel) {
         // Labels that are no hashtags, and reserved ones of either side, stay as they are; hashtag labels are replaced.
@@ -524,8 +524,14 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     },
 
     async park(id, kind, projectId) {
-      const raw = await getRaw(id);
-      if (!raw || outside(raw, projectId)) return; // not visible or moved: nothing of the pair's here to park
+      let raw;
+      try {
+        raw = await getRaw(id);
+      } catch (e) {
+        if (projectId !== undefined && isTyped(e) && /** @type {RemoteError} */ (e).class === "missing") return "done"; // gone: nothing left to park, as remove answers (bj6.323)
+        throw e;
+      }
+      if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: nothing of the pair's here to park
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const name = kind === null ? null : `thymer-${kind}`;
       // Parking removes the link (the marker); un-parking removes the reserved labels.
@@ -538,6 +544,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         const description = withMarker(String(raw.description ?? ""), null);
         if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
       }
+      return "done";
     },
 
     async remove(id, projectId) {

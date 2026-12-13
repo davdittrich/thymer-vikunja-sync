@@ -11,7 +11,7 @@
 //  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
 //    `getLineItems(false)` and `parent_guid`, or for one line from `getTreeContext()` (fresh, live 2026-12-13).
 
-import { FORGETTING, FORGOTTEN, groupBy, normalize, same, sameTask } from "./engine.js";
+import { FORGETTING, FORGOTTEN, HASHTAG, META_VERSION, groupBy, normalize, same, sameTask } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").Task} Task
@@ -90,8 +90,7 @@ const foreign = (name) => /^thymer-(deleted|moved|duplicate|unmatched)$/i.test(n
 
 const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
 /**
- * A date stays a date; a time is read as local time and becomes a UTC date-time. Exactly 12:00 UTC reads as its
- * date, as Vikunja's dates read back, so the two sides agree and no run writes the date over the time (bj6.142).
+ * A date stays a date; a time is read as local time and becomes a UTC date-time (`normalize` owns the 12:00 UTC rule).
  * @param {DateTime} dt @returns {string | null}
  */
 function dateOf(dt) {
@@ -100,10 +99,11 @@ function dateOf(dt) {
   if (!p.year || p.month === undefined || !p.day) return null;
   if (p.hours === undefined) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
   const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
-  if (Number.isNaN(d.getTime())) return null;
-  const iso = d.toISOString();
-  return iso.endsWith("T12:00:00.000Z") ? iso.slice(0, 10) : iso;
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
+
+/** The index of the first datetime segment that holds a date; a time alone is no date (bj6.296). @param {Seg[]} segs @param {Sdk["DateTime"]} DT */
+const dateAt = (segs, DT) => segs.findIndex((s) => s.type === "datetime" && new DT(s.text).getParts().year);
 
 /** @param {Sdk} sdk @param {PluginLineItem} line @param {PluginLineItem[]} notes the line's leaf note lines */
 function readLine(sdk, line, notes) {
@@ -119,7 +119,7 @@ function readLine(sdk, line, notes) {
   }
   let start = null;
   let due = null;
-  const when = segments.find((s) => s.type === "datetime");
+  const when = segments[dateAt(segments, sdk.DateTime)];
   if (when) {
     const dt = new sdk.DateTime(when.text);
     const end = dt.getRangeEnd();
@@ -139,6 +139,8 @@ function readLine(sdk, line, notes) {
 /** The meta as stored: a JSON string (exported for the fake store, which keeps meta the same way). @param {unknown} stored @returns {Meta | null} */
 export function readMeta(stored) {
   const m = json(stored);
+  // A newer version has its own shape: keep the version, so the engine halts instead of reading the line as unlinked (bj6.318).
+  if (Number.isInteger(m?.v) && m.v > META_VERSION) return { v: m.v, vikunjaId: m.vikunjaId, base: normalize({}) };
   if (!m || !Number.isInteger(m.v) || !Number.isInteger(m.vikunjaId) || typeof m.base !== "object" || m.base === null) return null;
   const base = /** @type {Record<string, unknown>} */ (normalize(m.base));
   // A field the engine left unknown (a waiting conflict) is absent from the JSON and stays unknown, never a default (bj6.33).
@@ -198,14 +200,15 @@ const isBlank = (s) => s.type === "text" && !/\S/.test(s.text);
 /** @param {Seg[]} segs */
 const endsWithSpace = (segs) => segs.length === 0 || (segs[segs.length - 1]?.type === "text" && /\s$/.test(segs[segs.length - 1]?.text));
 
-/** Drop the matching segments and the blank text before each, so no stray space stays. @param {Seg[]} segs @param {(s: Seg) => boolean} drop */
+/** Drop the matching segments and the blank text before each, unless that blank still keeps two words apart (bj6.297). @param {Seg[]} segs @param {(s: Seg) => boolean} drop */
 function without(segs, drop) {
   const dead = new Set();
   segs.forEach((s, i) => {
     if (!drop(s)) return;
     dead.add(i);
     const before = segs[i - 1];
-    if (before && isBlank(before)) dead.add(i - 1);
+    const next = segs.slice(i + 1).find((n) => !drop(n));
+    if (before && isBlank(before) && (!next || (next.type === "text" && /^\s/.test(next.text)))) dead.add(i - 1);
   });
   return segs.filter((_, i) => !dead.has(i));
 }
@@ -215,8 +218,8 @@ const withTag = (segs, name) => [...segs, ...(endsWithSpace(segs) ? [] : [tx(" "
 /** Replace the run of title segments by one text segment; later title text goes, blanks stay. @param {Seg[]} segs @param {string} title */
 function setTitle(segs, title) {
   const isTitle = (/** @type {Seg} */ s) => TITLE_TYPES.has(s.type);
-  const a = segs.findIndex(isTitle);
-  if (a < 0) return [tx(title + (segs.length ? " " : "")), ...segs];
+  const a = segs.findIndex((s) => isTitle(s) && !isBlank(s)); // a blank between leading tags is no title (bj6.297)
+  if (a < 0) return [tx(title + (segs[0] && !isBlank(segs[0]) ? " " : "")), ...segs];
   let b = a;
   while (b < segs.length && isTitle(/** @type {Seg} */ (segs[b]))) b++;
   const first = /** @type {Seg} */ (segs[a]);
@@ -230,7 +233,7 @@ function setTitle(segs, title) {
 /** @param {Seg[]} segs @param {string[]} labels Labels are lower case; reserved tags of either side stay. */
 function setLabels(segs, labels) {
   const want = new Set(labels);
-  let out = without(segs, (s) => s.type === "hashtag" && !reservedKind(tagName(s)) && !foreign(tagName(s)) && !want.has(tagName(s)));
+  let out = without(segs, (s) => s.type === "hashtag" && HASHTAG.test(tagName(s)) && !reservedKind(tagName(s)) && !foreign(tagName(s)) && !want.has(tagName(s))); // a tag that is no label stays (bj6.283)
   const have = new Set(out.filter((s) => s.type === "hashtag").map(tagName));
   for (const l of labels) if (!have.has(l)) out = withTag(out, l);
   return out;
@@ -244,11 +247,11 @@ function stamp(DT, s) {
   return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
 }
 /**
- * The first datetime segment holds the dates. A start alone is written as one date; `untitled` reads it back.
+ * The first datetime segment with a date holds the dates. A start alone is written as one date; `untitled` reads it back.
  * @param {Seg[]} segs @param {string | null} start @param {string | null} due @param {Sdk["DateTime"]} DT
  */
 function setDates(segs, start, due, DT) {
-  const i = segs.findIndex((s) => s.type === "datetime");
+  const i = dateAt(segs, DT);
   const first = start ?? due;
   const seg = first === null ? null : { type: "datetime", text: (start !== null && due !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, first)).value() };
   if (i >= 0) return seg ? [...segs.slice(0, i), seg, ...segs.slice(i + 1)] : without(segs, (s) => s === segs[i]);
@@ -270,6 +273,12 @@ async function collectionOf(data, pair) {
   if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
   return col;
 }
+/** The pair collection that holds the record (a record panel may have no active collection), else undefined. @param {DataAPI} data @param {string[]} guids @param {string | undefined} recGuid @returns {Promise<string | undefined>} */
+export async function recordCollection(data, guids, recGuid) {
+  if (!recGuid) return undefined;
+  for (const c of await data.getAllCollections()) if (guids.includes(c.getGuid()) && (await c.getAllRecords()).some((r) => r.guid === recGuid)) return c.getGuid();
+  return undefined;
+}
 /** Every line of every record of every collection, read live (the one owner of the workspace scan). @param {DataAPI} data @returns {AsyncGenerator<PluginLineItem>} */
 async function* workspaceLines(data) {
   for (const c of await data.getAllCollections()) {
@@ -282,8 +291,10 @@ async function* workspaceLines(data) {
  * @param {DataAPI} data @param {string} guid @returns {Promise<PluginLineItem | null>}
  */
 async function lineOf(data, guid) {
-  const line = await data.getLineItem(guid);
-  if (line) return line;
+  return (await data.getLineItem(guid)) ?? rescan(data, guid);
+}
+/** The line found in the records, for a guid that data.getLineItem missed. @param {DataAPI} data @param {string} guid @returns {Promise<PluginLineItem | null>} */
+async function rescan(data, guid) {
   for await (const l of workspaceLines(data)) if (l.guid === guid) return l;
   return null;
 }
@@ -322,7 +333,17 @@ const asSegs = (s) => /** @type {PluginLineItemSegment[]} */ (/** @type {unknown
 export function createTaskStore(sdk) {
   const data = sdk.data;
   const collection = (/** @type {Pair} */ pair) => collectionOf(data, pair);
-  const scanPair = (/** @type {Pair} */ pair) => scan(data, pair);
+  /** The records the scans saw claimed by a log role: no task write goes there (bj6.280, bj6.282). @type {Set<string>} */
+  const logs = new Set();
+  /** @param {Pair} pair */
+  const scanPair = async (pair) => {
+    const all = await scan(data, pair);
+    for (const s of all) {
+      if (inScope(s)) logs.delete(s.rec.guid);
+      else logs.add(s.rec.guid);
+    }
+    return all;
+  };
   /** @param {PluginRecord} rec @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemType} type @param {Seg[]} segs @param {PluginLineItemProps | null} props */
   const createLine = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
   /** @param {string} op @param {string} guid */
@@ -375,6 +396,8 @@ export function createTaskStore(sdk) {
   /** @param {PluginRecord} rec @param {PluginLineItem[]} lines in tree order, so the last line seen per parent is its last child */
   const tailOf = (rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: inScope({ claim: claimOf(lines) }) });
 
+  // A record moved to another collection during a run is seen only by `remove`, which reads again. That loses nothing:
+  // `update` writes only over content equal to `expect`, and the next run parks a created line `moved` (bj6.327).
   /** The record GUIDs of each collection, read on first use in a run and again on a miss, so a record added since is no false "outside", and again for each `remove` (bj6.264); `list` drops them (bj6.200). @type {Map<string, Set<string>>} */
   const members = new Map();
   /** @param {Pair} pair @param {string} recGuid Is the record in the pair's collection? @param {boolean} [fresh] read again: a record can move to another collection (moveToCollection, bj6.264) */
@@ -384,6 +407,8 @@ export function createTaskStore(sdk) {
     members.set(pair.collectionGuid, m);
     return m.has(recGuid);
   }
+  /** The one scope rule for a task write: a log record, or a record outside the pair's collection. @param {Pair | undefined} pair @param {string} recGuid */
+  const outside = async (pair, recGuid) => logs.has(recGuid) || (!!pair && !(await inCollection(pair, recGuid)));
 
   /** The record and last top-level line of each log role `log` appended to this run, so N appends cost one read (bj6.216). Only `log` reads it; `readLog` and `dropLog` read fresh, and `list` and every log deletion drop it. @type {Map<string, { rec: PluginRecord, last: PluginLineItem | null }>} */
   const logTails = new Map();
@@ -484,10 +509,10 @@ export function createTaskStore(sdk) {
     /** @param {Pair} [pair] known: a line or a new parent outside the pair's collection is out of scope (bj6.111, bj6.200) */
     async update(guid, changed, expect, parentGuid, pair) {
       const hit = await data.getLineItem(guid);
-      const first = hit ?? (await lineOf(data, guid));
+      const first = hit ?? (await rescan(data, guid));
       if (!first || first.getTaskStatus() === null) return "stale";
       const rec = first.getRecord();
-      if (pair && !(await inCollection(pair, rec.guid))) return "stale"; // bj6.200
+      if (await outside(pair, rec.guid)) return "stale"; // bj6.200, bj6.282
       // The move's lookups come first, so the last reads before the compare are the line's tree and the line itself (bj6.199).
       /** @type {{ np: PluginLineItem | PluginRecord, room: PluginLineItem[] } | null} */
       let dest = null;
@@ -550,7 +575,7 @@ export function createTaskStore(sdk) {
       }
       ok("update", await Promise.all(jobs));
 
-      /** @type {PluginLineItem | null} */ let prev = kids.at(-1) ?? null;
+      /** @type {PluginLineItem | null} */ let prev = notes.at(-1) ?? null; // before the subtasks, where `create` puts notes (bj6.316)
       for (const text of more) {
         prev = await createLine(rec, line, prev, "text", noteSegments(text), null);
         ok("update", [prev]);
@@ -564,8 +589,13 @@ export function createTaskStore(sdk) {
       ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },
 
-    async park(guid, kind) {
+    /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
+    async park(guid, kind, pair) {
+      const home = (await fresh("park", guid)).getRecord().guid;
+      if (await outside(pair, home)) return "stale";
+      // Read again after the scope check's own reads, so the write starts from the line as it is now (as `update`, bj6.199).
       const line = await fresh("park", guid);
+      if (line.getRecord().guid !== home) return "stale";
       const segments = /** @type {Seg[]} */ (line.segments);
       const next = kind === null
         ? without(segments, (s) => s.type === "hashtag" && reservedKind(tagName(s)) !== null)
@@ -573,6 +603,7 @@ export function createTaskStore(sdk) {
       // Sequential: the tag first, so a failed meta write leaves the tag, never a line with neither (a duplicate on the next run, bj6.92).
       if (!same(next, segments)) ok("park", [await line.setSegments(/** @type {any} */ (next))]);
       if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
+      return "done";
     },
 
     /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */
@@ -661,9 +692,9 @@ export function createTaskStore(sdk) {
       });
     },
 
-    async dropLog(pair, kind, id) {
+    async dropLog(pair, kind, ids) {
       const { holder } = await logHolder(pair, kind);
-      if (holder) await dropEntries(holder.lines, [id], "dropLog");
+      if (holder) await dropEntries(holder.lines, ids, "dropLog");
     },
 
     async server(pair) {

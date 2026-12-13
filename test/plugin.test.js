@@ -2,10 +2,8 @@
 // plugin.js in node: AppPlugin, document and localStorage are stubbed so the module loads
 // and its scheduling, status and Activate logic run against a counting fetch stub.
 
-// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
 import assert from "node:assert/strict";
-// @ts-ignore same reason
-import { beforeEach, describe, mock, test } from "node:test";
+import { beforeEach, describe, test } from "node:test";
 import * as engine from "../src/engine.js";
 import { newCache, sync } from "../src/engine.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
@@ -333,7 +331,6 @@ describe("Sync now confirms the plan it showed (bj6.46)", () => {
       store.pokeMeta(guid, { v: 1, vikunjaId: id, base: t });
       ids.push(id);
     }
-    remote.newRun();
     await sync(pr, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
     for (const id of ids.slice(0, 4)) remote.deleteTask(id);
     store.resetCounters();
@@ -345,7 +342,7 @@ describe("Sync now confirms the plan it showed (bj6.46)", () => {
   function wire(w, onAsk) {
     const p = make([w.pr]);
     const seen = { runs: 0 };
-    p.runCommand = async (/** @type {any} */ _pair, /** @type {any} */ body) => (seen.runs++, w.remote.newRun(), body(w.deps));
+    p.runCommand = async (/** @type {any} */ _pair, /** @type {any} */ body) => (seen.runs++, body(w.deps));
     p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (onAsk(m), true);
     return { p, seen };
   }
@@ -492,8 +489,8 @@ describe("a held pair lock is told to the user (bj6.115)", () => {
       return p.activate("a");
     },
   });
-  for (const [mode, setup, MSG] of /** @type {Array<[string, (p: any) => void, RegExp]>} */ ([
-    ["Web Lock held elsewhere", () => useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } }), /Another window runs this pair/],
+  for (const [mode, setup] of /** @type {Array<[string, (p: any) => void]>} */ ([
+    ["Web Lock held elsewhere", () => useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } })],
   ])) {
     for (const name of ["Sync now", "Dry run", "Audit", "Activate"]) {
       test(`${name}, ${mode}: one toast and the status`, async () => {
@@ -533,7 +530,7 @@ describe("the Settings panel renders before the project list (bj6.114)", () => {
     /** @type {() => void} */ let release = () => {};
     const gate = new Promise((r) => (release = () => r(undefined)));
     own("fetch", async () => (await gate, new Response(JSON.stringify([{ id: 7, title: "Home Lab" }]), { status: 200, headers: { "x-pagination-total-pages": "1" } })));
-    const render = p.renderSettings({ getElement: () => root });
+    const render = p.renderSettings({ getElement: () => root, setTitle() {} });
     return { p, root, release, render };
   }
   const projectControl = (/** @type {any} */ root) => nodes(root).find((n) => n.tag === "select" && n.children.some((/** @type {any} */ o) => o.textContent === "Home Lab") || n.placeholder === "Vikunja project ID");
@@ -575,7 +572,7 @@ describe("a saved collection that is gone stays visible (bj6.113)", () => {
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
     /** @type {any[]} */ const saved = [];
     p.saveSettings = async (/** @type {any} */ d) => void saved.push(d);
-    await p.renderSettings({ getElement: () => root });
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
     const select = nodes(root).find((n) => n.tag === "select" && n.children.some((/** @type {any} */ o) => o.textContent === "Coll"));
     return { root, select, saved };
   }
@@ -610,7 +607,7 @@ describe("every saved pair has an Activate button (bj6.120)", () => {
     const seen = { scans: 0 };
     /** @type {any[]} */ const created = [];
     p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
-    await p.renderSettings({ getElement: () => root });
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
     const button = nodes(root).find((n) => n.tag === "button" && /ctivate$/.test(n.textContent ?? ""));
     return { p, button, seen, created };
   }
@@ -641,7 +638,7 @@ describe("Clear token (bj6.116)", () => {
     const p = make([pair("a")]);
     const root = settingsRoot();
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
-    await p.renderSettings({ getElement: () => root });
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
     const clear = nodes(root).find((n) => n.textContent === "Clear token");
     return { p, root, clear, token: nodes(root).find((n) => n.type === "password") };
   }
@@ -705,6 +702,16 @@ const tokenAnswers = (/** @type {number} */ status) => (/** @type {string} */ ur
     ? new Response(JSON.stringify({ version: "0.24.0" }), { status: 200 })
     : new Response("[]", { status, headers: { "x-pagination-total-pages": "1" } });
 const authed = () => requests.filter((u) => !u.endsWith("/info"));
+/** Runs a call that waits on the request pace on mock timers, so the test spends no real time (bj6.303). @param {any} t @param {() => Promise<unknown>} call */
+async function paced(t, call) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const done = call();
+  for (let i = 0; i < 20; i++) {
+    await flush();
+    t.mock.timers.tick(1_000);
+  }
+  return done;
+}
 
 describe("a rejected token stops at the first request (bj6.134)", () => {
   test("plugin load sends exactly one authenticated request and halts every pair", async (/** @type {any} */ t) => {
@@ -737,10 +744,10 @@ describe("a rejected token stops at the first request (bj6.134)", () => {
     assert.equal(p.pairState("b").authHalt, true);
   });
 
-  test("Test connection with a rejected token halts every pair; the next tick sends nothing", async () => {
+  test("Test connection with a rejected token halts every pair; the next tick sends nothing", async (/** @type {any} */ t) => {
     answer = tokenAnswers(401);
     const p = make([pair("a"), pair("b")]);
-    await p.testConnection();
+    await paced(t, () => p.testConnection());
     assert.equal(p.pairState("a").authHalt, true);
     assert.equal(p.pairState("b").authHalt, true);
     assert.match(p.lastText, /Token rejected/);
@@ -750,10 +757,10 @@ describe("a rejected token stops at the first request (bj6.134)", () => {
     assert.deepEqual(requests, []);
   });
 
-  test("positive control: an accepted token sets no halt", async () => {
+  test("positive control: an accepted token sets no halt", async (/** @type {any} */ t) => {
     answer = tokenAnswers(200);
     const p = make([pair("a")]);
-    await p.testConnection();
+    await paced(t, () => p.testConnection());
     assert.equal(p.pairState("a").authHalt, false);
   });
 });
@@ -765,7 +772,7 @@ describe("the pair controls are named for screen readers (bj6.138)", () => {
     const p = make([pair("a")]);
     const root = settingsRoot();
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
-    await p.renderSettings({ getElement: () => root });
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
     return nodes(root).filter((n) => n.tag === "select" || (n.tag === "input" && n.ariaLabel)).map((n) => [n.tag, n.ariaLabel]);
   }
 
@@ -809,7 +816,7 @@ describe("Save keeps the typed token when it refuses (bj6.139)", () => {
     p.autoRun = () => Promise.resolve(null);
     const root = settingsRoot();
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
-    await p.renderSettings({ getElement: () => root });
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
     const token = nodes(root).find((n) => n.type === "password");
     token.value = "newtok";
     nodes(root).find((n) => n.textContent === "Save").onclick();
@@ -993,12 +1000,18 @@ describe("automatic runs wait for the first connection check (bj6.212)", () => {
 });
 
 describe("one pace per plugin instance (bj6.213)", () => {
-  test("two remotes of one plugin start their requests at least the minimum gap apart", async () => {
+  test("two remotes of one plugin start their requests at least the minimum gap apart", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     /** @type {number[]} */ const at = [];
     own("fetch", async () => (at.push(Date.now()), new Response("[]", { status: 200, headers: { "x-pagination-total-pages": "1" } })));
     const p = make([pair("a")]);
     const [r1, r2] = [p.makeRemote(), p.makeRemote()];
-    await Promise.all([r1.remote.projects(), r2.remote.projects()]);
+    const done = Promise.all([r1.remote.projects(), r2.remote.projects()]);
+    for (let i = 0; i < 40; i++) {
+      await flush();
+      t.mock.timers.tick(10);
+    }
+    await done;
     assert.equal(at.length, 2);
     assert.ok(Math.abs(at[1] - at[0]) >= 300, `gap ${at[1] - at[0]} ms`);
   });
@@ -1488,6 +1501,48 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
     assert.equal(await failed.links(), 2);
   });
 
+  test("moveServer keeps the auth halt (bj6.284)", async () => {
+    const w = await world();
+    answer(w.p, "same");
+    w.p.haltAuth();
+    await w.p.moveServer([w.pr], NEW);
+    assert.equal(await w.st.server(w.pr), NEW, "positive control: the question was answered");
+    assert.equal(w.p.pairState("a").authHalt, true);
+  });
+
+  test("a BUSY lock releases no lease (bj6.288)", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    // Another window of this device holds the pair's lock and, under the shared owner ID, the pair's lease.
+    w.st.pokeLease(w.pr, { instance: "A:server", until: Date.now() + 60_000 });
+    const saved = Object.getOwnPropertyDescriptor(g, "navigator");
+    own("navigator", { locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } });
+    try {
+      assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    } finally {
+      if (saved) Object.defineProperty(g, "navigator", saved);
+    }
+    assert.match(toasts.at(-1).message, /Another window runs this pair/);
+    assert.equal((await w.st.lease(w.pr))?.instance, "A:server");
+  });
+
+  test("a lease lost before the forget is not told as a partial forget (bj6.288)", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    const real = w.p.leasedWrite.bind(w.p);
+    w.p.leasedWrite = (/** @type {Pair} */ pr, /** @type {() => Promise<void>} */ fn) => (w.st.pokeLease(pr, { instance: "B", until: Date.now() + 60_000 }), real(pr, fn));
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    assert.equal(await w.links(), 1);
+    assert.match(toasts.at(-1).message, /Another window or device runs this pair/);
+    assert.doesNotMatch(toasts.at(-1).message, /in part/);
+    // positive control: a forget that started and failed is told as partial
+    const x = await world();
+    answer(x.p, "other");
+    x.st.forgetLinks = async () => { throw new Error("store boom"); };
+    await x.p.saveSettings(draft(x.pr), "newtok");
+    assert.match(toasts.at(-1).message, /store boom.*in part/);
+  });
+
   test("the plugin asks exactly when run() halts 'server', also for links with no stored address (bj6.243, bj6.254, bj6.275)", async () => {
     for (const stored of [null, OLD, NEW]) {
       for (const url of [OLD, NEW]) {
@@ -1531,4 +1586,316 @@ describe("audit reports only a typed error (bj6.244)", () => {
     const err = { class: "store", message: "boom" };
     assert.deepEqual((await run(err)).report.errors, [err]);
   });
+});
+
+describe("a 401 of an old token does not halt the new token (bj6.285)", () => {
+  const FRESH = "fresh-value";
+  /** The token changes while the request is open: the 401 answers the old one. */
+  const rotate = () => (/** @type {string} */ url) => {
+    if (url.endsWith("/info")) return new Response(JSON.stringify({ version: "0.24.0" }), { status: 200 });
+    store.set(AUTH_KEY, JSON.stringify({ baseUrl: "https://vikunja.example", token: FRESH }));
+    return new Response("{}", { status: 401 });
+  };
+
+  test("a run: no halt, and the run starts again with the new token", async () => {
+    answer = rotate();
+    const p = make([pair("a")]);
+    /** @type {string[]} */ const again = [];
+    p.autoRun = (/** @type {Pair} */ _p, /** @type {string} */ kind) => void again.push(kind);
+    await p.exec(pair("a"), "full", probe(), false);
+    assert.equal(requests.length, 1, "positive control: the old token was sent");
+    assert.equal(p.pairState("a").authHalt, false);
+    assert.deepEqual(again, ["full"]);
+  });
+
+  for (const [name, call] of /** @type {Array<[string, (p: any) => Promise<unknown>]>} */ ([
+    ["Test connection", (p) => p.testConnection()],
+    ["the load check", (p) => p.checkVersion()],
+    ["the project list", (p) => p.loadProjects()],
+  ])) {
+    test(`${name}: no halt`, async (/** @type {any} */ t) => {
+      answer = rotate();
+      const p = make([pair("a")]);
+      await paced(t, () => call(p));
+      assert.ok(authed().length > 0, "positive control: the old token was sent");
+      assert.equal(p.pairState("a").authHalt, false);
+    });
+  }
+});
+
+describe("onUnload ends the old instance's prompts and buttons (bj6.286)", () => {
+  test("a prompt answered after onUnload writes nothing and sends nothing", async () => {
+    const p = make([{ ...pair("a"), active: false }]);
+    /** @type {unknown[]} */ const created = [];
+    let destroyed = 0;
+    p.ui.addToaster = (/** @type {any} */ t) => (toasts.push(t), { destroy: () => destroyed++ });
+    p.ui.getActivePanel = () => null;
+    p.store = { roles: async () => ({ target: [] }), ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
+    p.openFreeRecord = async () => ({ guid: "g1", name: "Open" });
+    const running = p.activate("a");
+    await tick();
+    assert.equal(toasts.length, 1, "positive control: the prompt is open");
+    p.onUnload();
+    toasts[0].onPrimary();
+    await running;
+    assert.deepEqual([created, requests, toasts.length, destroyed], [[], [], 1, 1]);
+  });
+
+  test("a command after onUnload does nothing", async () => {
+    const p = make([pair("a")]);
+    let ran = 0;
+    p.onUnload();
+    await p.guard(async () => ran++);
+    assert.equal(ran, 0);
+  });
+});
+
+describe("an applying command clears the pending run, a dry one keeps it (bj6.299)", () => {
+  test("a Sync now leaves no pending run behind; a Dry run keeps it", async () => {
+    const a = { ...pair("a"), active: false };
+    const p = make([a]);
+    p.exec = async () => null;
+    p.store = { roles: async () => ({ target: ["t1"] }) };
+    const s = p.pairState("a");
+    for (const [name, cmd] of /** @type {Array<[string, () => Promise<unknown>]>} */ ([["Dry run", () => p.dryRun(a)], ["Audit", () => p.audit(a)], ["Activate's dry run", () => p.activate("a")]])) {
+      s.pending = "full";
+      await cmd();
+      assert.equal(s.pending, "full", name);
+    }
+    await p.syncNow(a);
+    assert.equal(s.pending, null);
+  });
+});
+
+describe("a failing device storage (bj6.300)", () => {
+  const full = () => {
+    throw new Error("QuotaExceededError");
+  };
+  /** @param {Record<string, unknown>} broken @param {() => unknown} fn */
+  async function withStorage(broken, fn) {
+    const saved = g.localStorage;
+    own("localStorage", { ...saved, ...broken });
+    try {
+      await fn();
+    } finally {
+      own("localStorage", saved);
+    }
+  }
+
+  test("a full storage does not abort onLoad", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    own("window", { addEventListener() {}, removeEventListener() {} });
+    own("DateTime", {});
+    const p = /** @type {any} */ (new Plugin());
+    p.getConfiguration = () => ({ custom: {} });
+    p.data = {};
+    let commands = 0;
+    p.ui = { addStatusBarItem: () => ({ remove() {} }), registerCustomPanelType() {}, addCommandPaletteCommand: () => (commands++, { remove() {} }) };
+    await withStorage({ setItem: full }, () => p.onLoad());
+    p.onUnload();
+    assert.ok(p.instance);
+    assert.ok(commands > 0);
+  });
+
+  test("an unreadable lastFull makes the run due", () => withStorage({ getItem: full }, () => {
+    assert.equal(make([pair("a")]).dispatch(pair("a"), { type: "tick" }).run, "full");
+  }));
+
+  test("a lastFull that cannot be stored keeps the pending run", async () => {
+    const p = make([pair("a")]);
+    /** @type {string[]} */ const again = [];
+    p.autoRun = (/** @type {Pair} */ _p, /** @type {string} */ kind) => void again.push(kind);
+    p.pairState("a").pending = "incremental";
+    await withStorage({ setItem: full }, () => p.exec(pair("a"), "full", async () => ({ kind: "full", mode: "apply", errors: [] }), false));
+    assert.deepEqual(again, ["incremental"]);
+  });
+});
+
+describe("the saved address is the normal form (bj6.301)", () => {
+  test("case, default port, query and fragment are dropped", async () => {
+    const p = make([pair("a")]);
+    /** @type {any[]} */ const saved = [];
+    p.saveConfig = async (/** @type {any} */ c) => (saved.push(c), true);
+    p.ask = async () => true;
+    p.store = { server: async () => null, list: async () => [], roles: async () => ({ target: [] }) };
+    assert.equal(await p.saveSettings({ ...p.cfg, baseUrl: " HTTPS://Other.Example:443/v/?x=1#f " }, "newtok"), true);
+    assert.equal(saved[0].baseUrl, "https://other.example/v");
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).baseUrl, "https://other.example/v");
+  });
+});
+
+describe("another spelling of the address is no move (bj6.336)", () => {
+  const OLD = "HTTPS://Vikunja.Example:443/";
+
+  for (const [name, stored] of [["a stored old spelling", OLD], ["no stored address", null]]) {
+    test(`a Save over ${name} asks nothing and needs no token`, async () => {
+      store.set(AUTH_KEY, JSON.stringify({ baseUrl: OLD, token: TOKEN }));
+      const p = make([pair("a")]);
+      p.cfg.baseUrl = OLD;
+      /** @type {unknown[]} */ const asked = [];
+      p.ask = async (/** @type {unknown[]} */ ...a) => (asked.push(a), null);
+      p.saveConfig = async () => true;
+      p.store = { server: async () => stored, list: async () => [], roles: async () => ({ target: ["t1"] }) };
+      assert.equal(await p.saveSettings({ ...p.cfg }, ""), true);
+      assert.deepEqual([asked, toasts], [[], []]);
+    });
+  }
+
+  test("a token bound to an old spelling is used for the normal form", () => {
+    store.set(AUTH_KEY, JSON.stringify({ baseUrl: OLD, token: TOKEN }));
+    assert.equal(make([pair("a")]).makeRemote().error, undefined);
+  });
+});
+
+describe("settings panel and command UX (bj6.302, bj6.330)", () => {
+  const COLS = [{ getGuid: () => "c-a", getName: () => "A" }, { getGuid: () => "c-b", getName: () => "B" }];
+  /** @param {any} p */
+  async function render(p) {
+    answer = () => new Response("{}", { status: 404 });
+    const root = settingsRoot();
+    /** @type {string[]} */ const titles = [];
+    p.data = { getAllCollections: async () => COLS };
+    await p.renderSettings({ getElement: () => root, setTitle: (/** @type {string} */ t) => void titles.push(t) });
+    return { root, titles, button: (/** @type {string} */ label) => nodes(root).find((n) => n.tag === "button" && n.textContent === label) };
+  }
+
+  test("the panel has a title", async () => {
+    assert.deepEqual((await render(make([pair("a")]))).titles, ["Vikunja Sync"]);
+  });
+
+  for (const [label, member] of [["Save", "saveSettings"], ["Activate", "runCommand"]]) {
+    test(`a second ${label} while one is open is ignored`, async () => {
+      const p = make([{ ...pair("a"), active: false }]);
+      p.store = { roles: async () => ({ target: ["t1"] }) };
+      /** @type {() => void} */ let release = () => {};
+      const gate = new Promise((r) => (release = () => r(undefined)));
+      let calls = 0;
+      p[member] = async () => (calls++, await gate, false);
+      const { button } = await render(p);
+      const b = button(label);
+      // The platform fires no click on a disabled button.
+      const click = () => void (b.disabled || b.onclick());
+      click();
+      click();
+      await flush();
+      assert.equal(calls, 1);
+      release();
+      await flush();
+      assert.equal(b.disabled, false);
+      click();
+      await flush();
+      assert.equal(calls, 2);
+    });
+  }
+
+  for (const [label, member] of [["Save", "saveSettings"], ["Activate", "runCommand"]]) {
+    test(`bj6.332: a redrawn ${label} starts nothing while the first one runs`, async () => {
+      const p = make([{ ...pair("a"), active: false }]);
+      p.store = { roles: async () => ({ target: ["t1"] }) };
+      /** @type {() => void} */ let release = () => {};
+      const gate = new Promise((r) => (release = () => r(undefined)));
+      let calls = 0;
+      p[member] = async () => (calls++, await gate, false);
+      const first = (await render(p)).button(label);
+      const other = (await render(p)).button(label); // a second panel, drawn before the run
+      first.onclick();
+      other.onclick();
+      const { button } = await render(p); // the panel is rendered again
+      button("Add pair").onclick(); // and its pair rows are redrawn
+      const redrawn = button(label);
+      assert.equal(redrawn.disabled, true);
+      const click = () => void (redrawn.disabled || redrawn.onclick());
+      click();
+      await flush();
+      assert.equal(calls, 1);
+      release();
+      await flush();
+      assert.equal(redrawn.disabled, false);
+      click();
+      await flush();
+      assert.equal(calls, 2);
+    });
+  }
+
+  test("bj6.333: the command starts nothing while an Activate runs, and the other way round", async () => {
+    const p = make([{ ...pair("a"), active: false }]);
+    p.store = { roles: async () => ({ target: ["t1"] }) };
+    p.pairsFor = async () => p.cfg.pairs;
+    /** @type {() => void} */ let release = () => {};
+    let gate = new Promise((r) => (release = () => r(undefined)));
+    let calls = 0;
+    p.runCommand = async () => (calls++, await gate, null);
+    const { button } = await render(p);
+    for (const [first, second] of [[() => button("Activate").onclick(), () => p.activate()], [() => p.activate(), () => button("Activate").onclick()]]) {
+      calls = 0;
+      gate = new Promise((r) => (release = () => r(undefined)));
+      first();
+      await flush();
+      second();
+      await flush();
+      assert.equal(calls, 1);
+      release();
+      await flush();
+    }
+  });
+
+  test("bj6.333: a second pair's Activate waits too", async () => {
+    const p = make([{ ...pair("a"), active: false }, { ...pair("b"), active: false }]);
+    p.store = { roles: async () => ({ target: ["t1"] }) };
+    /** @type {() => void} */ let release = () => {};
+    const gate = new Promise((r) => (release = () => r(undefined)));
+    let calls = 0;
+    p.runCommand = async () => (calls++, await gate, null);
+    void p.activate("a");
+    await flush();
+    void p.activate("b");
+    await flush();
+    assert.equal(calls, 1);
+    release();
+    await flush();
+  });
+
+  test("bj6.337: an answered prompt leaves no cleanup entry", async () => {
+    const p = make([pair("a")]);
+    const answered = p.ask("t", "m", "Yes");
+    toasts.at(-1).onPrimary();
+    assert.equal(await answered, true);
+    assert.deepEqual(p.cleanup, []);
+  });
+
+  test("Add pair picks an unpaired collection", async () => {
+    const { root, button } = await render(make([pair("a")]));
+    button("Add pair").onclick();
+    button("Add pair").onclick();
+    const chosen = nodes(root).filter((n) => n.tag === "select" && n.ariaLabel === "Collection").map((n) => n.children.find((/** @type {any} */ o) => o.selected).textContent);
+    assert.deepEqual(chosen, ["A", "B", "Choose a collection"]);
+  });
+
+  test("the breaker prompt says how many it leaves out", async () => {
+    const p = make([pair("a")]);
+    const breaker = Array.from({ length: 30 }, (_, i) => ({ op: "delete", side: "thymer", ref: `g${i}`, title: `task ${i}` }));
+    p.runCommand = async () => ({ kind: "full", mode: "apply", errors: [], halted: "breaker", plan: [], breaker });
+    /** @type {string[]} */ const asked = [];
+    p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (asked.push(m), false);
+    await p.syncNow(pair("a"));
+    assert.match(asked[0] ?? "", /^30 deletions[^]*task 19\nand 10 more$/);
+  });
+
+  /** @param {any} p @param {string | null} open */
+  const recordPanel = (p, open) => {
+    p.ui.getActivePanel = () => ({ getActiveCollection: () => (open ? { getGuid: () => open } : null), getActiveRecord: () => ({ guid: "r-b" }) });
+    p.data = { getAllCollections: async () => [["c-a", "r-a"], ["c-b", "r-b"]].map(([c, r]) => ({ getGuid: () => c, getAllRecords: async () => [{ guid: r }] })) };
+  };
+  for (const [name, open, want] of /** @type {Array<[string, string | null, string]>} */ ([
+    ["a command in a record panel acts on that record's pair", null, "b"],
+    ["an active collection wins over the open record", "c-a", "a"],
+  ])) {
+    test(name, async () => {
+      const p = make([pair("a"), pair("b", 8)]);
+      recordPanel(p, open);
+      /** @type {string[]} */ const ran = [];
+      await p.eachPair(async (/** @type {Pair} */ x) => void ran.push(x.id));
+      assert.deepEqual(ran, [want]);
+    });
+  }
 });

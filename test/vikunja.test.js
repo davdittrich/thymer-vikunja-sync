@@ -4,11 +4,9 @@
 // recorded in Milestone 0 (a title-only update resets omitted fields, 50 per page,
 // `updated` with second precision and an offset, no `/tasks/all`, 404 on deleted).
 
-// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
 import { describe, it } from "node:test";
-// @ts-ignore same reason
 import assert from "node:assert/strict";
-import { MIN_GAP_MS, createRemote, htmlToText, textToHtml } from "../src/vikunja.js";
+import { ENTITY, MIN_GAP_MS, createRemote, htmlToText, normalizeBaseUrl, textToHtml } from "../src/vikunja.js";
 import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, newCache, normalize, sync } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
 import { fakeStore, task, task as taskOf } from "./fakes.js";
@@ -21,7 +19,9 @@ import { fakeStore, task, task as taskOf } from "./fakes.js";
  *   latency?: boolean, onRequest?: (e: Entry, n: number) => Response | undefined | Promise<Response | undefined> }} ServerOpts
  */
 
+/** @type {typeof assert.strictEqual} */
 const eq = assert.equal;
+/** @type {typeof assert.deepStrictEqual} */
 const deep = assert.deepEqual;
 const TOKEN = "tk_SECRET_0123456789";
 const BASE = "http://localhost:3456";
@@ -156,7 +156,7 @@ function fakeServer(o = {}) {
     return json({ message: "not found" }, path.startsWith("/tasks/all") ? 400 : 404);
   }
 
-  /** @type {typeof fetch} */
+  /** @param {string | URL | Request} input @param {RequestInit} [init] */
   async function fetchImpl(input, init = {}) {
     const u = new URL(String(input));
     const entry = {
@@ -329,10 +329,9 @@ describe("Vikunja adapter: token and origin", () => {
     const t = await remote.get(1);
     eq(t.id, 1);
     assert.notEqual(t.projectId, 1); // the engine reads another project as moved
-    eq(await remote.locate(1, 1), "elsewhere");
     eq(await remote.update(1, { title: "x" }, task()), "stale");
-    await remote.park(1, "moved");
-    deep(s.log.map((e) => `${e.method} ${e.path}`), Array(4).fill("GET /tasks/1"));
+    eq(await remote.park(1, "moved"), "stale");
+    deep(s.log.map((e) => `${e.method} ${e.path}`), Array(3).fill("GET /tasks/1"));
   });
 
   it("bj6.110: an empty token leaves the error text readable", async () => {
@@ -615,19 +614,16 @@ describe("Vikunja adapter: list", () => {
   });
 });
 
-// ---------------------------------------------------------------- get, locate, update
+// ---------------------------------------------------------------- get, update
 
-describe("Vikunja adapter: get, locate, update", () => {
-  it("get: 404 is missing; a moved task shows the other project; locate says in-scope, elsewhere or gone", async () => {
+describe("Vikunja adapter: get, update", () => {
+  it("get: 404 is missing; a moved task shows the other project", async () => {
     const s = fakeServer();
     const id = s.seed(1, { title: "a" });
     const { remote } = make(s);
     await assert.rejects(remote.get(999), (/** @type {any} */ e) => e.class === "missing" && e.status === 404);
-    eq(await remote.locate(1, id), "in-scope");
     s.move(id, 2);
     eq((await remote.get(id)).projectId, 2);
-    eq(await remote.locate(1, id), "elsewhere");
-    eq(await remote.locate(1, 999), "gone");
   });
 
   it("update: an outdated expectation is stale and nothing is written", async () => {
@@ -1022,7 +1018,9 @@ describe("Vikunja adapter: audit fixes", () => {
   it("bj6.102: the newline right after <pre> is dropped once, as HTML does", () => {
     eq(htmlToText("<p>x</p><pre><code>\na\nb\n</code></pre><p>y</p>"), "x\na\nb\ny");
     eq(htmlToText("<p>x</p><pre>\r\na\nb</pre>"), "x\na\nb");
-    eq(htmlToText("<pre>\n\na</pre>"), "\na");
+    eq(htmlToText("<p>x</p><pre>\n\na</pre>"), "x\n\na"); // a double drop gives "x\na"
+    eq(htmlToText("<pre>\n\na</pre>"), "a"); // bj6.312: edge blank lines are trimmed, as normalize does
+    eq(normalize({ description: htmlToText("<pre>  a\nb</pre>") }).description, "a\nb");
     eq(htmlToText("<pre><code>a\n\nb</code></pre>"), "a\n\nb");
   });
 
@@ -1334,7 +1332,6 @@ describe("Vikunja adapter: audit fixes", () => {
       await assert.rejects(make(s).remote.get(id), typed, `get ${label}`);
       await assert.rejects(make(s).remote.update(id, { title: "b" }, task({ title: "a" })), typed, `update ${label}`);
       await assert.rejects(make(s).remote.park(id, "deleted"), typed, `park ${label}`);
-      await assert.rejects(make(s).remote.locate(1, id), typed, `locate ${label}`);
       s = fakeServer({ onRequest: answer("PUT", /^\/projects\/1\/tasks$/, bad) });
       await assert.rejects(make(s).remote.create(1, task({ title: "n" }), null), typed, `create ${label}`);
       s = fakeServer({ onRequest: answer("PUT", /^\/labels$/, bad) });
@@ -1466,6 +1463,100 @@ describe("Vikunja adapter: round F", () => {
     });
     await Promise.all([open().projects(), open().projects(), open().projects()]);
     deep(at, Array.from({ length: 6 }, (_, i) => i * MIN_GAP_MS)); // 2 pages each: this server sends no page count for /projects
+  });
+});
+
+// ---------------------------------------------------------------- round G
+
+describe("Vikunja adapter: round G", () => {
+  it("bj6.276: a label marker moves to the description before the label goes", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const id = s.seed(1, { description: "<p>hi</p>", labels: ["thymer-sync:GC", "x"] });
+    await remote.update(id, {}, (await remote.get(id)).task, "GC");
+    eq((await remote.get(id)).markerGuid, "GC");
+    eq(s.raw(id).description, "<p>hi</p><p>[thymer:GC]</p>");
+    deep(s.labelTitles(id), ["x"]);
+    const there = s.seed(1, { description: "<p>hi</p><p>[thymer:GD]</p>", labels: ["thymer-sync:GD"] });
+    s.log.length = 0;
+    await remote.update(there, {}, (await remote.get(there)).task, "GD");
+    eq(s.calls("POST", /^\/tasks\/\d+$/).length, 0, "a token already there is not written again");
+  });
+
+  it("bj6.283: a label with combining marks is a label", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { labels: ["हि"] });
+    deep((await make(s).remote.get(id)).task.labels, ["हि"]);
+  });
+
+  it("bj6.335: parking rewrites the old marker escape, so a later editor save makes no marker", async () => {
+    for (const old of ["&#91;thymer:x]", "&#0091;thymer:x]", "&#91;THYMER:x]"]) {
+      const s = fakeServer();
+      const { remote } = make(s);
+      const id = s.seed(1, { description: `<p>${old}</p><p>[thymer:G]</p>` });
+      eq(await remote.park(id, "deleted"), "done");
+      assert.ok(!/&#0*91;/.test(String(s.raw(id).description)), old);
+      s.raw(id).description = String(s.raw(id).description).replace(/&#0*91;/g, "["); // the web editor decodes on save
+      eq((await remote.get(id)).markerGuid, null, old);
+    }
+  });
+
+  it("bj6.293: an empty page with more promised asks for a full listing", async () => {
+    const s = fakeServer({ onRequest: (e) => (e.path === "/tasks" ? json([], 200, { "x-pagination-total-pages": "2" }) : undefined) });
+    eq((await make(s).remote.list(1, { since: fmt(1_700_000_000) })).needsFull, true);
+  });
+
+  it("bj6.298: an address in angle brackets stays", () => {
+    eq(htmlToText("<p>write to <bob@example.com> now</p>"), "write to <bob@example.com> now");
+    eq(htmlToText("to <bob@example.com>,\n\tnow"), "to <bob@example.com>,\n\tnow", "no tag: plain text");
+    eq(htmlToText("<p>see <https://x.org/x> now</p>"), "see <https://x.org/x> now");
+    eq(htmlToText("see <https://x.org/x>,\n\tnow"), "see <https://x.org/x>,\n\tnow", "no tag: plain text");
+  });
+
+  it("bj6.298: table cells stay apart", () => {
+    eq(htmlToText("<table><tr><th>a</th><td>b</td></tr></table>"), "a\nb");
+  });
+
+  it("bj6.298: removing a br marker keeps the paragraph closed", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const id = s.seed(1, { description: "<p>hi<br>[thymer:G]</p>" });
+    await remote.update(id, {}, (await remote.get(id)).task, null);
+    eq(s.raw(id).description, "<p>hi</p>");
+  });
+
+  it("bj6.301: normalizeBaseUrl gives the one normal form of an address", () => {
+    eq(normalizeBaseUrl("HTTPS://Example.COM/v/?q=1#h"), "https://example.com/v");
+    assert.throws(() => normalizeBaseUrl("http://example.com"), (/** @type {any} */ e) => e.class === "insecure");
+  });
+
+  it("bj6.313: remotes that share pace ask the composite filter once", async () => {
+    const s = fakeServer({ composite: false });
+    seedMany(60, 1, s);
+    const pace = {};
+    const asked = () => s.log.filter((e) => e.search.get("filter")?.includes("||")).length;
+    const list = (/** @type {string} */ baseUrl) => make(s, { baseUrl, extra: { pace } }).remote.list(1, { since: fmt(1_700_000_000) });
+    eq((await list(BASE)).tasks.length, 60);
+    eq((await list(BASE)).tasks.length, 60);
+    eq(asked(), 1);
+    await list("http://127.0.0.1:3456");
+    eq(asked(), 2, "another address is asked again");
+  });
+
+  it("bj6.324: HTML 4 named entities decode, case-sensitive, unknown ones stay", () => {
+    eq(ENTITY.size, 253);
+    eq(htmlToText("<p>&mdash; &eacute; &Eacute; &hellip; &euro; &NBSP; &check;</p>"), "— é É … €   &check;");
+  });
+
+  it("bj6.324: a user line [thymer:x] survives an editor save and is no marker", async () => {
+    const s = fakeServer();
+    // The editor is a DOM: every entity decodes on load, only & < > are escaped on save.
+    const saved = textToHtml("a\n[thymer:x]")
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+    const r = await make(s).remote.get(s.seed(1, { description: saved }));
+    eq(r.markerGuid, null);
+    eq(r.task.description, "a\n[thymer:x]");
   });
 });
 

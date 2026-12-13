@@ -4,10 +4,10 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, linksUnplaced, newCache, releaseLease, renewLease, same, serverMoved, sync, takeLease } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
-import { adoptable, createTaskStore } from "./src/thymer.js";
-import { createRemote } from "./src/vikunja.js";
+import { adoptable, createTaskStore, recordCollection } from "./src/thymer.js";
+import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
 
 /**
  * @typedef {import("./src/engine.js").Pair} Pair
@@ -78,25 +78,32 @@ function readAuth() {
 }
 
 /** The one place a message loses the token before it reaches the status bar or a toaster. @param {string} text */
-function redact(text) {
-  const t = readAuth()?.token;
-  return t ? text.split(t).join("***") : text;
+function redactText(text) {
+  return redact(text, readAuth()?.token);
 }
 
 /** @returns {string} One random ID per device, made once. */
 function instanceId() {
-  let id = localStorage.getItem(INSTANCE_KEY);
-  if (!id) {
-    id = globalThis.crypto.randomUUID(); // unverified SDK call: crypto.randomUUID in the plugin sandbox
-    localStorage.setItem(INSTANCE_KEY, id);
+  try {
+    let id = localStorage.getItem(INSTANCE_KEY);
+    if (!id) {
+      id = globalThis.crypto.randomUUID(); // crypto.randomUUID in the plugin sandbox
+      localStorage.setItem(INSTANCE_KEY, id);
+    }
+    return id;
+  } catch {
+    return globalThis.crypto.randomUUID(); // storage refused: the ID lasts one load (bj6.300)
   }
-  return id;
 }
 
 /** @param {string} id @returns {number | null} */
 function readLastFull(id) {
-  const n = Number(localStorage.getItem(lastFullKey(id)));
-  return n > 0 ? n : null;
+  try {
+    const n = Number(localStorage.getItem(lastFullKey(id)));
+    return n > 0 ? n : null;
+  } catch {
+    return null; // unreadable storage: every due run is a full run (bj6.300)
+  }
 }
 
 /** @param {PluginConfiguration | null | undefined} conf @returns {Config} */
@@ -162,15 +169,16 @@ export class Plugin extends AppPlugin {
   /** @type {PluginStatusBarItem | null} */ bar = null;
   /** Set by onUnload: runs queued on the chain must not start in the old instance. */ unloaded = false;
   /** Set when the first connection check ends: automatic runs wait for it, so a rejected token is sent once (bj6.212). */ checked = false;
-  /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number }} */ pace = {};
+  /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number, noComposite?: string }} */ pace = {};
   /** The lease confirmation wait of the server question; undefined: the engine's timer. @type {((ms: number) => Promise<void>) | undefined} */ sleep;
+  /** The settings actions that run, each with every button drawn for it: a redraw draws them disabled (bj6.332). @type {Map<string, HTMLButtonElement[]>} */ busy = new Map();
   lastText = "not synced yet";
   warning = "";
 
   onLoad() {
     this.cfg = readConfig(this.getConfiguration());
     this.instance = instanceId();
-    // unverified SDK call: the bare global DateTime in the plugin scope (the SDK docs use it bare)
+    // the bare global DateTime in the plugin scope (the SDK docs use it bare)
     this.store = createTaskStore({ data: this.data, DateTime });
     this.bar = this.ui.addStatusBarItem({ label: "Vikunja", icon: "refresh", tooltip: "Vikunja Sync", onClick: () => this.guard(() => this.openSettings()) }); // Q13: verified
     this.ui.registerCustomPanelType(PANEL_ID, (panel) => void this.guard(() => this.renderSettings(panel))); // Q13: registration verified
@@ -189,7 +197,7 @@ export class Plugin extends AppPlugin {
       const cmd = this.ui.addCommandPaletteCommand({ label, icon, onSelected: () => void this.guard(fn) }); // Q13: the command call is verified
       this.cleanup.push(() => cmd.remove());
     }
-    // unverified SDK calls: DOM focus and visibilitychange events inside the plugin sandbox
+    // DOM focus and visibilitychange in the plugin sandbox: one of the two fired live (CUJ2, bj6.7); which one is not recorded
     const onVisibility = () => this.all({ type: document.visibilityState === "visible" ? "visible" : "hidden" });
     const onFocus = () => this.all({ type: "focus" });
     document.addEventListener("visibilitychange", onVisibility);
@@ -239,7 +247,13 @@ export class Plugin extends AppPlugin {
     const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active }, ev);
     s.pending = d.pending;
     if (d.halt !== undefined) s.authHalt = d.halt === "auth";
-    if (d.persist?.lastFull !== undefined) localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
+    if (d.persist?.lastFull !== undefined) {
+      try {
+        localStorage.setItem(lastFullKey(pair.id), String(d.persist.lastFull));
+      } catch {
+        // full storage: the next due run is a full run again, and the pending run still starts (bj6.300)
+      }
+    }
     if (d.halt === "auth") this.haltAuth();
     return d;
   }
@@ -263,6 +277,7 @@ export class Plugin extends AppPlugin {
     s.running = kind;
     const job = this.chain.then(async () => {
       /** @type {R | null} */ let report = null;
+      /** @type {string | undefined} The token this run sent. */ let sent;
       try {
         // A queued automatic run of a halted pair sends nothing (a command is refused earlier, in runCommand).
         report = (s.authHalt && !loud) || this.unloaded ? null : await this.locked(pair, loud, async () => {
@@ -272,6 +287,7 @@ export class Plugin extends AppPlugin {
             if (loud) this.show(made.error);
             return null;
           }
+          sent = made.auth.token;
           return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, sleep: this.sleep, config: this.cfg, authBaseUrl: made.auth.baseUrl, cancelled: () => this.unloaded });
         });
       } catch (e) {
@@ -282,7 +298,9 @@ export class Plugin extends AppPlugin {
       }
       if (report) {
         this.setStatus(describeReport(report));
-        const d = this.dispatch(pair, { type: "finished", report });
+        // A 401 of a token that is replaced by now halts nothing; the run starts again with the new one (bj6.285).
+        const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");
+        const d = this.dispatch(pair, stale ? { type: "token" } : { type: "finished", report });
         if (d.run) this.autoRun(pair, d.run);
       }
       return report;
@@ -291,9 +309,9 @@ export class Plugin extends AppPlugin {
     return job;
   }
 
-  /** A command run: decide first (a busy or halted pair refuses), then one engine call. @template {RunReport} R @param {Pair} pair @param {(deps: Deps) => Promise<R>} body */
-  async runCommand(pair, body) {
-    const d = this.dispatch(pair, { type: "command" });
+  /** A command run: decide first (a busy or halted pair refuses), then one engine call. A `dry` one keeps the pending run (bj6.299). @template {RunReport} R @param {Pair} pair @param {(deps: Deps) => Promise<R>} body */
+  async runCommand(pair, body, dry = false) {
+    const d = this.dispatch(pair, { type: "command", dry });
     if (!d.run) {
       this.show(this.pairState(pair.id).authHalt ? "Syncing is stopped: the token was rejected. Change the token first." : "A run is going for this pair. Try again when it ends.");
       return null;
@@ -314,7 +332,7 @@ export class Plugin extends AppPlugin {
       return null;
     };
     if (globalThis.navigator?.locks) {
-      // unverified SDK call: the `ifAvailable` option (Q15 ran only the plain request)
+      // the `ifAvailable` option: the second lock holder test ran live (bj6.7)
       const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => (lock ? fn() : "held"));
       return r === "held" ? busy(BUSY) : r;
     }
@@ -325,7 +343,7 @@ export class Plugin extends AppPlugin {
   makeRemote() {
     const auth = readAuth();
     if (!auth) return { error: NO_TOKEN };
-    if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
+    if (!sameAddress(auth.baseUrl, this.cfg.baseUrl)) return { error: ADDRESS_DIFFERS };
     try {
       return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: (input, init) => globalThis.fetch(input, init), origin: globalThis.location?.origin ?? "", pace: this.pace }), auth };
     } catch (e) {
@@ -343,10 +361,11 @@ export class Plugin extends AppPlugin {
 
   // ---- commands ------------------------------------------------------------------
 
-  /** The pair of the open collection, else every pair. @returns {Pair[]} */
-  pairsFor() {
+  /** The pair of the open collection or record, else every pair. @returns {Promise<Pair[]>} */
+  async pairsFor() {
+    const panel = this.ui.getActivePanel();
     // unverified SDK call: getActivePanel().getActiveCollection().getGuid()
-    const guid = this.ui.getActivePanel()?.getActiveCollection()?.getGuid();
+    const guid = panel?.getActiveCollection()?.getGuid() ?? (await recordCollection(this.data, this.cfg.pairs.map((p) => p.collectionGuid), panel?.getActiveRecord()?.guid));
     const own = this.cfg.pairs.filter((p) => p.collectionGuid === guid);
     if (!this.cfg.pairs.length) this.show("Add a pair in the settings first.");
     return own.length ? own : this.cfg.pairs;
@@ -354,21 +373,20 @@ export class Plugin extends AppPlugin {
 
   /** @param {(p: Pair) => Promise<void>} fn */
   async eachPair(fn) {
-    for (const p of this.pairsFor()) await fn(p);
+    for (const p of await this.pairsFor()) await fn(p);
   }
 
   /** @param {Pair} pair @param {PlannedWrite[]} [confirmedPlan] The plan the user saw; the engine halts with plan-changed if the run plans anything else. */
   async syncNow(pair, confirmedPlan) {
     const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, confirmedPlan }));
     if (r?.halted === "breaker" && !confirmedPlan) {
-      const list = (r.breaker ?? []).slice(0, 8).map((w) => `${w.op} in ${w.side === "thymer" ? "Thymer" : "Vikunja"}: ${w.title ?? w.ref}`).join("\n");
-      if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:\n${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
+      if (await this.ask("Deletion breaker", `${(r.breaker ?? []).length} deletions or parks stopped this run:\n${planLines(r.breaker ?? [])}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
     }
   }
 
   /** @param {Pair} pair */
   async dryRun(pair) {
-    const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }));
+    const r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: false, confirmBreaker: false }), true);
     if (r?.plan && !r.halted && !r.errors.length) this.show(`Plan: ${planText(r.plan)}`);
   }
 
@@ -383,7 +401,7 @@ export class Plugin extends AppPlugin {
         if (!isTyped(e)) throw e;
         return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [e] });
       }
-    });
+    }, true);
     return void r;
   }
 
@@ -399,12 +417,12 @@ export class Plugin extends AppPlugin {
   }
 
   /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
-  async activate(pairId) {
+  async activate(pairId, /** @type {HTMLButtonElement[]} */ ...buttons) {
     /** @type {Pair | undefined} */ let pair;
     /** @type {{ target: string[] } | undefined} */ let roles;
     try {
       // Pairs run in order and the scan stops at the first candidate, so no healthy pair after it is scanned.
-      for (const p of pairId ? this.cfg.pairs.filter((x) => x.id === pairId) : this.pairsFor()) {
+      for (const p of pairId ? this.cfg.pairs.filter((x) => x.id === pairId) : await this.pairsFor()) {
         if (!p.active) {
           pair = p;
           break;
@@ -421,6 +439,26 @@ export class Plugin extends AppPlugin {
       return this.show(describe(e));
     }
     if (!pair || !roles) return this.cfg.pairs.length ? this.show("Every pair is already active.") : undefined; // pairsFor already said "Add a pair"
+    const [p, r] = [pair, roles];
+    await this.alone("activate", () => this.activatePair(p, r), ...buttons);
+  }
+
+  /** One run per `key` at a time, for buttons and commands alike; the key's buttons are disabled meanwhile (bj6.302, bj6.333).
+   * @param {string} key @param {() => Promise<unknown>} fn @param {HTMLButtonElement[]} drawn */
+  async alone(key, fn, ...drawn) {
+    if (this.busy.has(key)) return;
+    this.busy.set(key, drawn);
+    for (const b of drawn) b.disabled = true;
+    try {
+      await fn();
+    } finally {
+      this.busy.delete(key);
+      for (const b of drawn) b.disabled = false;
+    }
+  }
+
+  /** The activation of the pair activate() took. @param {Pair} pair @param {{ target: string[] }} roles */
+  async activatePair(pair, roles) {
     if (!roles.target.length) {
       // The record open in the active panel can become the target; otherwise a new one is created.
       const open = await this.openFreeRecord(pair);
@@ -433,7 +471,7 @@ export class Plugin extends AppPlugin {
         await this.store.ensureRecords(pair, { createTarget: name });
       }
     }
-    const dry = () => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
+    const dry = () => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }), true);
     let r = await dry();
     if (r?.halted === "server") {
       // The configured address is not the one the links belong to (edited outside the settings), or a forget was
@@ -455,7 +493,7 @@ export class Plugin extends AppPlugin {
     const made = this.makeRemote();
     if ("error" in made) return this.show(made.error);
     const c = await made.remote.check();
-    this.noteCheck(c);
+    this.noteCheck(c, made.auth.token);
     this.show(c.result === "ok" ? `Connection ok (Vikunja ${c.version ?? "unknown"}). ${c.warning ?? ""}` : `${c.result === "network" ? "Network or CORS problem" : c.result}. Origin: ${c.origin}. ${c.fix ?? ""}`);
   }
 
@@ -463,19 +501,19 @@ export class Plugin extends AppPlugin {
   async checkVersion() {
     const made = this.makeRemote();
     if ("error" in made) return;
-    this.noteCheck(await made.remote.check());
+    this.noteCheck(await made.remote.check(), made.auth.token);
   }
 
-  /** The status after a connection check; a rejected token halts every pair. @param {{ result: string, warning?: string }} c */
-  noteCheck(c) {
+  /** The status after a connection check; a rejected token halts every pair, unless it is replaced by now (bj6.285). @param {{ result: string, warning?: string }} c @param {string} token The one the check sent. */
+  noteCheck(c, token) {
     this.warning = c.warning ?? "";
-    if (c.result === "auth") this.haltAuth();
+    if (c.result === "auth" && token === readAuth()?.token) this.haltAuth();
     else this.setStatus(this.lastText);
   }
 
   /** @param {"conflicts" | "tombstones"} kind */
   async openLog(kind) {
-    const pair = this.pairsFor()[0];
+    const pair = (await this.pairsFor())[0];
     if (!pair) return;
     const roles = await this.store.roles(pair);
     const guid = roles[kind][0];
@@ -491,13 +529,14 @@ export class Plugin extends AppPlugin {
   async openSettings() {
     const panel = (await withTimeout(this.ui.createPanel(), "createPanel")) ?? this.ui.getActivePanel(); // Q13: createPanel verified
     if (!panel) return this.show("Thymer made no panel.");
-    panel.navigateToCustomType(PANEL_ID); // unverified SDK call: navigateToCustomType
+    panel.navigateToCustomType(PANEL_ID);
   }
 
   /** @param {PluginPanel} panel */
   async renderSettings(panel) {
     const root = panel.getElement();
     if (!root) return;
+    panel.setTitle("Vikunja Sync");
     const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
     /** @type {Config} */
     const draft = JSON.parse(JSON.stringify(this.cfg));
@@ -514,7 +553,7 @@ export class Plugin extends AppPlugin {
       return el;
     };
     const token = /** @type {HTMLInputElement} */ (h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" }));
-    const differs = auth && auth.baseUrl !== this.cfg.baseUrl ? h("p", { textContent: ADDRESS_DIFFERS }) : null; // Clear token hides it
+    const differs = auth && !sameAddress(auth.baseUrl, this.cfg.baseUrl) ? h("p", { textContent: ADDRESS_DIFFERS }) : null; // Clear token hides it
     /** @type {Array<{ id: number, title: string }>} */ let projects = []; // drawn first with the number input; the names redraw when the server answers
     // An empty token field means "unchanged"; this button is the only way to delete the stored token.
     const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: () => void this.guard(async () => {
@@ -524,6 +563,16 @@ export class Plugin extends AppPlugin {
       token.placeholder = "API token";
       this.setStatus(NO_TOKEN);
     }) });
+    /** A button of the action `key`, drawn disabled while it runs (alone() holds that state). */
+    const once = (/** @type {string} */ key, /** @type {string} */ label, /** @type {(button: HTMLButtonElement) => Promise<unknown>} */ fn) => {
+      const button = /** @type {HTMLButtonElement} */ (h("button", { textContent: label, onclick: () => void this.guard(() => fn(button)) }));
+      const running = this.busy.get(key);
+      if (running) {
+        button.disabled = true;
+        running.push(button);
+      }
+      return button;
+    };
     const rows = h("div");
     const draw = () => {
       rows.replaceChildren(...draft.pairs.map((p) => h("div", { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
@@ -536,11 +585,11 @@ export class Plugin extends AppPlugin {
         select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => (p.prefer = /** @type {Pair["prefer"]} */ (v)), "Preferred side"),
         h("span", { textContent: p.active ? " active " : " inactive " }),
         // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
-        h("button", { textContent: p.active ? "Re-activate" : "Activate", onclick: () => void this.guard(async () => {
+        once("activate", p.active ? "Re-activate" : "Activate", async (button) => {
           const saved = this.cfg.pairs.find((x) => x.id === p.id);
           if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
-          await this.activate(p.id);
-        }) }),
+          await this.activate(p.id, button);
+        }),
         h("button", { textContent: "Remove", onclick: () => { draft.pairs = draft.pairs.filter((x) => x !== p); draw(); } }),
       )));
     };
@@ -554,8 +603,8 @@ export class Plugin extends AppPlugin {
       field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => (draft.intervalMinutes = Number(v)))),
       field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => (draft.fullMinutes = Number(v)))),
       rows,
-      h("button", { textContent: "Add pair", onclick: () => { draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols[0]?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false }); draw(); } }),
-      h("button", { textContent: "Save", onclick: () => void this.guard(async () => { if (await this.saveSettings(draft, token.value)) token.value = ""; }) }),
+      h("button", { textContent: "Add pair", onclick: () => { draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols.find((c) => !draft.pairs.some((p) => p.collectionGuid === c.getGuid()))?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false }); draw(); } }),
+      once("save", "Save", (button) => this.alone("save", async () => { if (await this.saveSettings(draft, token.value)) token.value = ""; }, button)),
       h("button", { textContent: "Test connection", onclick: () => void this.guard(() => this.testConnection()) }),
     );
     projects = await this.loadProjects();
@@ -564,23 +613,24 @@ export class Plugin extends AppPlugin {
 
   /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
   async loadProjects() {
+    if (this.unloaded) return [];
     const made = this.makeRemote();
     if ("error" in made) return [];
     try {
       return await made.remote.projects();
     } catch (e) {
-      if (isTyped(e) && e.class === "auth") this.haltAuth(); // the token serves every pair (bj6.211)
+      if (isTyped(e) && e.class === "auth" && made.auth.token === readAuth()?.token) this.haltAuth(); // the token serves every pair (bj6.211, bj6.285)
       return [];
     }
   }
 
   /** @param {Config} draft @param {string} typedToken @returns {Promise<boolean>} false when nothing was saved */
   async saveSettings(draft, typedToken) {
-    const next = { ...draft, baseUrl: draft.baseUrl.trim().replace(/\/+$/, "") };
+    const next = { ...draft };
     const token = typedToken.trim();
     const auth = readAuth();
     try {
-      createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: (input, init) => globalThis.fetch(input, init), pace: this.pace }); // refuses an unsafe address; sends nothing
+      next.baseUrl = normalizeBaseUrl(draft.baseUrl.trim()); // refuses an unsafe address; one form, so another spelling is no move (bj6.301)
     } catch (e) {
       this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
       return false;
@@ -590,7 +640,7 @@ export class Plugin extends AppPlugin {
       this.show(`Not saved: ${problem}.`);
       return false;
     }
-    const rebind = !auth || auth.baseUrl !== next.baseUrl;
+    const rebind = !auth || !sameAddress(auth.baseUrl, next.baseUrl);
     if (rebind && !token) {
       this.show("Enter the token for this server address.");
       return false;
@@ -622,7 +672,7 @@ export class Plugin extends AppPlugin {
   async linkedElsewhere(pair, url, old) {
     const stored = await this.store.server(pair);
     if (stored !== null) return serverMoved(stored, url);
-    return (old !== url || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
+    return (!sameAddress(old, url) || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
   }
 
   /**
@@ -654,8 +704,8 @@ export class Plugin extends AppPlugin {
     try {
       try {
         for (const p of todo) {
-          held.push(p);
           await this.serial(p, async () => {
+            held.push(p); // only under the lock: a busy lock took no lease to release (bj6.288)
             const mine = await takeLease(p, this.leaseDeps());
             if (mine) return void read.set(p.id, mine.server);
             held.pop(); // refused, or another instance's write came last: none to release (bj6.270)
@@ -669,12 +719,15 @@ export class Plugin extends AppPlugin {
       try {
         for (const p of todo) {
           this.caches.delete(p.id);
-          Object.assign(this.pairState(p.id), { pending: null, authHalt: false });
+          this.pairState(p.id).pending = null; // the auth halt stays: only a new token ends it (bj6.284)
           const stored = read.get(p.id);
           if (stored === FORGOTTEN) continue;
           const forget = !yes || stored === FORGETTING;
-          if (forget) forgot.add(p.id);
-          await this.leasedWrite(p, () => (forget ? this.store.forgetLinks(p) : this.store.setServer(p, url)));
+          await this.leasedWrite(p, () => {
+            if (!forget) return this.store.setServer(p, url);
+            forgot.add(p.id); // only now: a refused lease forgot nothing (bj6.288)
+            return this.store.forgetLinks(p);
+          });
         }
       } catch (e) {
         this.show(`The server address is not changed: ${describe(e)}${forgot.size ? ". If links were forgotten in part, syncing stays stopped until Activate pair." : ""}`);
@@ -727,7 +780,7 @@ export class Plugin extends AppPlugin {
 
   /** @param {string} text */
   setStatus(text) {
-    this.lastText = redact(text);
+    this.lastText = redactText(text);
     const label = this.warning ? `${this.lastText} (${this.warning})` : this.lastText;
     this.bar?.setLabel(`Vikunja: ${label}`);
     this.bar?.setTooltip(label);
@@ -735,26 +788,34 @@ export class Plugin extends AppPlugin {
 
   /** The token never reaches a message. @param {string} text */
   show(text) {
-    this.ui.addToaster({ title: "Vikunja Sync", message: redact(text), dismissible: true, autoDestroyTime: 10_000 }); // unverified SDK call: addToaster
+    this.ui.addToaster({ title: "Vikunja Sync", message: redactText(text), dismissible: true, autoDestroyTime: 10_000 });
   }
 
   /** @param {string} title @param {string} message @param {string} primaryLabel @param {string} [cancelLabel] @returns {Promise<boolean | null>} null: no answer in 120 s */
   ask(title, message, primaryLabel, cancelLabel = "Cancel") {
+    if (this.unloaded) return Promise.resolve(null);
     return new Promise((resolve) => {
       /** @type {PluginToaster | undefined} */ let toaster;
+      let ended = false;
+      const unload = () => end(null);
       const end = (/** @type {boolean | null} */ v) => {
+        if (ended) return;
+        ended = true;
         clearTimeout(giveUp);
+        this.cleanup = this.cleanup.filter((f) => f !== unload);
         toaster?.destroy();
         resolve(v);
       };
       const giveUp = setTimeout(() => end(null), ASK_MS);
-      // unverified SDK call: addToaster with primary and cancel buttons (Q13: the SDK has no prompt dialog)
-      toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel, onPrimary: () => end(true), onCancel: () => end(false) });
+      this.cleanup.push(unload); // an unload answers the open prompt: its buttons write nothing (bj6.286)
+      // addToaster with primary and cancel buttons (Q13: the SDK has no prompt dialog)
+      toaster = this.ui.addToaster({ title, message: redactText(message), dismissible: false, primaryLabel, cancelLabel, onPrimary: () => end(true), onCancel: () => end(false) });
     });
   }
 
   /** @param {() => Promise<unknown>} fn */
   async guard(fn) {
+    if (this.unloaded) return; // a button or command of the old instance (bj6.286)
     try {
       await fn();
     } catch (e) {

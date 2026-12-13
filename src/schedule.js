@@ -8,7 +8,7 @@
  *   One pair's state. `now` is epoch ms; the caller reads the clock.
  * @typedef {Pick<import("./engine.js").Report, "kind" | "mode" | "errors" | "halted">} FinishedReport
  * @typedef {{ type: "load" | "focus" | "visible" | "hidden" | "tick" | "token" }
- *   | { type: "command", kind?: RunKind }
+ *   | { type: "command", kind?: RunKind, dry?: boolean }
  *   | { type: "finished", report: FinishedReport }} ScheduleEvent
  * @typedef {{ run?: RunKind, pending: RunKind | null,
  *   persist?: { lastFull: number }, halt?: "auth" | null }} Decision
@@ -47,7 +47,8 @@ export function decide(state, event) {
     }
   }
 
-  const isDue = lastFull === null || state.now - lastFull >= state.fullMinutes * 60_000;
+  // A lastFull ahead of now means the clock went back: due.
+  const isDue = lastFull === null || lastFull > state.now || state.now - lastFull >= state.fullMinutes * 60_000;
   const auto = isDue ? "full" : "incremental";
   /** @type {RunKind | null} */
   const want = command ? (event.kind ?? "full")
@@ -70,7 +71,10 @@ export function decide(state, event) {
   if (want === null || authHalt) return out();
   if (command) {
     // A command that finds a run going is refused: the plugin tells the user.
-    return out(state.running && !finished ? undefined : want);
+    if (state.running && !finished) return out();
+    // An applying run covers the pending one, unless that one is full and this one is not.
+    if (!event.dry && (want === "full" || pending !== "full")) pending = null;
+    return out(want);
   }
   if (!state.active || !visible) {
     // A load or a new token while hidden keeps one full run for the first visible moment.

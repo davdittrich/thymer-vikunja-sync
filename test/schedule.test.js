@@ -1,9 +1,7 @@
 // @ts-check
 // Tests of `decide` (design file 23): the run-scheduling rules, with no SDK and no timers.
 
-// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
 import { describe, it } from "node:test";
-// @ts-ignore same reason
 import assert from "node:assert/strict";
 import { decide } from "../src/schedule.js";
 
@@ -66,6 +64,16 @@ describe("Schedule: triggers", () => {
     assert.equal(decide(st(), { type: "command" }).run, "full");
     assert.equal(decide(st(), { type: "command", kind: "incremental" }).run, "incremental");
   });
+  it("bj6.299: a command that applies clears the pending run; a dry one keeps it", () => {
+    /** @param {ScheduleState["pending"]} pending @param {{ kind?: "full" | "incremental", dry?: boolean }} [o] */
+    const after = (pending, o) => decide(st({ pending }), { type: "command", ...o }).pending;
+    assert.equal(after("full"), null);
+    assert.equal(after("incremental"), null);
+    assert.equal(after("incremental", { kind: "incremental" }), null);
+    assert.equal(after("full", { kind: "incremental" }), "full", "an incremental run does not cover a full one");
+    assert.equal(after("full", { dry: true }), "full");
+    assert.equal(after("incremental", { dry: true }), "incremental");
+  });
   it("a command while a run is going starts nothing and leaves the pending run alone", () => {
     assert.deepEqual(decide(st({ running: "incremental", pending: "incremental" }), { type: "command" }), { pending: "incremental" });
   });
@@ -79,6 +87,9 @@ describe("Schedule: due full run", () => {
     assert.equal(decide(st({ lastFull: NOW - 60 * MIN }), { type: "tick" }).run, "full");
     assert.equal(decide(st({ lastFull: NOW - 600 * MIN }), { type: "tick" }).run, "full");
     assert.equal(decide(st({ lastFull: null }), { type: "tick" }).run, "full");
+  });
+  it("bj6.299: a lastFull in the future is due", () => {
+    assert.equal(decide(st({ lastFull: NOW + 24 * 60 * MIN }), { type: "tick" }).run, "full");
   });
   it("the interval is the one in the state", () => {
     assert.equal(decide(st({ fullMinutes: 15, lastFull: NOW - 15 * MIN }), { type: "tick" }).run, "full");

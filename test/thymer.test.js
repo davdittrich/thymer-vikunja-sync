@@ -4,11 +4,9 @@
 // line is a snapshot (its `props` never show a later write), `delete()` of a line
 // with children returns false, line GUIDs survive `move`, records expose `guid`.
 
-// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
 import { describe, it } from "node:test";
-// @ts-ignore same reason
 import assert from "node:assert/strict";
-import { adoptable, createTaskStore } from "../src/thymer.js";
+import { adoptable, createTaskStore, recordCollection } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
 import { FORGOTTEN, newCache, sync } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
@@ -66,7 +64,7 @@ function fakeSdk() {
   /** @type {{ afterMove: null | ((raw: Raw) => void) }} */
   const hooks = { afterMove: null };
   /** Read counts: a full scan is one getAllRecords; lineSnapshots counts the line views that getLineItems, getLineItem and getTreeContext build (their real cost). */
-  const reads = { getAllRecords: 0, getLineItems: 0, getTreeContext: 0, lineSnapshots: 0 };
+  const reads = { getAllRecords: 0, getLineItems: 0, getTreeContext: 0, lineSnapshots: 0, parentGuid: 0 };
 
   /** @param {string} rec @param {string | null} parent */
   const kidsOf = (rec, parent) => {
@@ -95,9 +93,11 @@ function fakeSdk() {
   function view(raw) {
     const snapshot = Object.keys(raw.props).length ? structuredClone(raw.props) : null;
     const status = raw.status;
+    const up = raw.parent ?? raw.rec;
     return {
       // The real SDK reports the record guid as parent_guid of a top-level line (bj6.12), never null.
-      guid: raw.guid, type: raw.type, parent_guid: raw.parent ?? raw.rec, props: snapshot, segments: structuredClone(raw.segments),
+      // Reading parent_guid counts: a scan over a record's lines is a read of it, however it loops (bj6.305).
+      guid: raw.guid, type: raw.type, get parent_guid() { reads.parentGuid++; return up; }, props: snapshot, segments: structuredClone(raw.segments),
       getTaskStatus: () => (raw.type === "task" ? status : null),
       getRecord: () => recObj(raw.rec),
       // As types.d.ts documents it and the live app showed (2026-12-13): read fresh at the call; ancestors from the
@@ -198,6 +198,20 @@ function fakeSdk() {
       const sibs = kidsOf(rec, o.parent ?? null);
       place(raw, o.parent ?? null, sibs.at(-1) ?? null);
       return raw.guid;
+    },
+    /** The user moves a line, with the lines below it, to the end of another record. @param {string} guid @param {string} rec */
+    moveLine(guid, rec) {
+      const raw = /** @type {Raw} */ (lines.get(guid));
+      const below = flat(raw.rec, guid);
+      const tree = below.map((g) => [g, /** @type {Raw} */ (lines.get(g)).parent]);
+      kidsOf(raw.rec, raw.parent).splice(kidsOf(raw.rec, raw.parent).indexOf(guid), 1);
+      raw.rec = rec;
+      place(raw, null, kidsOf(rec, null).at(-1) ?? null);
+      for (const [g, p] of tree) {
+        const l = /** @type {Raw} */ (lines.get(/** @type {string} */ (g)));
+        l.rec = rec;
+        place(l, /** @type {string} */ (p), kidsOf(rec, /** @type {string} */ (p)).at(-1) ?? null);
+      }
     },
     /** @param {string} guid */ raw: (guid) => /** @type {Raw} */ (lines.get(guid)),
     /** @param {string} rec @param {string | null} [parent] */ kids: (rec, parent = null) => [...kidsOf(rec, parent)],
@@ -1080,25 +1094,18 @@ describe("Thymer adapter: logs", () => {
     assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), []);
   });
 
-  it("bj6.118: readLog groups children once: filter predicate calls stay linear in the entries", async () => {
-    const w = await world();
-    const n = 500;
-    for (let i = 0; i < n; i++) await w.store.log(w.pair, "conflict", conflict);
-    const real = Array.prototype.filter;
-    let calls = 0;
-    /** @this {any} @param {any} fn @param {any} thisArg */
-    function counted(fn, thisArg) {
-      return real.call(this, (/** @type {any[]} */ ...a) => (calls++, fn.apply(thisArg, a)));
-    }
-    Array.prototype.filter = /** @type {any} */ (counted);
-    let read;
-    try {
-      read = await w.store.readLog(w.pair, "conflict");
-    } finally {
-      Array.prototype.filter = real;
-    }
-    assert.equal(read.length, n);
-    assert.ok(calls <= 5 * n, `filter predicate calls: ${calls}`);
+  it("bj6.118: readLog groups children once: parent_guid reads stay linear in the entries", async () => {
+    /** @param {number} n */
+    const run = async (n) => {
+      const w = await world();
+      for (let i = 0; i < n; i++) await w.store.log(w.pair, "conflict", conflict);
+      w.t.reads.parentGuid = 0;
+      assert.equal((await w.store.readLog(w.pair, "conflict")).length, n);
+      return w.t.reads.parentGuid;
+    };
+    const a = await run(250);
+    const b = await run(500);
+    assert.ok(b <= 2.5 * a + 10, `parent_guid reads ${a} -> ${b}`);
   });
 
   it("history lines share the conflict record and never read as conflicts; entries keep their order", async () => {
@@ -1132,9 +1139,9 @@ describe("Thymer adapter: logs", () => {
     const w = await world();
     const id = await w.store.log(w.pair, "conflict", conflict);
     const kids = w.t.kids(w.conflicts, id);
-    await w.store.dropLog(w.pair, "conflict", "nope");
+    await w.store.dropLog(w.pair, "conflict", ["nope"]);
     assert.equal(w.t.deletes.length, 0);
-    await w.store.dropLog(w.pair, "conflict", id);
+    await w.store.dropLog(w.pair, "conflict", [id]);
     assert.deepEqual(w.t.deletes.map((d) => d.guid).slice(0, -1).sort(), [...kids].sort());
     assert.equal(w.t.deletes.at(-1)?.guid, id);
     assert.deepEqual(w.t.deletes.filter((d) => d.hadChildren), []);
@@ -1147,7 +1154,7 @@ describe("Thymer adapter: logs", () => {
     const [local] = w.t.kids(w.conflicts, id);
     w.t.raw(id).parent = /** @type {string} */ (local); // id -> local -> id; the record still lists both
     w.t.reset();
-    await assert.rejects(w.store.dropLog(w.pair, "conflict", id), (/** @type {any} */ e) => isStore(e) && e.op === "dropLog" && !/call stack/i.test(e.message));
+    await assert.rejects(w.store.dropLog(w.pair, "conflict", [id]), (/** @type {any} */ e) => isStore(e) && e.op === "dropLog" && !/call stack/i.test(e.message));
     assert.deepEqual(w.t.deletes, []);
   });
 
@@ -1172,7 +1179,6 @@ function engine(w, baseUrl = "https://v.example") {
   const deps = { store: w.store, remote, cache: newCache(), instance: "A", now: () => box.t, config, authBaseUrl: baseUrl, sleep: async (ms) => { box.t += ms; } };
   /** @param {Partial<import("../src/engine.js").Opts>} [o] */
   const go = (o = {}) => {
-    remote.newRun();
     return sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, ...o });
   };
   return { remote, go };
@@ -1293,22 +1299,6 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
   const tomb = { guid: "g2", vikunjaId: 4, side: /** @type {const} */ ("thymer"), recordGuid: "r1", at: 7, reason: /** @type {const} */ ("deleted"), survivor: task({ title: "S" }), base: null, mode: /** @type {const} */ ("flag") };
   const SERVER = "davdittrich.vikunja-sync.server";
   const CHOICE = "davdittrich.vikunja-sync.choice";
-  /** The predicate calls of every Array.prototype.filter while fn runs. @param {() => Promise<void>} fn */
-  const filterVisits = async (fn) => {
-    const real = Array.prototype.filter;
-    let calls = 0;
-    /** @this {any} @param {any} f @param {any} thisArg */
-    function counted(f, thisArg) {
-      return real.call(this, (/** @type {any[]} */ ...a) => (calls++, f.apply(thisArg, a)));
-    }
-    Array.prototype.filter = /** @type {any} */ (counted);
-    try {
-      await fn();
-    } finally {
-      Array.prototype.filter = real;
-    }
-    return calls;
-  };
   /** @param {World} w @param {string} guid @returns {Promise<any>} */
   const view = async (w, guid) => w.t.data.getLineItem(guid);
 
@@ -1440,22 +1430,22 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
     assert.equal(rows[0]?.picked, null);
   });
 
-  it("bj6.215: creates find the last sibling without rescanning the record: filter visits grow linearly", async (/** @type {any} */ t) => {
+  it("bj6.215: creates find the last sibling without rescanning the record: parent_guid reads grow linearly", async (/** @type {any} */ t) => {
     /** @param {number} n */
     const run = async (n) => {
       const w = await world();
       await w.store.list(w.pair);
       /** @type {string[]} */ const made = [];
-      const visits = await filterVisits(async () => {
-        for (let i = 0; i < n; i++) made.push(await w.store.create(w.pair, task({ title: `T${i}` }), { v: 1, vikunjaId: i + 1, base: task() }, null));
-      });
+      w.t.reads.parentGuid = 0;
+      for (let i = 0; i < n; i++) made.push(await w.store.create(w.pair, task({ title: `T${i}` }), { v: 1, vikunjaId: i + 1, base: task() }, null));
+      const visits = w.t.reads.parentGuid;
       assert.deepEqual(w.t.kids(w.target).slice(1), made);
       return visits;
     };
     const a = await run(250);
     const b = await run(500);
-    t.diagnostic(`filter visits: 250 creates ${a}, 500 creates ${b}`);
-    assert.ok(b / a <= 2.5 && a <= 20 * 250, `filter visits ${a} -> ${b}`);
+    t.diagnostic(`parent_guid reads: 250 creates ${a}, 500 creates ${b}`);
+    assert.ok(b <= 2.5 * a + 10 && a <= 20 * 250, `parent_guid reads ${a} -> ${b}`);
   });
 
   it("bj6.216: log appends do not reread the growing history: snapshots grow linearly, readLog still reads fresh", async (/** @type {any} */ t) => {
@@ -1480,7 +1470,7 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
     const w = await world();
     const a = await w.store.log(w.pair, "history", conflict);
     const b = await w.store.log(w.pair, "history", conflict);
-    await w.store.dropLog(w.pair, "history", b);
+    await w.store.dropLog(w.pair, "history", [b]);
     const c = await w.store.log(w.pair, "history", conflict);
     assert.deepEqual(w.t.kids(w.conflicts).slice(1), [a, c]);
   });
@@ -1567,7 +1557,146 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
   });
 });
 
-storeContract("Thymer adapter over the SDK stand-in", async () => {
-  const w = await world();
-  return { store: w.store, pair: w.pair };
+describe("Thymer adapter: round G", () => {
+  const linked = () => ({ [META]: JSON.stringify({ v: 1, vikunjaId: 1, base: task({ title: "A" }) }) });
+
+  it("bj6.280: park of a line moved to another collection or a log record is stale and writes nothing", async () => {
+    for (const where of ["collection", "log"]) {
+      const w = await world();
+      const g = w.t.addLine(w.target, { segments: [tx("A")], props: linked() });
+      const home = w.t.addLine(w.target, { segments: [tx("B")] });
+      w.t.moveLine(g, where === "log" ? w.tombstones : w.t.addRecord("C2"));
+      w.t.reset();
+      assert.equal(await w.store.park(g, "deleted", w.pair), "stale", where);
+      assert.deepEqual(w.t.calls, [], where);
+      assert.equal(await w.store.park(home, "deleted", w.pair), "done", where);
+    }
+  });
+
+  it("bj6.280: an edit made while park reads the collection's records is kept", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    await w.store.list(w.pair); // drops the members cache: park reads it
+    const all = w.t.data.getAllCollections;
+    w.t.data.getAllCollections = async () => {
+      w.t.raw(g).segments = [tx("B")];
+      return all();
+    };
+    assert.equal(await w.store.park(g, "moved", w.pair), "done");
+    assert.deepEqual(segs(w, g), [tx("B"), tx(" "), tag("#vikunja-moved")]);
+  });
+
+  it("bj6.282: update of a line moved into a log record is stale", async () => {
+    for (const role of /** @type {const} */ (["conflicts", "tombstones"])) {
+      const w = await world();
+      const g = w.t.addLine(w.target, { segments: [tx("A")] });
+      const t = await cur(w, g);
+      w.t.moveLine(g, w[role]);
+      w.t.reset();
+      assert.equal(await w.store.update(g, { title: "B" }, t, undefined, w.pair), "stale", role);
+      assert.deepEqual(w.t.calls, [], role);
+    }
+  });
+
+  it("bj6.283: a relabel keeps a tag that is no label", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A "), tag("#a_b"), tx(" "), tag("#old")] });
+    assert.equal(await w.store.update(g, { labels: ["new"] }, await cur(w, g), undefined, w.pair), "done");
+    assert.deepEqual(segs(w, g), [tx("A "), tag("#a_b"), tx(" "), tag("#new")]);
+  });
+
+  it("bj6.283: under the engine, a tag that is no label stays on the line and is not sent", async () => {
+    const w = await world();
+    const e = engine(w);
+    const g = w.t.addLine(w.target, { segments: [tx("A "), tag("#a_b"), tx(" "), tag("#x")] });
+    assert.equal((await e.go({ allowInitialMatch: true })).halted, undefined);
+    const id = /** @type {number} */ ((await row(w, g)).meta?.vikunjaId);
+    assert.deepEqual(e.remote.row(id)?.task.labels, ["x"]);
+    e.remote.edit(id, { labels: ["y"] });
+    assert.equal((await e.go()).halted, undefined);
+    assert.deepEqual(segs(w, g), [tx("A "), tag("#a_b"), tx(" "), tag("#y")]);
+  });
+
+  it("bj6.290: a trim of k rows reads the log record once per chunk", async () => {
+    const w = await world();
+    /** @type {string[]} */ const ids = [];
+    for (let i = 0; i < 6; i++) ids.push(await w.store.log(w.pair, "history", { guid: "g", vikunjaId: 1, field: "title", local: "a", remote: "b" }));
+    w.t.reads.getLineItems = 0;
+    await w.store.dropLog(w.pair, "history", ids.slice(0, 5));
+    assert.equal(w.t.reads.getLineItems, 1);
+    assert.deepEqual((await w.store.readLog(w.pair, "history")).map((r) => r.id), ids.slice(5));
+  });
+
+  it("bj6.294: update of a hidden line asks getLineItem once", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const t = await cur(w, g);
+    w.t.hide(g);
+    const get = w.t.data.getLineItem;
+    let asked = 0;
+    w.t.data.getLineItem = async (guid) => (asked++, get(guid));
+    assert.equal(await w.store.update(g, { title: "B" }, t, undefined, w.pair), "done");
+    assert.equal(asked, 1);
+  });
+
+  it("bj6.296: a time alone is not the due date and a due write keeps it", async () => {
+    const w = await world();
+    const time = seg("datetime", { hours: 9, minutes: 30 });
+    const g = w.t.addLine(w.target, { segments: [tx("A "), time, tx(" "), day(2026, 3, 1)] });
+    assert.equal((await cur(w, g)).due, "2026-03-01");
+    assert.equal(await w.store.update(g, { due: "2026-03-02" }, await cur(w, g), undefined, w.pair), "done");
+    assert.deepEqual(segs(w, g), [tx("A "), time, tx(" "), day(2026, 3, 2)]);
+  });
+
+  it("bj6.297: a removed tag keeps the words apart", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [seg("bold", "A"), tx(" "), tag("#old"), seg("bold", "B")] });
+    assert.equal(await w.store.update(g, { labels: [] }, await cur(w, g), undefined, w.pair), "done");
+    assert.equal((await cur(w, g)).title, "A B");
+  });
+
+  it("bj6.297: a title after leading tags is rewritten in place", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tag("#a"), tx(" "), tag("#b"), tx(" "), tx("Buy")] });
+    assert.equal(await w.store.update(g, { title: "Sell" }, await cur(w, g), undefined, w.pair), "done");
+    assert.deepEqual(segs(w, g), [tag("#a"), tx(" "), tag("#b"), tx(" "), tx("Sell")]);
+  });
+
+  it("bj6.316: a new note line goes after the last note, before subtasks", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const one = w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("one")] });
+    const sub = w.t.addLine(w.target, { parent: g, segments: [tx("sub")] });
+    assert.equal(await w.store.update(g, { description: "one\ntwo" }, await cur(w, g), undefined, w.pair), "done");
+    const kids = w.t.kids(w.target, g);
+    assert.deepEqual([kids[0], kids[2], kids.length], [one, sub, 3]);
+    assert.deepEqual(segs(w, /** @type {string} */ (kids[1])), [tx("two")]);
+  });
+
+  it("bj6.318: meta of a newer version keeps its version whatever its shape", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")], props: { [META]: JSON.stringify({ v: 2, links: [] }) } });
+    assert.equal((await row(w, g)).meta?.v, 2);
+  });
+
+  it("bj6.302: recordCollection finds the paired collection that holds a record", async () => {
+    const w = await world();
+    const away = w.t.addRecord("C2");
+    const data = /** @type {any} */ (w.t.data);
+    assert.equal(await recordCollection(data, ["C1", "C2"], away), "C2");
+    assert.equal(await recordCollection(data, ["C1", "C2"], w.target), "C1");
+    assert.equal(await recordCollection(data, ["C1"], away), undefined, "not a paired collection");
+    w.t.reads.getAllRecords = 0;
+    assert.equal(await recordCollection(data, ["C1", "C2"], undefined), undefined);
+    assert.equal(w.t.reads.getAllRecords, 0);
+  });
+});
+
+storeContract("Thymer adapter over the SDK stand-in", async (opts) => {
+  const w = await world(opts);
+  return {
+    store: w.store, pair: w.pair,
+    away: async (guid, where) => w.t.moveLine(guid, where === "log" ? w.tombstones : w.t.addRecord("C2")),
+    freeRecord: async () => w.t.addRecord("C1"),
+  };
 });

@@ -2,11 +2,8 @@
 // bj6.21: each shared rule has one owner, src/engine.js. A second copy in another
 // module fails here, so a new Task field is added in one place.
 
-// @ts-ignore jsconfig.json sets no `types`, and /// <reference types="node" /> pulls the unrelated /home/dd/node_modules/punycode (outside the repo) into the check
 import { describe, it } from "node:test";
-// @ts-ignore same reason
 import assert from "node:assert/strict";
-// @ts-ignore same reason
 import { readFileSync, readdirSync } from "node:fs";
 import * as engine from "../src/engine.js";
 import { task } from "./fakes.js";

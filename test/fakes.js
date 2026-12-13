@@ -17,7 +17,7 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
-import { FIELDS, FORGETTING, FORGOTTEN, sameTask } from "../src/engine.js";
+import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, normalize, sameTask } from "../src/engine.js";
 import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -31,12 +31,12 @@ export function task(over = {}) {
 }
 
 /** @param {string} op @param {string} message @returns {StoreError} */
-export function storeError(op, message) {
+function storeError(op, message) {
   return { class: "store", op, message };
 }
 
 /** @param {RemoteError["class"]} cls @param {string} [message] @returns {RemoteError} */
-export function remoteError(cls, message = cls) {
+function remoteError(cls, message = cls) {
   const status = { auth: 401, rate: 429, server: 500, missing: 404 }[/** @type {"auth"} */ (cls)];
   return status ? { class: cls, status, message } : { class: cls, message };
 }
@@ -169,7 +169,7 @@ export function fakeStore() {
       return [...lines.values()]
         .filter((l) => l.isTask && inScope(l, pair))
         .map((l) => ({
-          guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: { .../** @type {Task} */ (clone(l.task)), parent: null },
+          guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: normalize({ ...l.task, parent: null }), // the normal form, as the adapter reads it (bj6.283)
           meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
           ...restoresOf(l.meta),
         }));
@@ -183,6 +183,7 @@ export function fakeStore() {
     async create(pair, t, meta, parentGuid, recordGuid) {
       const mode = await hooks.enter("create", true);
       const parent = parentGuid ? lines.get(parentGuid) : undefined;
+      if (parent && !inScope(parent, pair)) throw storeError("create", `parent ${parentGuid} is out of the pair's scope`); // bj6.200, bj6.306
       const target = roles(pair).target[0];
       const rec = parent ? parent.recordGuid : recordGuid && records.get(recordGuid)?.collectionGuid === pair.collectionGuid ? recordGuid : target;
       if (!rec) throw storeError("create", "target record missing");
@@ -198,11 +199,15 @@ export function fakeStore() {
       if (mode === "lost") throw hooks.lostError();
       return guid;
     },
-    async update(guid, changed, expect, parentGuid, pair) { // `pair` scopes a move in Thymer (bj6.111); the fake ignores it
+    async update(guid, changed, expect, parentGuid, pair) {
       const mode = await hooks.enter("update", true);
       const l = lines.get(guid);
-      if (!l || !l.isTask || !sameTask(l.task, expect, false)) return "stale";
+      if (!l || !l.isTask || !inScope(l, pair) || !sameTask(normalize(l.task), expect, false)) return "stale";
+      const np = parentGuid ? lines.get(parentGuid) : undefined;
+      if (parentGuid && !(np?.isTask && inScope(np, pair))) return "stale"; // a new parent out of the pair's scope (bj6.111, bj6.306)
+      const kept = l.task.labels.filter((x) => !HASHTAG.test(x)); // a tag that is no label stays on the line, as the adapter keeps it (bj6.283)
       for (const f of FIELDS) if (f !== "parent" && f in changed) /** @type {any} */ (l.task)[f] = clone(/** @type {any} */ (changed)[f]);
+      if (changed.labels) l.task.labels = [...changed.labels, ...kept];
       if (parentGuid !== undefined) l.parentGuid = parentGuid;
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
@@ -216,10 +221,11 @@ export function fakeStore() {
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
     },
-    async park(guid, kind) {
+    async park(guid, kind, pair) {
       const mode = await hooks.enter("park", true);
       const l = lines.get(guid);
       if (!l) throw storeError("park", `no line ${guid}`);
+      if (pair && !inScope(l, pair)) return "stale"; // moved out of the pair's scope: not its to park (bj6.280)
       if (kind === null) l.reserved = [];
       else {
         if (!l.reserved.includes(kind)) l.reserved.push(kind);
@@ -227,6 +233,7 @@ export function fakeStore() {
       }
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
+      return "done";
     },
     async remove(guid, pair) {
       const mode = await hooks.enter("remove", true);
@@ -266,10 +273,10 @@ export function fakeStore() {
       const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
       return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ id: e.id, entry: /** @type {any} */ (clone(e.entry)), picked: e.picked, ...(e.incomplete ? { incomplete: e.incomplete } : {}) }));
     },
-    async dropLog(pair, kind, id) {
+    async dropLog(pair, kind, ids) {
       await hooks.enter("dropLog", true);
       const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
-      if (rec) rec.entries = rec.entries.filter((e) => e.id !== id);
+      if (rec) rec.entries = rec.entries.filter((e) => !ids.includes(e.id));
       hooks.wrote();
     },
     async server(pair) {
@@ -307,6 +314,13 @@ export function fakeStore() {
       await hooks.enter("ensureRecords", true);
       for (const role of RECORD_ROLES) {
         if (roles(pair)[role].length) continue;
+        if (role === "target" && opts.adoptTarget) {
+          const free = records.get(opts.adoptTarget);
+          if (free?.collectionGuid !== pair.collectionGuid || free.role !== null) throw storeError("ensureRecords", `record ${opts.adoptTarget} is not a free record of the collection`);
+          Object.assign(free, { role, rebuild: true }); // bj6.306
+          hooks.wrote();
+          continue;
+        }
         if (role === "target" && !opts.createTarget) continue;
         const guid = nextGuid("r");
         records.set(guid, { guid, collectionGuid: pair.collectionGuid, role, title: role === "target" ? (opts.createTarget ?? "") : `Vikunja sync: ${role}`, lease: null, entries: [], rebuild: role === "target" });
@@ -402,7 +416,6 @@ export function fakeStore() {
     /** @param {Pair} pair */ tasks(pair) {
       return [...lines.values()].filter((l) => l.isTask && inScope(l, pair));
     },
-    lineCount: () => lines.size,
   });
 }
 
@@ -422,7 +435,7 @@ export function fakeRemote(opts = {}) {
   /** @param {string | null} d */ const raw = (d) => (d && /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d);
   /** @param {Row} r @returns {RemoteTask} */
   const view = (r) => ({
-    id: r.id, projectId: r.projectId, updated: iso(r.updated), task: /** @type {Task} */ (clone(r.task)),
+    id: r.id, projectId: r.projectId, updated: iso(r.updated), task: /** @type {Task} */ ({ ...clone(r.task), labels: r.task.labels.filter((x) => HASHTAG.test(x)) }), // as toRemote reads them
     markerGuid: r.markerGuid, reserved: [...r.reserved],
   });
   const api = /** @satisfies {TaskRemote} */ ({
@@ -472,12 +485,6 @@ export function fakeRemote(opts = {}) {
       if (!r) throw remoteError("missing");
       return view(r);
     },
-    async locate(projectId, id) {
-      await hooks.enter("locate", false);
-      requests++;
-      const r = rows.get(id);
-      return !r ? "gone" : r.projectId === projectId ? "in-scope" : "elsewhere";
-    },
     async create(projectId, t, markerGuid) {
       const mode = await hooks.enter("create", true);
       requests++;
@@ -504,7 +511,7 @@ export function fakeRemote(opts = {}) {
       requests++;
       const r = rows.get(id);
       if (!r) throw remoteError("missing");
-      if ((projectId !== undefined && r.projectId !== projectId) || !sameTask(r.task, expect, true)) return "stale"; // bj6.201
+      if ((projectId !== undefined && r.projectId !== projectId) || !sameTask(view(r).task, expect, true)) return "stale"; // bj6.201
       for (const f of ["title", "done", "due", "start", "description"]) {
         if (!(f in changed)) continue;
         /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
@@ -516,7 +523,7 @@ export function fakeRemote(opts = {}) {
       hooks.wrote();
       if (changed.labels !== undefined) {
         await hooks.enter("label", false);
-        r.task.labels = [...changed.labels];
+        r.task.labels = [...changed.labels, ...r.task.labels.filter((x) => !HASHTAG.test(x))]; // kept, as the adapter keeps them
         bump(r);
       }
       if ("parent" in changed) {
@@ -531,8 +538,9 @@ export function fakeRemote(opts = {}) {
       const mode = await hooks.enter("park", true);
       requests++;
       const r = rows.get(id);
+      if (!r && projectId !== undefined) return "done"; // gone: nothing to park, as the adapter answers (bj6.323)
       if (!r) throw remoteError("missing");
-      if (projectId !== undefined && r.projectId !== projectId) return; // another project's task: not the pair's to park (bj6.201)
+      if (projectId !== undefined && r.projectId !== projectId) return "stale"; // another project's task: not the pair's to park (bj6.201)
       if (kind === null) r.reserved = [];
       else {
         if (!r.reserved.includes(kind)) r.reserved.push(kind);
@@ -541,6 +549,7 @@ export function fakeRemote(opts = {}) {
       bump(r);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
+      return "done";
     },
     async remove(id, projectId) {
       const mode = await hooks.enter("remove", true);
@@ -570,9 +579,6 @@ export function fakeRemote(opts = {}) {
     get calls() { return hooks.calls; },
     set afterWrite(/** @type {(() => void) | null} */ fn) { hooks.afterWrite = fn; },
     resetCounters() { requests = 0; hooks.writes = 0; hooks.calls.length = 0; },
-    /** A new remote object per run, as in the plugin: the fake keeps nothing per run. */
-    newRun() {},
-    /** @param {number} s */ advance(s) { clock += s; },
     // ----- test helpers: the user's actions in Vikunja -----
     /** @param {number} projectId @param {Task} t @param {{ markerGuid?: string | null, reserved?: ReservedKind[] }} [o] */
     seed(projectId, t, o = {}) {
