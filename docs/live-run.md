@@ -204,8 +204,8 @@ It needs a second pair, a second device, and the access log of your reverse
 proxy. Count the requests from the token's source in that hour, for example
 `grep -c ' /api/v1/' access.log` over that hour's lines. If you cannot do
 this, Claude records the figure as "not measured" and gives the design's
-formula value: per device and pair, 12 incremental runs plus the full-run
-pages, so 13 per hour here.
+formula value: per device and pair, 11 incremental runs plus the full-run
+pages, so 12 per hour here.
 
 ## Platforms and the release
 

@@ -78,6 +78,8 @@ Open the settings from the status bar item or the command
 | Full run every | Minutes between full runs. Default 60. Range 15 to 1440. |
 | Pairs | One Thymer collection paired with one Vikunja project (see below). |
 
+**Add pair** preselects the first collection that no other pair uses.
+
 Each pair has:
 
 * the Thymer collection;
@@ -99,7 +101,9 @@ keep the settings. Saving the shared configuration reloads the plugin. Use
 ## Change the server address
 
 The links between tasks belong to one server. The plugin stores that server
-address with each pair. **Save** asks "Are the linked tasks on the Vikunja
+address with each pair, in one normal form. Another spelling of the same
+address (capital letters in the domain name, the default port, a trailing slash)
+is not a change. **Save** asks "Are the linked tasks on the Vikunja
 server at this address?" when you change the address and, for a pair:
 
 * the stored address differs from the new one; or
@@ -168,7 +172,8 @@ without errors.
 ## Commands
 
 All commands are in the command palette. A command acts on the pair of the
-open collection. If no pair matches, Sync now, Dry run and Audit act on every
+open collection, or of the open record when the panel shows one record and no
+collection. If no pair matches, Sync now, Dry run and Audit act on every
 pair. Open conflict log and Restore deleted task open the record of the first
 pair only. Activate pair takes the first one that is inactive, has lost its
 target record, or has links to another or an unknown server address.
@@ -193,6 +198,10 @@ made in Vikunja arrive when the window is visible again. Incremental runs read
 only the Vikunja tasks that changed. A full run reads all of them. Requests
 go one after another, at about three per second, so a small server keeps up.
 
+A **Sync now**, or the apply step of **Activate**, covers a run that was still
+waiting. A dry run or an audit does not. A last full run that lies in the
+future (the clock went back) counts as due.
+
 ## What syncs
 
 Both ways:
@@ -200,7 +209,8 @@ Both ways:
 * title (plain text);
 * done (a canceled Thymer task counts as done);
 * due date, and start date (from a date range in the Thymer line);
-* labels that are valid hashtags (letters, digits, `-` and `/`);
+* labels that are valid hashtags
+  (letters and their combining marks, digits, `-` and `/`);
 * description (plain note lines directly under the task). Thymer drops many
   invisible characters: tabs, no-break and other special spaces, line
   separators, zero-width characters and control characters. The plugin turns
@@ -213,7 +223,8 @@ Not synced:
 
 * Vikunja-only fields (priority, reminders, percent done, assignees, repeat
   rule, color, favorite). They stay in Vikunja. Every update keeps them.
-* Labels that are not valid hashtags. They stay in Vikunja.
+* Labels that are not valid hashtags. They stay in Vikunja. A Thymer hashtag
+  with another character, such as `_`, stays on its line and is not sent.
 * Attachments and comments. The plugin does not touch them.
 * Thymer task statuses other than done and canceled. They stay local.
 * Relations to tasks in projects that are not paired.
@@ -228,13 +239,18 @@ These carry state. Do not use them for other purposes.
 | `#vikunja-moved` | `thymer-moved` | The other side moved out of the pair. Parked. |
 | `#vikunja-duplicate` | `thymer-duplicate` | A duplicate. Parked. |
 | `#vikunja-unmatched` | `thymer-unmatched` | An ambiguous match. Parked. |
-| | `thymer-sync:<guid>` | Link marker label, used when the description token is not available. |
+| | `thymer-sync:<guid>` | Older link form. The plugin reads it and removes it; it never writes it. |
 
 A parked task gets no writes. Remove the tag or label by hand to unpark it.
 The next run then treats it as a new task.
 
 Each synced Vikunja task also carries a link marker: the token
 `[thymer:<line GUID>]` on the last line of its description. Do not edit it.
+Before the plugin removes an old `thymer-sync` label, it writes this token to
+the description. When the plugin sends a description from Thymer, it puts an
+invisible zero-width space after the `[` of any `[thymer:` that you typed, so
+your text is never read as the marker. An earlier build wrote `&#91;thymer:`
+instead. The plugin rewrites that form when it removes or restores its marker.
 
 ## Deletions
 
@@ -248,8 +264,8 @@ tombstone is unticked, a retry for the same deleted line adds no second one.
 
 **Breaker.** If one run would delete or park more than
 `max(3, 10 % of the linked tasks)` tasks, the run stops before it writes.
-Automatic runs never confirm. `Vikunja Sync: Sync now` lists the first
-eight and asks you to confirm.
+Automatic runs never confirm. `Vikunja Sync: Sync now` lists the writes by task
+title (20 at most, then "and N more") and asks you to confirm.
 
 ## Conflicts
 
@@ -286,10 +302,11 @@ desktop app also connected. No origin is recorded for iOS or Android (see Q1
 in the [design](docs/designs/vikunja-sync.md#milestone-0-diagnostics)). Use
 the origin the message shows.
 
-**Fix 1: Vikunja setting (preferred).** Set this environment variable on the
+**Fix 1: Vikunja setting (preferred).** Set these environment variables on the
 Vikunja server and restart it:
 
 ```text
+VIKUNJA_CORS_ENABLE=true
 VIKUNJA_CORS_ORIGINS=<origin from Test connection>
 ```
 
@@ -364,11 +381,15 @@ the server address. It never goes into the shared plugin configuration, which
 syncs to your other devices and workspace members. You enter the token once on
 each device. A message that reaches the status bar or a notice has the token
 removed. If you change the server address, the plugin asks you to confirm
-before it sends the token there. If the server rejects the token, syncing
-stops for all pairs until you enter a new one. At plugin load this costs one
-rejected request. To delete the stored token from a device,
-choose **Clear token** in the settings. An empty token field on **Save** keeps
-the stored token.
+before it sends the token there.
+
+If the server rejects the token, syncing stops for all pairs until you enter a
+new one. At plugin load this costs one rejected request. If the server rejects a
+token that you replaced in the meantime, syncing does not stop: an active pair
+runs again with the new token.
+
+To delete the stored token from a device, choose **Clear token** in the
+settings. An empty token field on **Save** keeps the stored token.
 
 The shared configuration holds the server address, the two intervals and the
 pairs. Device storage also holds the device ID and, per pair, the time of
@@ -382,9 +403,11 @@ The build uses the Thymer plugin SDK files from commit
 
 ## Known limits
 
-* **Not run live.** Nothing ran on iOS or Android. Some SDK calls are still
-  marked "unverified SDK call" in `plugin.js`. See the Milestone 0 results in
-  the [design](docs/designs/vikunja-sync.md).
+* **Not run live.** Nothing ran on iOS or Android. Two SDK calls are still
+  marked or partly verified in `plugin.js`: reading the open collection is
+  marked "unverified SDK call", and of the focus and visibility events one fired
+  live, which one is not recorded. See the Milestone 0 results in the
+  [design](docs/designs/vikunja-sync.md).
 * **Stale-write window.** Vikunja accepts an update that carries an outdated
   `updated` value (Q11 failed). An edit made on one side between the plugin's
   read and its write can be overwritten.
@@ -402,6 +425,9 @@ The build uses the Thymer plugin SDK files from commit
 * **Dates.** A date without a time is stored in Vikunja at 12:00 UTC. In time
   zones UTC+12 to UTC+14, Vikunja shows the next day. A time of exactly 12:00
   UTC, set in either app, counts as a date without a time.
+* **HTML entities.** The plugin decodes the HTML 4 character names and
+  `&apos;` in Vikunja descriptions. An HTML5-only name, such as `&check;`,
+  stays as text.
 * **Large ties.** The plugin pages tasks that share one `updated` second with
   a filter on (`updated`, `id`). That filter was tested with only four such
   tasks. If the server rejects it (400), the plugin reads all tasks instead
