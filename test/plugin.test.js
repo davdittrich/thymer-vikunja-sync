@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 // @ts-ignore same reason
 import { beforeEach, describe, mock, test } from "node:test";
+import * as engine from "../src/engine.js";
 import { newCache, sync } from "../src/engine.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 
@@ -60,6 +61,8 @@ function make(pairs) {
   const p = /** @type {any} */ (new Plugin());
   p.cfg = { baseUrl: "https://vikunja.example", intervalMinutes: 5, fullMinutes: 60, pairs };
   p.ui = { addToaster: (/** @type {any} */ t) => (toasts.push(t), { destroy() {} }) };
+  p.instance = "A";
+  p.sleep = async () => {}; // the lease confirmation wait of the server question (bj6.266)
   return p;
 }
 
@@ -100,7 +103,7 @@ describe("auth halt (bj6.23)", () => {
 describe("Activate names the new target record (bj6.25)", () => {
   /** @param {any} p @param {string[]} asked @param {unknown[]} created */
   function wire(p, asked, created) {
-    p.store = { roles: async () => ({ target: [] }), ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
+    p.store = { roles: async () => ({ target: [] }), server: async () => null, ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
     p.ui.getActivePanel = () => null;
     p.ui.getPanels = () => [];
     p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (asked.push(m), true);
@@ -398,17 +401,17 @@ describe("ask() has no X (bj6.65)", () => {
     assert.deepEqual(toasts.map((t) => t.dismissible), [false, true]);
   });
 
-  test("without any callback ask() resolves false only at 120 s", async (/** @type {any} */ t) => {
+  test("without any callback ask() resolves null (no answer) only at 120 s", async (/** @type {any} */ t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const p = make([]);
-    /** @type {boolean | undefined} */ let answer;
+    /** @type {boolean | null | undefined} */ let answer;
     p.ask("t", "m", "ok").then((/** @type {boolean} */ v) => (answer = v));
     t.mock.timers.tick(119_999);
     await Promise.resolve();
     assert.equal(answer, undefined);
     t.mock.timers.tick(1);
     await Promise.resolve();
-    assert.equal(answer, false);
+    assert.equal(answer, null);
   });
 });
 
@@ -605,7 +608,7 @@ describe("every saved pair has an Activate button (bj6.120)", () => {
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
     const seen = { scans: 0 };
     /** @type {any[]} */ const created = [];
-    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
+    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
     await p.renderSettings({ getElement: () => root });
     const button = nodes(root).find((n) => n.tag === "button" && /ctivate$/.test(n.textContent ?? ""));
     return { p, button, seen, created };
@@ -633,6 +636,7 @@ describe("every saved pair has an Activate button (bj6.120)", () => {
 
 describe("Clear token (bj6.116)", () => {
   async function render() {
+    answer = () => new Response("{}", { status: 404 }); // a 401 to the project picker halts every pair (bj6.211)
     const p = make([pair("a")]);
     const root = settingsRoot();
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
@@ -869,5 +873,639 @@ describe("without Web Locks a run goes ahead (bj6.157)", () => {
     } finally {
       if (saved) Object.defineProperty(g, "navigator", saved);
     }
+  });
+});
+
+describe("an unload stops the run that is going (bj6.209)", () => {
+  /** @param {boolean} unload */
+  async function run(unload) {
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), task({ title: "new here" }));
+    const remote = fakeRemote();
+    st.resetCounters();
+    const p = make([pr]);
+    p.store = st;
+    p.makeRemote = () => ({ remote, auth: { baseUrl: "https://vikunja.example", token: "x" } });
+    const gate = st.barrier("list");
+    const job = p.exec(pr, "full", (/** @type {any} */ deps) => sync(pr, { ...deps, sleep: async () => {} }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false }), false);
+    await gate.reached(1);
+    if (unload) p.onUnload();
+    gate.resolve();
+    const r = await job;
+    return { r, writes: st.writes + remote.writes };
+  }
+
+  test("a run released after onUnload writes nothing and halts cancelled", async () => {
+    const { r, writes } = await run(true);
+    assert.equal(writes, 0);
+    assert.equal(r.halted, "cancelled");
+  });
+
+  test("positive control: the same run without the unload writes", async () => {
+    assert.ok((await run(false)).writes > 0);
+  });
+});
+
+describe("a refused configuration save is a failed save (bj6.210)", () => {
+  /** @param {any} p @param {unknown} result */
+  const thymerSaves = (p, result) => {
+    p.getGuid = () => "g";
+    p.data = { getPluginByGuid: () => ({ getConfiguration: () => ({}), saveConfiguration: async () => result }) };
+  };
+  const changed = () => ({ baseUrl: "https://vikunja.example", intervalMinutes: 10, fullMinutes: 60, pairs: [pair("a")] });
+
+  test("Save returns false, keeps the old token and says so", async () => {
+    const p = make([pair("a")]);
+    thymerSaves(p, false);
+    assert.equal(await p.saveSettings(changed(), "newtok"), false);
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, TOKEN);
+    assert.match(toasts.at(-1).message, /did not save/);
+  });
+
+  test("positive control: an accepted save returns true and stores the token", async () => {
+    const p = make([pair("a")]);
+    thymerSaves(p, true);
+    assert.equal(await p.saveSettings(changed(), "newtok"), true);
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, "newtok");
+  });
+
+  test("Activate reports a refused save", async () => {
+    const p = make([{ ...pair("a"), active: false }]);
+    thymerSaves(p, false);
+    p.store = { roles: async () => ({ target: ["t1"] }) };
+    p.runCommand = async () => ({ kind: "full", mode: "apply", errors: [] });
+    await p.activate("a");
+    assert.match(toasts.at(-1).message, /did not save/);
+  });
+});
+
+describe("the project picker halts on a rejected token (bj6.211)", () => {
+  test("a 401 halts every pair", async () => {
+    const p = make([pair("a"), pair("b")]);
+    assert.deepEqual(await p.loadProjects(), []);
+    assert.equal(p.pairState("a").authHalt, true);
+    assert.equal(p.pairState("b").authHalt, true);
+    assert.match(p.lastText, /Token rejected/);
+  });
+
+  test("positive control: a network error halts nothing", async () => {
+    own("fetch", async () => { throw new TypeError("down"); });
+    const p = make([pair("a")]);
+    assert.deepEqual(await p.loadProjects(), []);
+    assert.equal(p.pairState("a").authHalt, false);
+  });
+});
+
+describe("automatic runs wait for the first connection check (bj6.212)", () => {
+  test("a focus before the check sends nothing; the load sends one authenticated request", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    /** @type {() => void} */ let focus = () => {};
+    own("window", { addEventListener: (/** @type {string} */ type, /** @type {() => void} */ fn) => { if (type === "focus") focus = fn; }, removeEventListener() {} });
+    own("DateTime", {});
+    answer = tokenAnswers(401);
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const p = /** @type {any} */ (new Plugin());
+    p.getConfiguration = () => ({ custom: { baseUrl: "https://vikunja.example", pairs: [pr] } });
+    p.data = {};
+    p.ui = {
+      addToaster: () => ({ destroy() {} }),
+      addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }),
+      registerCustomPanelType() {},
+      addCommandPaletteCommand: () => ({ remove() {} }),
+    };
+    p.onLoad();
+    p.store = fakeStore();
+    await p.store.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    focus();
+    await flush();
+    assert.equal(authed().length, 0, "nothing before the check");
+    t.mock.timers.tick(3_000);
+    for (let i = 0; i < 20; i++) {
+      await flush();
+      t.mock.timers.tick(1_000);
+    }
+    p.onUnload();
+    assert.equal(authed().length, 1, authed().join(" "));
+  });
+});
+
+describe("one pace per plugin instance (bj6.213)", () => {
+  test("two remotes of one plugin start their requests at least the minimum gap apart", async () => {
+    /** @type {number[]} */ const at = [];
+    own("fetch", async () => (at.push(Date.now()), new Response("[]", { status: 200, headers: { "x-pagination-total-pages": "1" } })));
+    const p = make([pair("a")]);
+    const [r1, r2] = [p.makeRemote(), p.makeRemote()];
+    await Promise.all([r1.remote.projects(), r2.remote.projects()]);
+    assert.equal(at.length, 2);
+    assert.ok(Math.abs(at[1] - at[0]) >= 300, `gap ${at[1] - at[0]} ms`);
+  });
+});
+
+describe("a refused navigation is told (bj6.224)", () => {
+  /** @param {unknown} result */
+  async function open(result) {
+    const p = make([pair("a")]);
+    p.ui.getActivePanel = () => null;
+    p.ui.createPanel = async () => ({ navigateTo: () => result });
+    p.getWorkspaceGuid = () => "w";
+    p.store = { roles: async () => ({ target: ["t"], conflicts: ["g"], tombstones: [] }) };
+    await p.openLog("conflicts");
+    return toasts;
+  }
+
+  test("navigateTo false: a toast", async () => {
+    assert.match((await open(Promise.resolve(false)))[0]?.message ?? "", /did not open/);
+  });
+
+  test("positive control: a void navigation shows nothing", async () => {
+    assert.deepEqual(await open(undefined), []);
+  });
+});
+
+describe("the halt texts of the server check and the unload (bj6.196, bj6.209)", () => {
+  for (const [halted, reason, re] of /** @type {Array<[string, string | undefined, RegExp]>} */ ([
+    ["server", "the links belong to https://old.example", /server address changed.*Activate pair.*https:\/\/old\.example/],
+    ["cancelled", undefined, /unloaded/],
+  ])) {
+    test(halted, async () => {
+      const a = pair("a");
+      const p = make([a]);
+      await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [], halted, reason }), false);
+      assert.match(p.lastText, re);
+      assert.doesNotMatch(p.lastText, /halted:/);
+    });
+  }
+});
+
+describe("a new server address asks whether it is the same server (bj6.196)", () => {
+  const OLD = "https://vikunja.example";
+  const NEW = "https://new.example";
+  const QUESTION = /Is this the same Vikunja server at a new address\?/;
+  /** @param {{ stored?: string | null, linked?: boolean }} [o] */
+  async function world({ stored = OLD, linked = true } = {}) {
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    if (linked) {
+      await st.ensureRecords(pr, { createTarget: "Vikunja: P" });
+      const t = task({ title: "t" });
+      const guid = st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), t);
+      st.pokeMeta(guid, { v: 1, vikunjaId: 5, base: t });
+      if (stored !== null) await st.setServer(pr, stored);
+    }
+    const p = make([pr]);
+    p.store = st;
+    /** @type {any[]} */ const saved = [];
+    p.saveConfig = async (/** @type {any} */ c) => (saved.push(c), true);
+    const links = async () => (await st.list(pr)).filter((/** @type {any} */ l) => l.meta !== null).length;
+    return { p, pr, st, saved, links };
+  }
+  /** The real ask(); the toaster answers: Confirm for the token prompt, `pick` for the server question. @param {any} p @param {"same" | "other"} pick */
+  const answer = (p, pick) => {
+    p.ui.addToaster = (/** @type {any} */ t) => {
+      toasts.push(t);
+      if (QUESTION.test(t.message)) (pick === "same" ? t.onPrimary : t.onCancel)();
+      else t.onPrimary?.();
+      return { destroy() {} };
+    };
+  };
+  const draft = (/** @type {Pair} */ pr) => ({ baseUrl: NEW, intervalMinutes: 5, fullMinutes: 60, pairs: [pr] });
+
+  test("same server: the links stay, the new address is stored and saved", async () => {
+    const w = await world();
+    answer(w.p, "same");
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true);
+    const q = toasts.find((t) => QUESTION.test(t.message));
+    assert.deepEqual([q.dismissible, q.primaryLabel, q.cancelLabel], [false, "Same server", "Another server"]);
+    assert.equal(await w.st.server(w.pr), NEW);
+    assert.equal(await w.links(), 1);
+    assert.deepEqual([w.saved.length, w.saved[0].baseUrl, w.saved[0].pairs[0].active], [1, NEW, true]);
+  });
+
+  test("another server: the links are forgotten, the task stays, the address is saved and the active flag is not changed (bj6.267)", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true);
+    assert.equal(await w.links(), 0);
+    assert.equal((await w.st.list(w.pr)).length, 1);
+    assert.equal(await w.st.server(w.pr), engine.FORGOTTEN);
+    assert.deepEqual(w.saved.map((c) => [c.baseUrl, c.pairs[0].active]), [[NEW, true]]);
+  });
+
+  test("another server and a refused save: the old configuration halts 'server' and creates no task (bj6.242)", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    const stored = w.p.cfg; // Thymer keeps this one: active pair, old address
+    w.p.saveConfig = async () => false;
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    assert.equal(await w.links(), 0);
+    assert.equal(await w.st.server(w.pr), engine.FORGOTTEN);
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, TOKEN);
+    const remote = fakeRemote();
+    const r = await sync(w.pr, { store: w.st, remote, cache: newCache(), instance: "i", now: Date.now, config: stored, authBaseUrl: OLD, cancelled: () => false }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    assert.equal(r.halted, "server");
+    assert.equal(remote.writes, 0);
+  });
+
+  test("a retried Save after a refused one is not asked again, and automatic runs stay halted (bj6.267)", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    w.p.saveConfig = async () => false;
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    w.p.saveConfig = async (/** @type {any} */ c) => (w.saved.push(c), true);
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true);
+    assert.equal(toasts.filter((t) => QUESTION.test(t.message)).length, 1, "asked once");
+    const remote = fakeRemote();
+    remote.seed(w.pr.projectId, task({ title: "t" })); // the new server has the task too
+    const r = await sync(w.pr, { store: w.st, remote, cache: newCache(), instance: "i", now: Date.now, config: w.saved[0], authBaseUrl: NEW, cancelled: () => false }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    assert.deepEqual([r.halted, remote.writes, (await w.st.list(w.pr)).length], ["server", 0, 1]);
+  });
+
+  test("no answer: nothing is saved or changed", async () => {
+    const w = await world();
+    w.p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (QUESTION.test(m) ? null : true);
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    assert.deepEqual(w.saved, []);
+    assert.equal(await w.st.server(w.pr), OLD);
+    assert.equal(await w.links(), 1);
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, TOKEN);
+  });
+
+  test("links made before the address was stored count: a target and an address change ask", async () => {
+    const w = await world({ stored: null });
+    answer(w.p, "same");
+    await w.p.saveSettings(draft(w.pr), "newtok");
+    assert.ok(toasts.some((t) => QUESTION.test(t.message)));
+    assert.equal(await w.st.server(w.pr), NEW);
+  });
+
+  test("positive control: a pair without a target is not asked about", async () => {
+    const w = await world({ linked: false });
+    answer(w.p, "other");
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true);
+    assert.ok(!toasts.some((t) => QUESTION.test(t.message)));
+    assert.equal(w.saved[0].pairs[0].active, true);
+  });
+
+  test("a failed forgetLinks saves nothing, changes no active flag and says so", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    w.st.forgetLinks = async () => { throw new Error("store boom"); };
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    assert.match(toasts.at(-1).message, /store boom/);
+    assert.deepEqual([w.saved, w.p.cfg.pairs[0].active, w.p.cfg.baseUrl], [[], true, OLD]);
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, TOKEN);
+  });
+
+  test("a failed setServer keeps the old address and says so", async () => {
+    const w = await world();
+    answer(w.p, "same");
+    w.st.setServer = async () => { throw new Error("store boom"); };
+    assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+    assert.match(toasts.at(-1).message, /store boom/);
+    assert.deepEqual(w.saved, []);
+    assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).token, TOKEN);
+  });
+
+  describe("Activate on a server halt (a configuration edited outside the settings)", () => {
+    /** @param {"same" | "other"} pick */
+    async function activate(pick) {
+      const w = await world({ stored: "https://old.example" });
+      answer(w.p, pick);
+      /** @type {any[]} */ const runs = [];
+      w.p.runCommand = async (/** @type {any} */ _p, /** @type {any} */ body) => {
+        runs.push(body);
+        return runs.length === 1 ? { kind: "full", mode: "dry", errors: [], halted: "server", reason: "the links belong to https://old.example" } : null;
+      };
+      await w.p.activate("a");
+      return { ...w, runs };
+    }
+
+    test("an active pair with a target whose links belong elsewhere is taken; same server: stored, then the dry run again", async () => {
+      const w = await activate("same");
+      assert.ok(toasts.some((t) => QUESTION.test(t.message)));
+      assert.equal(await w.st.server(w.pr), OLD);
+      assert.equal(w.runs.length, 2);
+      assert.equal(await w.links(), 1);
+    });
+
+    test("another server: the links are forgotten, nothing is saved, and the dry run follows at once (bj6.267)", async () => {
+      const w = await activate("other");
+      assert.equal(await w.links(), 0);
+      assert.equal(w.runs.length, 2);
+      assert.deepEqual(w.saved, []);
+      assert.equal(await w.st.server(w.pr), engine.FORGOTTEN, "replaced only by a finished activation");
+    });
+
+    test("an interrupted forget is finished without the question, and the dry run follows (bj6.246)", async () => {
+      const w = await world({ stored: engine.FORGETTING });
+      answer(w.p, "same");
+      /** @type {unknown[]} */ const runs = [];
+      w.p.runCommand = async () => (runs.push(1), runs.length === 1 ? { kind: "full", mode: "dry", errors: [], halted: "server", reason: "" } : null);
+      await w.p.activate("a");
+      assert.ok(!toasts.some((t) => QUESTION.test(t.message)));
+      assert.deepEqual([await w.links(), await w.st.server(w.pr), w.saved.length, runs.length], [0, engine.FORGOTTEN, 0, 2]);
+    });
+
+    test("FORGOTTEN: Activate takes the active pair and goes straight to the dry run with no question (bj6.267)", async () => {
+      const w = await world({ stored: engine.FORGOTTEN });
+      answer(w.p, "same");
+      /** @type {any[]} */ const runs = [];
+      w.p.runCommand = async (/** @type {any} */ _p, /** @type {any} */ body) => (runs.push(body), null);
+      await w.p.activate("a");
+      assert.deepEqual([runs.length, toasts.some((t) => QUESTION.test(t.message))], [1, false]);
+    });
+
+    test("Activate after a refused save, then Activate again: no automatic run creates a duplicate (bj6.268)", async () => {
+      const w = await world({ stored: "https://old.example" });
+      const persisted = w.p.cfg; // Thymer keeps this one: the pair active
+      answer(w.p, "other");
+      w.p.saveConfig = async () => false;
+      const remote = fakeRemote();
+      remote.seed(w.pr.projectId, task({ title: "t" })); // the server at the configured address has the task too
+      w.p.makeRemote = () => ({ remote, auth: { baseUrl: w.p.cfg.baseUrl, token: TOKEN } });
+      await w.p.activate("a");
+      await w.p.activate("a");
+      w.p.cfg = persisted; // the plugin reloads
+      await w.p.autoRun(w.pr, "full");
+      assert.deepEqual([(await w.st.list(w.pr)).length, remote.tasks(w.pr.projectId).length], [1, 1]);
+    });
+  });
+
+  test("one interrupted pair is finished alone; the other linked pair is asked about once (bj6.249)", async () => {
+    const st = fakeStore();
+    /** @type {Pair[]} */ const prs = [];
+    for (const [id, stored, project] of /** @type {const} */ ([["a", engine.FORGETTING, 7], ["b", OLD, 8]])) {
+      const pr = { ...pair(id, project), collectionGuid: `C-${id}` };
+      await st.ensureRecords(pr, { createTarget: `Vikunja: ${id}` });
+      const t = task({ title: id });
+      st.pokeMeta(st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), t), { v: 1, vikunjaId: 5, base: t });
+      await st.setServer(pr, stored);
+      prs.push(pr);
+    }
+    const p = make(prs);
+    p.store = st;
+    /** @type {any[]} */ const saved = [];
+    p.saveConfig = async (/** @type {any} */ c) => (saved.push(c), true);
+    answer(p, "same");
+    assert.equal(await p.saveSettings({ ...p.cfg, baseUrl: NEW }, "newtok"), true);
+    assert.equal(toasts.filter((t) => QUESTION.test(t.message)).length, 1);
+    const linked = async (/** @type {Pair} */ pr) => (await st.list(pr)).filter((/** @type {any} */ l) => l.meta !== null).length;
+    assert.deepEqual([await linked(prs[0]), await st.server(prs[0])], [0, engine.FORGOTTEN], "a: the forget is finished");
+    assert.deepEqual([await linked(prs[1]), await st.server(prs[1])], [1, NEW], "b: same server, the links stay");
+    assert.deepEqual(saved.map((c) => c.pairs.map((/** @type {Pair} */ x) => x.active)), [[true, true]]);
+  });
+
+  test("the server question's store writes wait for this window's run and take the pair's lock (bj6.247)", async () => {
+    const w = await world();
+    answer(w.p, "other");
+    /** @type {() => void} */ let release = () => {};
+    const running = w.p.exec(w.pr, "full", async () => {
+      await new Promise((r) => { release = () => r(null); });
+      return { kind: "full", mode: "apply", errors: [] };
+    }, false);
+    await tick();
+    const saving = w.p.saveSettings(draft(w.pr), "newtok");
+    for (let i = 0; i < 5; i++) await tick();
+    assert.equal(await w.links(), 1, "no link forgotten while the run goes");
+    release();
+    await running;
+    assert.equal(await saving, true);
+    assert.equal(await w.links(), 0);
+    const held = await world();
+    answer(held.p, "other");
+    // Another window holds the pair's lock: nothing is forgotten, nothing saved
+    const busy = navigator.locks.request(`davdittrich.vikunja-sync:${held.pr.id}`, async () => {
+      assert.equal(await held.p.saveSettings(draft(held.pr), "newtok"), false);
+    });
+    await busy;
+    assert.deepEqual([await held.links(), held.saved.length], [1, 0]);
+    assert.match(toasts.at(-1).message, /Another window runs this pair/);
+  });
+
+  describe("the server question's store writes hold the pair lease a run holds (bj6.266)", () => {
+    /** Records who holds the lease when each store write and the save start. @param {any} w */
+    const spy = (w) => {
+      /** @type {Array<[string, string | null]>} */ const seen = [];
+      const holder = async () => (await w.st.lease(w.pr))?.instance ?? null;
+      for (const op of ["forgetLinks", "setServer"]) {
+        const real = w.st[op];
+        w.st[op] = async (/** @type {any[]} */ ...a) => (seen.push([op, await holder()]), real(...a));
+      }
+      const save = w.p.saveConfig;
+      w.p.saveConfig = async (/** @type {any} */ c) => (seen.push(["save", await holder()]), save(c));
+      return seen;
+    };
+    const other = (/** @type {any} */ w) => w.st.pokeLease(w.pr, { instance: "B", until: Date.now() + 60_000 });
+
+    test("another device holds the lease: 'Another server' changes nothing and says so", async () => {
+      const w = await world();
+      other(w);
+      answer(w.p, "other");
+      assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), false);
+      assert.deepEqual([await w.links(), await w.st.server(w.pr), w.saved.length, w.p.cfg.pairs[0].active], [1, OLD, 0, true]);
+      assert.match(toasts.at(-1).message, /not changed.*Another window or device runs this pair/);
+      assert.equal(w.st.callCount("lease"), 1, "refused: no read to release it (bj6.270)");
+      assert.equal((await w.st.lease(w.pr))?.instance, "B", "another device's lease stays");
+    });
+
+    test("a free lease: the forget holds it and it is released before the save", async () => {
+      const w = await world();
+      const seen = spy(w);
+      answer(w.p, "other");
+      assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true);
+      assert.deepEqual(seen, [["forgetLinks", "A:server"], ["save", null]]);
+      assert.equal(await w.st.lease(w.pr), null);
+    });
+
+    /** Activate on a server halt; the first run halts "server", none follows. @param {any} w @param {"same" | "other"} pick */
+    const activate = async (w, pick) => {
+      answer(w.p, pick);
+      w.p.runCommand = async () => ({ kind: "full", mode: "dry", errors: [], halted: "server", reason: "" });
+      await w.p.activate("a");
+    };
+
+    test("Activate, another server: the forget holds the lease, released before the dry run; nothing is saved", async () => {
+      const w = await world({ stored: "https://old.example" });
+      const seen = spy(w);
+      await activate(w, "other");
+      assert.deepEqual(seen, [["forgetLinks", "A:server"]]);
+      assert.equal(await w.st.lease(w.pr), null);
+      assert.equal(await w.st.server(w.pr), engine.FORGOTTEN);
+    });
+
+    test("Activate, another device holds the lease: nothing is forgotten or saved", async () => {
+      const w = await world({ stored: "https://old.example" });
+      other(w);
+      await activate(w, "other");
+      assert.deepEqual([await w.links(), await w.st.server(w.pr), w.saved.length], [1, "https://old.example", 0]);
+      assert.match(toasts.at(-1).message, /Another window or device runs this pair/);
+    });
+
+    test("a marker written while the question was open decides: an interrupted forget is finished, a done one is left alone (bj6.272)", async () => {
+      for (const [stored, pick, writes, links] of /** @type {const} */ ([
+        [engine.FORGETTING, true, [["forgetLinks", "A:server"]], 0],
+        [engine.FORGOTTEN, true, [], 1],
+        [engine.FORGOTTEN, false, [], 1],
+      ])) {
+        const w = await world();
+        const elsewhere = w.st.setServer;
+        const seen = spy(w);
+        w.p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => {
+          if (!QUESTION.test(m)) return true;
+          await elsewhere(w.pr, stored);
+          return pick;
+        };
+        const label = `${stored}, same ${pick}`;
+        assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true, label);
+        assert.deepEqual(seen, [...writes, ["save", null]], label);
+        assert.deepEqual([await w.st.server(w.pr), await w.links()], [engine.FORGOTTEN, links], label);
+      }
+    });
+
+    test("a lease that ran out before its write is refused, not renewed into a write (bj6.274)", async () => {
+      const st = fakeStore();
+      const prs = [{ ...pair("a", 7), collectionGuid: "C-a" }, { ...pair("b", 8), collectionGuid: "C-b" }];
+      for (const pr of prs) {
+        await st.ensureRecords(pr, { createTarget: `Vikunja: ${pr.id}` });
+        await st.setServer(pr, OLD);
+      }
+      const p = make(prs);
+      p.store = st;
+      const real = st.setServer;
+      st.setServer = async (/** @type {any} */ pr, /** @type {string} */ url) => {
+        if (pr.id === "a") st.pokeLease(prs[1], { instance: "A:server", until: Date.now() - 1 }); // a's write took longer than b's lease
+        return real(pr, url);
+      };
+      answer(p, "same");
+      assert.equal(await p.saveSettings({ ...p.cfg, baseUrl: NEW }, "newtok"), false);
+      assert.deepEqual([await st.server(prs[1]), await st.lease(prs[1])], [OLD, null]);
+      assert.match(toasts.at(-1).message, /Another window or device runs this pair/);
+    });
+
+    test("a run of this device can neither take nor release the server question's lease (bj6.269)", async () => {
+      const w = await world();
+      answer(w.p, "other");
+      const deps = { store: w.st, instance: w.p.instance, now: Date.now, sleep: async () => {} };
+      /** @type {unknown[]} */ const got = [];
+      const real = w.st.forgetLinks;
+      w.st.forgetLinks = async (/** @type {any[]} */ ...a) => {
+        got.push(await engine.takeLease(w.pr, deps));
+        await engine.releaseLease(w.pr, deps);
+        got.push((await w.st.lease(w.pr))?.instance);
+        return real(...a);
+      };
+      assert.equal(await w.p.saveSettings(draft(w.pr), "newtok"), true);
+      assert.deepEqual(got, [null, "A:server"]);
+    });
+  });
+
+  test("every interruption of the server change leaves automatic sync halted with 0 duplicates; a finished Activate then syncs (bj6.267, bj6.268)", async () => {
+    /** Two lines linked on the old server; the server the address names now holds the same two tasks. @param {string | null} [stored] */
+    const setup = async (stored) => {
+      const w = await world(stored === undefined ? {} : { stored });
+      const u = task({ title: "u" });
+      w.st.pokeMeta(w.st.seed(/** @type {string} */ ((await w.st.roles(w.pr)).target[0]), u), { v: 1, vikunjaId: 6, base: u });
+      const remote = fakeRemote();
+      for (const title of ["t", "u"]) remote.seed(w.pr.projectId, task({ title }));
+      w.p.makeRemote = () => ({ remote, auth: { baseUrl: w.p.cfg.baseUrl, token: TOKEN } });
+      const first = w.p.cfg;
+      /** The automatic sync of the configuration Thymer keeps, after a reload. */
+      const auto = async () => {
+        w.p.cfg = w.saved.at(-1) ?? first;
+        const r = await w.p.autoRun(w.p.cfg.pairs[0], "full");
+        return [r?.halted, (await w.st.list(w.pr)).length, remote.tasks(w.pr.projectId).length];
+      };
+      return { ...w, remote, auto };
+    };
+    const halted = ["server", 2, 2];
+
+    const refused = await setup();
+    answer(refused.p, "other");
+    refused.p.saveConfig = async () => false;
+    assert.equal(await refused.p.saveSettings(draft(refused.pr), "newtok"), false);
+    assert.deepEqual(await refused.auto(), halted, "refused save");
+    refused.p.saveConfig = async (/** @type {any} */ c) => (refused.saved.push(c), true);
+    assert.equal(await refused.p.saveSettings(draft(refused.pr), "newtok"), true);
+    assert.deepEqual(await refused.auto(), halted, "retried save");
+
+    const midway = await setup();
+    answer(midway.p, "other");
+    midway.st.fault({ op: "forgetLine", from: 2, error: "store" });
+    assert.equal(await midway.p.saveSettings(draft(midway.pr), "newtok"), false);
+    midway.st.fault(null);
+    assert.equal(await midway.links(), 1, "stopped midway");
+    assert.deepEqual(await midway.auto(), halted, "forget failing midway, Save");
+
+    const moved = "https://old.example"; // the address was edited outside the settings
+    const midwayActivate = await setup(moved);
+    answer(midwayActivate.p, "other");
+    midwayActivate.st.fault({ op: "forgetLine", from: 2, error: "store" });
+    await midwayActivate.p.activate("a");
+    midwayActivate.st.fault(null);
+    assert.deepEqual(await midwayActivate.auto(), halted, "forget failing midway, Activate pair");
+
+    const cancelled = await setup(moved);
+    cancelled.p.ask = async () => false; // Another server, then the plan is not confirmed
+    await cancelled.p.activate("a");
+    assert.deepEqual(await cancelled.auto(), halted, "cancelled confirmation");
+
+    const failed = await setup(moved);
+    answer(failed.p, "other");
+    failed.remote.fault({ op: "write", from: 2, error: "server" });
+    await failed.p.activate("a");
+    failed.remote.fault(null);
+    assert.equal(await failed.links(), 1, "the apply stopped midway");
+    assert.deepEqual(await failed.auto(), halted, "activation apply failing midway");
+
+    await failed.p.activate("a");
+    assert.deepEqual(await failed.auto(), [undefined, 2, 2], "a finished Activate pair");
+    assert.equal(await failed.links(), 2);
+  });
+
+  test("the plugin asks exactly when run() halts 'server', and also for links with no stored address when the address changes (bj6.243, bj6.254)", async () => {
+    for (const stored of [null, OLD, NEW]) {
+      for (const url of [OLD, NEW]) {
+        const w = await world({ stored });
+        const config = { ...w.p.cfg, baseUrl: url };
+        const r = await sync(w.pr, { store: w.st, remote: fakeRemote(), cache: newCache(), instance: "i", now: Date.now, config, authBaseUrl: url, cancelled: () => false }, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false });
+        const moved = /** @type {any} */ (engine).serverMoved(stored, url);
+        assert.equal(r.halted === "server", moved, `${stored} / ${url}: run`);
+        assert.equal(await w.p.linkedElsewhere(w.pr, url, url), moved, `${stored} / ${url}: plugin`);
+        // The settings know the old address: links stored before the address count as the old one's.
+        const old = url === OLD ? NEW : OLD;
+        assert.equal(await w.p.linkedElsewhere(w.pr, url, old), stored === null || moved, `${stored} / ${old} to ${url}: plugin`);
+      }
+    }
+  });
+});
+
+describe("audit reports only a typed error (bj6.244)", () => {
+  /** @param {unknown} err */
+  async function run(err) {
+    const p = make([pair("a")]);
+    const fail = new Proxy({}, { get: () => async () => { throw err; } });
+    /** @type {{ report?: any, thrown?: unknown }} */ const out = {};
+    p.runCommand = async (/** @type {any} */ _p, /** @type {any} */ body) => {
+      try {
+        out.report = await body({ store: fail, remote: fail, config: p.cfg });
+      } catch (e) {
+        out.thrown = e;
+      }
+      return null;
+    };
+    await p.audit(pair("a"));
+    return out;
+  }
+
+  test("an error whose class is not a string is thrown on", async () => {
+    const err = { class: 7 };
+    assert.equal((await run(err)).thrown, err);
+  });
+
+  test("positive control: a typed error is reported", async () => {
+    const err = { class: "store", message: "boom" };
+    assert.deepEqual((await run(err)).report.errors, [err]);
   });
 });

@@ -9,9 +9,9 @@ import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
 import { MIN_GAP_MS, createRemote, htmlToText, textToHtml } from "../src/vikunja.js";
-import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, normalize } from "../src/engine.js";
+import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, newCache, normalize, sync } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
-import { task } from "./fakes.js";
+import { fakeStore, task, task as taskOf } from "./fakes.js";
 
 /**
  * @typedef {import("../src/engine.js").Task} Task
@@ -1361,6 +1361,185 @@ describe("Vikunja adapter: audit fixes", () => {
       ms = performance.now() - ms;
       assert.ok(ms < LIMIT_MS, `park took ${ms} ms on ${description.slice(0, 16)}...`);
     }
+  });
+});
+
+// ---------------------------------------------------------------- round F
+
+describe("Vikunja adapter: round F", () => {
+  it("bj6.201: update and park given the pair's project write nothing to a task of another project", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const id = s.seed(1, { title: "a", labels: ["x"] });
+    const r = await remote.get(id);
+    s.move(id, 2);
+    s.log.length = 0;
+    eq(await remote.update(id, { title: "b" }, r.task, undefined, 1), "stale");
+    eq(await remote.update(id, {}, r.task, "G1", 1), "stale");
+    await remote.park(id, "deleted", 1);
+    await remote.park(id, null, 1);
+    deep(s.log.map((e) => e.method), ["GET", "GET", "GET", "GET"]);
+    eq(await remote.update(id, { title: "b" }, r.task, undefined, 2), "done");
+    await remote.park(id, "moved", 2);
+    deep(s.labelTitles(id), ["thymer-moved", "x"]);
+  });
+
+  it("bj6.239: remove given the pair's project deletes no task of another project, at the cost of one GET", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const id = s.seed(1, {});
+    s.move(id, 2);
+    s.log.length = 0;
+    eq(await remote.remove(id, 1), "stale");
+    deep(s.log.map((e) => e.method), ["GET"]);
+    assert.ok(s.raw(id), "the other project's task is still there");
+    s.log.length = 0;
+    eq(await remote.remove(id, 2), "done");
+    deep(s.log.map((e) => e.method), ["GET", "DELETE"]);
+    eq(s.raw(id), undefined);
+    eq(await remote.remove(id, 2), "done", "bj6.149: a task already gone is done");
+  });
+
+  it("bj6.207: a page that repeats while the header promises more is an incomplete-listing error", async () => {
+    const task = { id: 1, project_id: 1, title: "t", updated: fmt(1_800_000_000) };
+    const onRequest = (/** @type {Entry} */ e) => (e.method === "GET" && ["/tasks", "/projects", "/labels"].includes(e.path)
+      ? json([e.path === "/tasks" ? task : { id: 1, title: "one" }], 200, { "x-pagination-total-pages": "2" }) : undefined);
+    const { remote } = make(fakeServer({ onRequest }));
+    const incomplete = (/** @type {any} */ e) => e.class === "server" && /incomplete/.test(e.message);
+    await assert.rejects(remote.projects(), incomplete);
+    await assert.rejects(remote.list(1), incomplete);
+    await assert.rejects(remote.create(1, taskOf({ title: "n", labels: ["x"] }), null), incomplete);
+    eq((await remote.list(1, { since: fmt(1_700_000_000) })).needsFull, true); // the engine's full listing then throws
+  });
+
+  it("bj6.208: a list entry that is no object with a numeric id is a typed server error", async () => {
+    for (const bad of [null, 7, "x", [], {}, { id: "7" }]) {
+      const onRequest = (/** @type {Entry} */ e) => (e.method === "GET" && ["/tasks", "/projects", "/labels"].includes(e.path) ? json([bad]) : undefined);
+      const { remote } = make(fakeServer({ onRequest }));
+      const typed = (/** @type {any} */ e) => e.class === "server" && /not a list/.test(e.message);
+      const label = JSON.stringify(bad);
+      await assert.rejects(remote.projects(), typed, `projects ${label}`);
+      await assert.rejects(remote.list(1), typed, `list ${label}`);
+      await assert.rejects(remote.list(1, { since: fmt(1_700_000_000) }), typed, `since ${label}`);
+      await assert.rejects(remote.create(1, taskOf({ title: "n", labels: ["x"] }), null), typed, `labels ${label}`);
+    }
+  });
+
+  it("bj6.238: a label or project row with no title is a typed server error", async () => {
+    for (const bad of [{ id: 1 }, { id: 1, title: null }, { id: 1, title: 7 }]) {
+      const onRequest = (/** @type {Entry} */ e) => (e.method === "GET" && ["/projects", "/labels"].includes(e.path) ? json([bad, { id: 2, title: "b" }]) : undefined);
+      const { remote } = make(fakeServer({ onRequest }));
+      const typed = (/** @type {any} */ e) => e.class === "server" && /not a list/.test(e.message);
+      await assert.rejects(remote.projects(), typed, `projects ${JSON.stringify(bad)}`);
+      await assert.rejects(remote.create(1, taskOf({ title: "n", labels: ["x"] }), null), typed, `labels ${JSON.stringify(bad)}`);
+    }
+  });
+
+  it("bj6.238: a malformed label or parent nested in a task is a typed server error, listed or read alone", async () => {
+    const parents = (/** @type {unknown} */ x) => ({ related_tasks: { parenttask: x } });
+    for (const over of [{ labels: [null] }, { labels: [{ id: 1 }] }, { labels: [{ title: "x" }] }, { labels: "x" }, parents([null]), parents([{}]), parents("x")]) {
+      const bad = { id: 1, project_id: 1, title: "t", updated: fmt(1_800_000_000), ...over };
+      const onRequest = (/** @type {Entry} */ e) => (e.method !== "GET" ? undefined : e.path === "/tasks" ? json([bad]) : e.path === "/tasks/1" ? json(bad) : undefined);
+      const { remote } = make(fakeServer({ onRequest }));
+      const typed = (/** @type {any} */ e) => e.class === "server" && /not a /.test(e.message);
+      const label = JSON.stringify(over);
+      await assert.rejects(remote.list(1), typed, `list ${label}`);
+      await assert.rejects(remote.list(1, { since: fmt(1_700_000_000) }), typed, `since ${label}`);
+      await assert.rejects(remote.get(1), typed, `get ${label}`);
+      await assert.rejects(remote.update(1, { title: "b" }, task({ title: "t" })), typed, `update ${label}`);
+      await assert.rejects(remote.park(1, "moved"), typed, `park ${label}`);
+    }
+  });
+
+  it("bj6.213: remotes that share a pace object start their requests 334 ms apart, overlapping ones too", async () => {
+    const s = fakeServer();
+    let t = 0;
+    /** @type {number[]} */ const at = [];
+    const pace = {};
+    const open = () => createRemote({
+      baseUrl: BASE, token: TOKEN, pace, now: () => t,
+      sleep: (ms) => {
+        const end = t + ms;
+        return new Promise((r) => setTimeout(() => r(void (t = Math.max(t, end))), ms / 100)); // real timers keep the wake order
+      },
+      fetch: /** @type {typeof fetch} */ ((u, i) => (at.push(t), s.fetch(u, i))),
+    });
+    await Promise.all([open().projects(), open().projects(), open().projects()]);
+    deep(at, Array.from({ length: 6 }, (_, i) => i * MIN_GAP_MS)); // 2 pages each: this server sends no page count for /projects
+  });
+});
+
+// ---------------------------------------------------------------- the request budget
+
+describe("G10: request counts match each row of the budget table", () => {
+  /** A linked pair of `n` tasks over the real adapter. `requests` runs one sync on a new remote (one per run, as in the plugin)
+   * and returns the number of `fetch` calls it made. @param {number} n @param {ServerOpts} [o] */
+  async function linked(n, o = {}, /** @type {"flag" | "delete"} */ deleteMode = "flag") {
+    const s = fakeServer({ pageSize: 5, ...o });
+    const store = fakeStore();
+    /** @type {import("../src/engine.js").Pair} */
+    const pair = { id: "p1", collectionGuid: "C1", projectId: 1, deleteMode, prefer: "none", active: true };
+    await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
+    await store.clearRebuild(pair);
+    const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
+    const guids = Array.from({ length: n }, (_, i) => {
+      const t = task({ title: `T${i}`, labels: ["known"] });
+      const guid = store.seed(target, t);
+      const id = s.seed(1, { title: t.title, labels: t.labels, description: `<p>[thymer:${guid}]</p>` });
+      store.pokeMeta(guid, { v: 1, vikunjaId: id, base: t });
+      return guid;
+    });
+    const config = { baseUrl: BASE, intervalMinutes: 5, fullMinutes: 60, pairs: [pair] };
+    const deps = { store, cache: newCache(), instance: "A", now: () => 1_800_000_000_000, sleep: async () => {}, config, authBaseUrl: BASE };
+    /** @param {"full" | "incremental"} kind */
+    const requests = async (kind) => {
+      const { remote, clock } = make(s);
+      const r = await sync(pair, { ...deps, remote }, { mode: "apply", kind, allowInitialMatch: false, confirmBreaker: false });
+      eq(r.halted, undefined);
+      return clock.at.length;
+    };
+    await requests("full");
+    return { s, store, target, guids, requests };
+  }
+
+  it("G10: idle runs, update rows and create rows, counted at fetch", async () => {
+    const { store, target, guids, requests } = await linked(12);
+    eq(await requests("full"), 3); // ceil(12 / 5)
+    eq(await requests("incremental"), 1);
+    const [a = "", b = "", c = "", d = ""] = guids;
+    store.edit(a, { title: "x" });
+    // each write to an assumed task (not listed since the watermark) also reads it once (bj6.38)
+    eq(await requests("incremental"), 1 + 1 + 2); // list + 1 read of the task + 1 update (read, POST)
+    store.edit(b, { labels: ["known", "z"] });
+    eq(await requests("incremental"), 1 + 1 + 1 + 1 + 1 + 1); // list + read of the task + the update's read (labels only: no POST) + label list + 1 new label + bulk labels
+    store.edit(b, { labels: ["known"] });
+    await requests("incremental");
+    store.reparent(c, a);
+    eq(await requests("incremental"), 1 + 1 + 1 + 1); // list + read of the task + the update's read + parent (no old parent)
+    store.reparent(c, b);
+    eq(await requests("incremental"), 1 + 1 + 2); // list + the update's read + remove the old parent + add the new one (c is listed)
+    store.seed(target, task({ title: "new" }));
+    eq(await requests("incremental"), 1 + 1); // list + create
+    store.seed(target, task({ title: "new2", labels: ["known"] }), { parentGuid: d });
+    eq(await requests("incremental"), 1 + 1 + 1 + 1 + 1); // list + create + label list + bulk labels + parent
+    await requests("full");
+    store.resetCounters();
+    eq(await requests("full"), 3); // settled again: ceil(14 / 5) lists, no write
+    eq(store.writes, 0);
+  });
+
+  it("G10: delete row - 1 read + 1 delete, + 1 lookup when the run did not list the task (bj6.259)", async () => {
+    const { s, store, guids, requests } = await linked(12, {}, "delete");
+    store.deleteLine(/** @type {string} */ (guids[0]));
+    s.log.length = 0;
+    eq(await requests("incremental"), 1 + 1 + 1 + 1); // list + lookup + read + delete
+    deep(s.log.map((e) => e.method), ["GET", "GET", "GET", "DELETE"]);
+  });
+
+  it("G10: with no total-pages header (CORS hides it) each listing costs one more, empty, page", async () => {
+    const { requests } = await linked(1, { noHeaders: true });
+    eq(await requests("full"), 1 + 1);
+    eq(await requests("incremental"), 1 + 1);
   });
 });
 

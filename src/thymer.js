@@ -11,7 +11,7 @@
 //  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
 //    `getLineItems(false)` and `parent_guid`, or for one line from `getTreeContext()` (fresh, live 2026-12-13).
 
-import { groupBy, normalize, same, sameTask } from "./engine.js";
+import { FORGETTING, FORGOTTEN, groupBy, normalize, same, sameTask } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").Task} Task
@@ -23,6 +23,7 @@ import { groupBy, normalize, same, sameTask } from "./engine.js";
  * @typedef {import("./engine.js").StoreError} StoreError
  * @typedef {import("./engine.js").LogKind} LogKind
  * @typedef {import("./engine.js").Roles} Roles
+ * @typedef {import("./engine.js").LogRow} LogRow
  * @typedef {"target" | "conflicts" | "tombstones"} Role
  * @typedef {{ data: DataAPI, DateTime: typeof DateTime }} Sdk
  * @typedef {{ role: Role, projectId: number, rebuild: boolean, line: PluginLineItem }} Claim
@@ -34,6 +35,10 @@ const META_KEY = "davdittrich.vikunja-sync";
 const ROLE_KEY = `${META_KEY}.role`;
 const LEASE_KEY = `${META_KEY}.lease`;
 const ENTRY_KEY = `${META_KEY}.entry`;
+/** The Vikunja server (config.baseUrl) the pair's links belong to, on the target claim line beside the lease (bj6.196). */
+const SERVER_KEY = `${META_KEY}.server`;
+/** The side ("local" or "remote") of a conflict choice line, so a reorder keeps its meaning (bj6.203). */
+const CHOICE_KEY = `${META_KEY}.choice`;
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
 const RESERVED = /** @type {const} */ (["deleted", "moved", "duplicate", "unmatched"]);
 const TITLE_TYPES = new Set(["text", "bold", "italic", "code", "link", "linkobj", "ref"]);
@@ -292,10 +297,15 @@ async function scan(data, pair) {
 }
 /** @param {Scanned[]} all @param {Pair} pair @param {Role} role Claims for this pair's project, lowest GUID first. */
 const claims = (all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid));
+/** The server stored on a target claim line, null when none (bj6.196). @param {Claim | null | undefined} claim @returns {string | null} */
+const serverOn = (claim) => {
+  const url = json(claim?.line.props?.[SERVER_KEY]);
+  return typeof url === "string" ? url : null;
+};
 /** @param {Scanned[]} all @param {Pair} pair @returns {Roles} */
 const rolesOf = (all, pair) => {
   const target = claims(all, pair, "target");
-  return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true };
+  return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
 };
 /** The JSON of a role line's claim. The target Activate creates or adopts carries `rebuild` until a clean run (bj6.99). @param {Role} role @param {Pair} pair @param {boolean} rebuild */
 const claimJson = (role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...(rebuild ? { rebuild } : {}) });
@@ -360,19 +370,55 @@ export function createTaskStore(sdk) {
     return claims(all, pair, role)[0];
   }
 
-  /** The lines of each record `create` appends to, read once per run and extended by this run's own creates, so N creates cost one read, not N (bj6.95). `list`, `remove` and an `update` that moves a line or edits its notes drop it: those reshape a tail, and a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, lines: PluginLineItem[] }>} */
+  /** The last child of each parent (null: top level) in each record `create` appends to, read once per run and moved on by this run's own creates, so N creates cost one read and no rescan (bj6.95, bj6.215). `list`, `remove`, `forgetLinks` and an `update` that moves a line or edits its notes drop it: those reshape a tail, and a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, last: Map<string | null, PluginLineItem>, scoped: boolean }>} */
   const tails = new Map();
+  /** @param {PluginRecord} rec @param {PluginLineItem[]} lines in tree order, so the last line seen per parent is its last child */
+  const tailOf = (rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: inScope({ claim: claimOf(lines) }) });
 
+  /** The record GUIDs of each collection, read on first use in a run and again on a miss, so a record added since is no false "outside", and again for each `remove` (bj6.264); `list` drops them (bj6.200). @type {Map<string, Set<string>>} */
+  const members = new Map();
+  /** @param {Pair} pair @param {string} recGuid Is the record in the pair's collection? @param {boolean} [fresh] read again: a record can move to another collection (moveToCollection, bj6.264) */
+  async function inCollection(pair, recGuid, fresh = false) {
+    if (!fresh && members.get(pair.collectionGuid)?.has(recGuid)) return true;
+    const m = new Set((await (await collection(pair)).getAllRecords()).map((r) => r.guid));
+    members.set(pair.collectionGuid, m);
+    return m.has(recGuid);
+  }
+
+  /** The record and last top-level line of each log role `log` appended to this run, so N appends cost one read (bj6.216). Only `log` reads it; `readLog` and `dropLog` read fresh, and `list` and every log deletion drop it. @type {Map<string, { rec: PluginRecord, last: PluginLineItem | null }>} */
+  const logTails = new Map();
+  /** @param {LogKind} kind @returns {Role} */
+  const logRole = (kind) => (kind === "tombstone" ? "tombstones" : "conflicts");
   /** @param {Pair} pair @param {LogKind} kind */
   async function logHolder(pair, kind) {
-    const role = kind === "tombstone" ? "tombstones" : "conflicts";
+    const role = logRole(kind);
     return { role, holder: await claimed(pair, role) };
+  }
+  /** Delete log entries with every line below them, children first; an id not in `lines` is ignored. @param {PluginLineItem[]} lines @param {string[]} ids @param {string} op */
+  async function dropEntries(lines, ids, op) {
+    logTails.clear();
+    const byGuid = new Map(lines.map((l) => [l.guid, l]));
+    const kids = groupBy(lines, (l) => l.parent_guid);
+    for (const id of ids) {
+      const line = byGuid.get(id);
+      if (!line) continue;
+      const seen = new Set([id]);
+      /** @param {string} g @returns {PluginLineItem[]} */
+      const below = (g) => (kids.get(g) ?? []).flatMap((l) => {
+        if (seen.has(l.guid)) throw storeError(op, `parent cycle at line ${l.guid}`); // bj6.112: a cycle must not recurse forever
+        seen.add(l.guid);
+        return [...below(l.guid), l];
+      });
+      for (const l of [...below(id), line]) ok(op, [await l.delete()]);
+    }
   }
 
   const store = /** @satisfies {TaskStore} */ ({
     async list(pair) {
       workspace = null;
       tails.clear();
+      members.clear();
+      logTails.clear();
       /** @type {LocalTask[]} */ const out = [];
       for (const s of await scanPair(pair)) {
         if (!inScope(s)) continue;
@@ -394,72 +440,88 @@ export function createTaskStore(sdk) {
       const line = await located(guid);
       if (!line) return "gone";
       const rec = line.getRecord();
-      if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
+      if (!(await inCollection(pair, rec.guid))) return "elsewhere";
       const claim = claimOf(await rec.getLineItems(false));
       return claim && claim.role !== "target" ? "elsewhere" : "in-scope";
     },
 
     async create(pair, task, meta, parentGuid, recordGuid) {
       let parent = null;
-      let rec;
       let tail;
       if (parentGuid) {
         parent = await fresh("create", parentGuid);
         if (parent.getTaskStatus() === null) throw storeError("create", `parent ${parentGuid} is no task line`);
-        rec = parent.getRecord();
-        tail = tails.get(rec.guid) ?? { rec, lines: await rec.getLineItems(false) };
-        if (!inScope({ claim: claimOf(tail.lines) })) throw storeError("create", `parent ${parentGuid} is in a log record`);
+        const rec = parent.getRecord();
+        if (!(await inCollection(pair, rec.guid))) throw storeError("create", `parent ${parentGuid} is outside the pair's collection`); // bj6.200
+        tail = tails.get(rec.guid) ?? tailOf(rec, await rec.getLineItems(false));
+        if (!tail.scoped) throw storeError("create", `parent ${parentGuid} is in a log record`);
       } else {
         // a restore names its record and may need a scan; every other top-level create reads only the target record, once per run
-        const cached = recordGuid ? undefined : tails.get(known.get(pair.id)?.target[0] ?? "");
-        const home = cached ?? (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : undefined) ?? (await claimed(pair, "target"));
-        if (!home) throw storeError("create", "target record missing");
-        rec = home.rec;
-        tail = { rec, lines: home.lines };
+        tail = recordGuid ? undefined : tails.get(known.get(pair.id)?.target[0] ?? "");
+        if (!tail) {
+          const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : undefined) ?? (await claimed(pair, "target"));
+          if (!home) throw storeError("create", "target record missing");
+          tail = tailOf(home.rec, home.lines);
+        }
       }
+      const { rec, last } = tail;
       tails.set(rec.guid, tail);
-      const lines = tail.lines;
-      const after = lastChild(lines, parent ? parent.guid : null);
-      const line = await createLine(rec, parent, after, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null); // null meta: an unlinked line
+      const under = parent ? parent.guid : null;
+      const line = await createLine(rec, parent, last.get(under) ?? null, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null); // null meta: an unlinked line
       ok("create", [line]);
       const made = /** @type {PluginLineItem} */ (line);
-      lines.push(made);
+      last.set(under, made);
       if (task.done) ok("create", [await made.setTaskStatus("done")]);
       /** @type {PluginLineItem | null} */ let prev = null;
       for (const text of noteTexts(task.description)) {
         prev = await createLine(rec, made, prev, "text", noteSegments(text), null);
         ok("create", [prev]);
-        lines.push(/** @type {PluginLineItem} */ (prev));
+        last.set(made.guid, /** @type {PluginLineItem} */ (prev));
       }
       return made.guid;
     },
 
-    /** @param {Pair} [pair] known: a new parent in another collection is out of scope (bj6.111) */
+    /** @param {Pair} [pair] known: a line or a new parent outside the pair's collection is out of scope (bj6.111, bj6.200) */
     async update(guid, changed, expect, parentGuid, pair) {
       const hit = await data.getLineItem(guid);
-      const line = hit ?? (await lineOf(data, guid));
-      if (!line || line.getTaskStatus() === null) return "stale";
-      const rec = line.getRecord();
-      // One fresh read of the line's own tree, not of its record (bj6.100). A line getLineItem misses (bj6.16) reads its record, as before.
-      /** @type {{ up: string | null, below: PluginLineItem[] }} */
-      const { up, below } = hit
-        ? await line.getTreeContext().then(({ ancestors, descendants }) => ({ up: ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null, below: descendants }))
-        : await rec.getLineItems(false).then((lines) => ({ up: taskAncestor(line, new Map(lines.map((l) => [l.guid, l]))), below: lines }));
-      const kids = below.filter((l) => l.parent_guid === guid);
-      /** @type {{ np: PluginLineItem | PluginRecord, after: PluginLineItem | null } | null} */
-      let move = null;
-      if (parentGuid !== undefined && parentGuid !== up) {
+      const first = hit ?? (await lineOf(data, guid));
+      if (!first || first.getTaskStatus() === null) return "stale";
+      const rec = first.getRecord();
+      if (pair && !(await inCollection(pair, rec.guid))) return "stale"; // bj6.200
+      // The move's lookups come first, so the last reads before the compare are the line's tree and the line itself (bj6.199).
+      /** @type {{ np: PluginLineItem | PluginRecord, room: PluginLineItem[] } | null} */
+      let dest = null;
+      if (parentGuid !== undefined) {
         const np = parentGuid === null ? null : await lineOf(data, parentGuid);
         if (parentGuid !== null && (!np || np.getTaskStatus() === null)) return "stale";
         const home = np ? np.getRecord() : rec;
         const room = await home.getLineItems(false);
         // A log record, or a record outside the pair's collection, is out of scope (bj6.111).
         if (!inScope({ claim: claimOf(room) })) return "stale";
-        if (np && pair && !(await (await collection(pair)).getAllRecords()).some((r) => r.guid === home.guid)) return "stale";
-        move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
+        if (np && pair && !(await inCollection(pair, home.guid))) return "stale";
+        dest = { np: np ?? rec, room };
+      }
+      // One fresh read of the line's own tree, not of its record (bj6.100), then the line itself again: the compare sees
+      // the line as it is now, not the snapshot fetched before these awaits (bj6.199). A line getLineItem misses (bj6.16)
+      // reads its record, as before, and takes the line from that read.
+      /** @type {string | null} */ let up;
+      /** @type {PluginLineItem[]} */ let below;
+      /** @type {PluginLineItem | null | undefined} */ let line;
+      if (hit) {
+        const tree = await hit.getTreeContext();
+        up = tree.ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null;
+        below = tree.descendants;
+        line = await data.getLineItem(guid);
+      } else {
+        below = await rec.getLineItems(false);
+        line = below.find((l) => l.guid === guid);
+        up = line ? taskAncestor(line, new Map(below.map((l) => [l.guid, l]))) : null;
       }
 
-      // Compare and start every setter in one synchronous run (the stale-write window).
+      // From here: compare and start every setter in one synchronous run (the stale-write window). A line gone, no longer a task, or moved to another record since is stale.
+      if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return "stale";
+      const kids = below.filter((l) => l.parent_guid === guid);
+      const move = dest && parentGuid !== up ? { np: dest.np, after: lastChild(dest.room, /** @type {string | null} */ (parentGuid), guid) } : null;
       const parents = parentSet(below);
       const notes = kids.filter((k) => isNote(k, parents));
       const { task: read } = readLine(sdk, line, notes);
@@ -513,11 +575,14 @@ export function createTaskStore(sdk) {
       if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
     },
 
-    async remove(guid) {
+    /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */
+    async remove(guid, pair) {
       tails.clear();
       const line = await fresh("remove", guid);
       const rec = line.getRecord();
+      if (pair && !(await inCollection(pair, rec.guid, true))) return "stale"; // a deletion never trusts this run's cached members
       const lines = await rec.getLineItems(false);
+      if (pair && !inScope({ claim: claimOf(lines) })) return "stale";
       const parents = parentSet(lines);
       const kids = lines.filter((l) => l.parent_guid === guid);
       const above = parentOf(line);
@@ -533,12 +598,13 @@ export function createTaskStore(sdk) {
       // Last look: delete() is refused for a line with children, and must never be tried.
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
       ok("remove", [await line.delete()]);
+      return "done";
     },
 
     async lease(pair) {
       const target = await claimed(pair, "target");
       const l = json(target?.claim?.line.props?.[LEASE_KEY]);
-      return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until } : null;
+      return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until, server: serverOn(target?.claim) } : null;
     },
 
     async setLease(pair, lease) {
@@ -548,19 +614,28 @@ export function createTaskStore(sdk) {
     },
 
     async log(pair, kind, entry) {
-      const { role, holder } = await logHolder(pair, kind);
-      if (!holder) throw storeError("log", `no ${role} record`);
+      const key = `${pair.id}\n${logRole(kind)}`;
       const e = /** @type {any} */ (entry);
       const show = (/** @type {unknown} */ v) => (typeof v === "string" ? v : JSON.stringify(v));
       const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
-      const rec = holder.rec;
-      const line = await createLine(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+      const add = (/** @type {{ rec: PluginRecord, last: PluginLineItem | null }} */ t) => createLine(t.rec, null, t.last, kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+      let tail = logTails.get(key);
+      // The user may have deleted the cached tail line during the run: a failed create rescans once (bj6.263).
+      let line = tail ? await add(tail).catch(() => null) : null;
+      if (!line || !tail) {
+        const { role, holder } = await logHolder(pair, kind);
+        if (!holder) throw storeError("log", `no ${role} record`);
+        tail = { rec: holder.rec, last: lastChild(holder.lines, null) };
+        line = await add(tail);
+      }
+      const rec = tail.rec;
       ok("log", [line]);
       const made = /** @type {PluginLineItem} */ (line);
+      logTails.set(key, { rec, last: made });
       if (kind === "conflict") {
-        const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
+        const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], { [CHOICE_KEY]: "local" });
         ok("log", [local]);
-        ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
+        ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
       }
       return made.guid;
     },
@@ -570,28 +645,63 @@ export function createTaskStore(sdk) {
       if (!holder) return [];
       const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
       const kids = groupBy(holder.lines, (l) => l.parent_guid);
-      return holder.lines.flatMap((l) => {
+      return holder.lines.flatMap(/** @returns {LogRow[]} */ (l) => {
         const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
         if (!e || e.kind !== kind) return [];
-        const [local, remote] = kids.get(l.guid) ?? [];
-        const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
-        return [{ id: l.guid, entry: e.entry, picked }];
+        if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? ticked(l) : null }];
+        // A choice is found by its side (bj6.203); an entry written before the side marks reads by position.
+        const choices = kids.get(l.guid) ?? [];
+        const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== undefined);
+        const choice = (/** @type {"local" | "remote"} */ side) => (sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1]);
+        const local = choice("local");
+        const remote = choice("remote");
+        const picked = ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+        // A choice line that was never written (a failed log) or was deleted leaves the entry incomplete (bj6.204).
+        return [{ id: l.guid, entry: e.entry, picked, ...(local && remote ? {} : { incomplete: true }) }];
       });
     },
 
     async dropLog(pair, kind, id) {
       const { holder } = await logHolder(pair, kind);
-      const line = holder?.lines.find((l) => l.guid === id);
-      if (!holder || !line) return;
-      const kids = groupBy(holder.lines, (l) => l.parent_guid);
-      const seen = new Set([id]);
-      /** @param {string} g @returns {PluginLineItem[]} */
-      const below = (g) => (kids.get(g) ?? []).flatMap((l) => {
-        if (seen.has(l.guid)) throw storeError("dropLog", `parent cycle at line ${l.guid}`); // bj6.112: a cycle must not recurse forever
-        seen.add(l.guid);
-        return [...below(l.guid), l];
-      });
-      for (const l of [...below(id), line]) ok("dropLog", [await l.delete()]);
+      if (holder) await dropEntries(holder.lines, [id], "dropLog");
+    },
+
+    async server(pair) {
+      return serverOn((await claimed(pair, "target"))?.claim);
+    },
+
+    async setServer(pair, url) {
+      const target = await claimed(pair, "target");
+      if (!target?.claim) throw storeError("setServer", "target record missing");
+      ok("setServer", [await target.claim.line.setMetaProperty(SERVER_KEY, url === null ? null : JSON.stringify(url))]);
+    },
+
+    /**
+     * Forget every link of the pair (bj6.196: the new address is another server). No task line goes; a tombstone keeps
+     * its row with Vikunja id 0, so a restore makes a new task. The stored server is FORGETTING first and FORGOTTEN
+     * last: an interruption at any point leaves a marker, and every automatic run stays halted (bj6.267).
+     */
+    async forgetLinks(pair) {
+      tails.clear();
+      const all = await scanPair(pair);
+      const line = claims(all, pair, "target")[0]?.claim?.line;
+      /** @param {string} v */
+      const stamp = async (v) => { if (line) ok("forgetLinks", [await line.setMetaProperty(SERVER_KEY, JSON.stringify(v))]); };
+      await stamp(FORGETTING);
+      for (const s of all.filter(inScope)) {
+        // A restore mark stays: it names a tombstone row, not a Vikunja task, and without it a retry makes a second line (bj6.250).
+        for (const l of s.lines) if (l.props?.[META_KEY] !== undefined && !restoresOf(l.props[META_KEY]).restores) ok("forgetLinks", [await l.setMetaProperty(META_KEY, null)]);
+      }
+      /** @param {PluginLineItem} l */
+      const entryOf = (l) => (parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null);
+      for (const s of claims(all, pair, "tombstones")) {
+        for (const l of s.lines) {
+          const e = entryOf(l);
+          if (e?.kind === "tombstone" && e.entry?.vikunjaId !== 0) ok("forgetLinks", [await l.setMetaProperty(ENTRY_KEY, JSON.stringify({ ...e, entry: { ...e.entry, vikunjaId: 0 } }))]);
+        }
+      }
+      for (const s of claims(all, pair, "conflicts")) await dropEntries(s.lines, s.lines.filter((l) => entryOf(l)?.kind === "conflict").map((l) => l.guid), "forgetLinks");
+      await stamp(FORGOTTEN);
     },
 
     async roles(pair) {

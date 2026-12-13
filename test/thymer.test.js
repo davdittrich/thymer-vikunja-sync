@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { adoptable, createTaskStore } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
-import { newCache, sync } from "../src/engine.js";
+import { FORGOTTEN, newCache, sync } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
 
 /**
@@ -187,6 +187,7 @@ function fakeSdk() {
     reset: () => { calls.length = 0; deletes.length = 0; created.length = 0; },
     /** @param {string} guid */ addCollection(guid) { cols.push({ guid, name: guid }); },
     /** @param {string} guid */ hide(guid) { hidden.add(guid); },
+    /** PluginRecord.moveToCollection (types.d.ts), done by the user. @param {string} rec @param {string} col */ moveRecord(rec, col) { /** @type {any} */ (recs.get(rec)).col = col; },
     /** @param {string} col @param {string} [name] */ addRecord(col, name = "rec") { const g = gid("r"); recs.set(g, { guid: g, name, col, kids: new Map() }); return g; },
     /** @param {string} rec @param {{ type?: string, segments?: any[], status?: string | null, parent?: string | null, props?: Record<string, any> }} [o] */
     addLine(rec, o = {}) {
@@ -306,7 +307,7 @@ describe("Thymer adapter: reading", () => {
     const l = await row(w, g);
     assert.deepEqual(l.task.labels, ["home"]);
     assert.deepEqual(l.reserved, []);
-    await w.store.update(g, { labels: ["new"] }, l.task);
+    await w.store.update(g, { labels: ["new"] }, l.task, undefined, w.pair);
     assert.deepEqual(segs(w, g), [tx("a "), tag("#Thymer-Moved"), tx(" "), tag("#thymer-unmatched"), tx(" "), tag("#new")]);
   });
 
@@ -410,7 +411,7 @@ describe("Thymer adapter: lines the SDK lists but cannot look up, and blank line
     const g = w.t.addLine(w.target, { segments: [tx("A")] });
     w.t.hide(g);
     assert.equal(await w.store.locate(w.pair, g), "in-scope");
-    assert.equal(await w.store.update(g, { title: "B" }, await cur(w, g)), "done");
+    assert.equal(await w.store.update(g, { title: "B" }, await cur(w, g), undefined, w.pair), "done");
     await w.store.park(g, "deleted");
     await w.store.remove(g);
     assert.equal(w.t.raw(g), undefined);
@@ -483,14 +484,14 @@ describe("Thymer adapter: update", () => {
     const w = await world();
     const when = day(2026, 3, 1);
     const g = w.t.addLine(w.target, { segments: [tx("Pay "), seg("bold", "rent"), tx(" "), when, tx(" "), tag("#home"), tag("#vikunja-moved")] });
-    assert.equal(await w.store.update(g, { title: "Pay landlord" }, await cur(w, g)), "done");
+    assert.equal(await w.store.update(g, { title: "Pay landlord" }, await cur(w, g), undefined, w.pair), "done");
     assert.deepEqual(segs(w, g), [tx("Pay landlord "), when, tx(" "), tag("#home"), tag("#vikunja-moved")]);
   });
 
   it("a title change on a line with no title segment puts the title first", async () => {
     const w = await world();
     const g = w.t.addLine(w.target, { segments: [tag("#x")], props: { [META]: JSON.stringify({ v: 1, vikunjaId: 5, base: task({ title: "Old", labels: ["x"] }) }) } }); // linked: a blank unlinked line is not listed (bj6.17)
-    await w.store.update(g, { title: "A" }, await cur(w, g));
+    await w.store.update(g, { title: "A" }, await cur(w, g), undefined, w.pair);
     assert.deepEqual(segs(w, g), [tx("A "), tag("#x")]);
   });
 
@@ -499,7 +500,7 @@ describe("Thymer adapter: update", () => {
     const g = w.t.addLine(w.target, { segments: [tx("A "), seg("bold", "b"), tag("#x")], status: "started" });
     const before = structuredClone(segs(w, g));
     w.t.reset();
-    assert.equal(await w.store.update(g, { description: "n" }, await cur(w, g)), "done");
+    assert.equal(await w.store.update(g, { description: "n" }, await cur(w, g), undefined, w.pair), "done");
     assert.deepEqual(segs(w, g), before);
     assert.deepEqual(writesTo(w, g), []);
     assert.equal(w.t.raw(g).status, "started");
@@ -508,24 +509,24 @@ describe("Thymer adapter: update", () => {
   it("a due date replaces the datetime segment, is appended when none exists, and is removed on null", async () => {
     const w = await world();
     const g = w.t.addLine(w.target, { segments: [tx("A"), tag("#x")] });
-    await w.store.update(g, { due: "2026-04-02" }, await cur(w, g));
+    await w.store.update(g, { due: "2026-04-02" }, await cur(w, g), undefined, w.pair);
     assert.deepEqual(segs(w, g), [tx("A"), tag("#x"), tx(" "), day(2026, 4, 2)]);
     assert.equal((await cur(w, g)).due, "2026-04-02");
-    await w.store.update(g, { due: "2026-05-03" }, await cur(w, g));
+    await w.store.update(g, { due: "2026-05-03" }, await cur(w, g), undefined, w.pair);
     assert.deepEqual(segs(w, g), [tx("A"), tag("#x"), tx(" "), day(2026, 5, 3)]);
-    await w.store.update(g, { due: null }, await cur(w, g));
+    await w.store.update(g, { due: null }, await cur(w, g), undefined, w.pair);
     assert.deepEqual(segs(w, g), [tx("A"), tag("#x")]);
   });
 
   it("start and due together are written as a range, with a time as local time", async () => {
     const w = await world();
     const g = w.t.addLine(w.target, { segments: [tx("A")] });
-    await w.store.update(g, { start: "2026-03-01", due: "2026-03-05" }, await cur(w, g));
+    await w.store.update(g, { start: "2026-03-01", due: "2026-03-05" }, await cur(w, g), undefined, w.pair);
     const t = await cur(w, g);
     assert.equal(t.start, "2026-03-01");
     assert.equal(t.due, "2026-03-05");
     const iso = new Date(2026, 5, 7, 8, 9, 10).toISOString().replace(".000Z", "Z");
-    await w.store.update(g, { start: null, due: iso }, t);
+    await w.store.update(g, { start: null, due: iso }, t, undefined, w.pair);
     const u = await cur(w, g);
     assert.equal(u.due, iso);
     assert.equal(u.start, null);
@@ -534,7 +535,7 @@ describe("Thymer adapter: update", () => {
   it("labels: removed tags go, new tags are appended, reserved tags stay", async () => {
     const w = await world();
     const g = w.t.addLine(w.target, { segments: [tx("A"), tx(" "), tag("#old"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate")] });
-    await w.store.update(g, { labels: ["keep", "new"] }, await cur(w, g));
+    await w.store.update(g, { labels: ["keep", "new"] }, await cur(w, g), undefined, w.pair);
     assert.deepEqual(segs(w, g), [tx("A"), tx(" "), tag("#keep"), tag("#vikunja-moved"), tag("#vikunja-duplicate"), tx(" "), tag("#new")]);
     const l = await row(w, g);
     assert.deepEqual(l.task.labels, ["keep", "new"]);
@@ -544,20 +545,20 @@ describe("Thymer adapter: update", () => {
   it("status: done sets done; not done sets none; another local status is kept", async () => {
     const w = await world();
     const a = w.t.addLine(w.target);
-    await w.store.update(a, { done: true }, await cur(w, a));
+    await w.store.update(a, { done: true }, await cur(w, a), undefined, w.pair);
     assert.equal(w.t.raw(a).status, "done");
-    await w.store.update(a, { done: false }, await cur(w, a));
+    await w.store.update(a, { done: false }, await cur(w, a), undefined, w.pair);
     assert.equal(w.t.raw(a).status, "none");
     const b = w.t.addLine(w.target, { status: "canceled" });
-    await w.store.update(b, { done: false }, await cur(w, b));
+    await w.store.update(b, { done: false }, await cur(w, b), undefined, w.pair);
     assert.equal(w.t.raw(b).status, "none");
     const c = w.t.addLine(w.target, { status: "started" });
     w.t.reset();
-    assert.equal(await w.store.update(c, { done: false }, await cur(w, c)), "done");
+    assert.equal(await w.store.update(c, { done: false }, await cur(w, c), undefined, w.pair), "done");
     assert.equal(w.t.raw(c).status, "started");
     assert.ok(!writesTo(w, c).includes("setTaskStatus"));
     const d = w.t.addLine(w.target, { status: "important" });
-    await w.store.update(d, { done: true }, await cur(w, d));
+    await w.store.update(d, { done: true }, await cur(w, d), undefined, w.pair);
     assert.equal(w.t.raw(d).status, "done");
   });
 
@@ -569,16 +570,16 @@ describe("Thymer adapter: update", () => {
     const sub = w.t.addLine(w.target, { parent: g, segments: [tx("sub task")] });
     const img = w.t.addLine(w.target, { type: "image", parent: g, segments: [] });
     w.t.reset();
-    assert.equal(await w.store.update(g, { description: "one\nTWO\nthree" }, await cur(w, g)), "done");
+    assert.equal(await w.store.update(g, { description: "one\nTWO\nthree" }, await cur(w, g), undefined, w.pair), "done");
     assert.deepEqual(writesTo(w, n1), [], "an unchanged line is not written");
     assert.deepEqual(segs(w, n2), [tx("TWO")]);
     assert.equal((await cur(w, g)).description, "one\nTWO\nthree");
     const kids = w.t.kids(w.target, g);
     assert.ok(kids.includes(sub) && kids.includes(img));
     assert.equal(kids.length, 5);
-    await w.store.update(g, { description: "one" }, await cur(w, g));
+    await w.store.update(g, { description: "one" }, await cur(w, g), undefined, w.pair);
     assert.equal((await cur(w, g)).description, "one");
-    await w.store.update(g, { description: "" }, await cur(w, g));
+    await w.store.update(g, { description: "" }, await cur(w, g), undefined, w.pair);
     assert.equal((await cur(w, g)).description, "");
     assert.deepEqual(w.t.kids(w.target, g), [sub, img]);
     assert.deepEqual(w.t.deletes.filter((d) => d.hadChildren), []);
@@ -590,14 +591,14 @@ describe("Thymer adapter: update", () => {
     const first = w.t.addLine(w.target, { parent: p });
     const g = w.t.addLine(w.target);
     const last = w.t.addLine(w.target);
-    assert.equal(await w.store.update(g, {}, await cur(w, g), p), "done");
+    assert.equal(await w.store.update(g, {}, await cur(w, g), p, w.pair), "done");
     assert.deepEqual(w.t.kids(w.target, p), [first, g]);
     assert.equal((await row(w, g)).parentGuid, p);
-    assert.equal(await w.store.update(g, {}, await cur(w, g), null), "done");
+    assert.equal(await w.store.update(g, {}, await cur(w, g), null, w.pair), "done");
     assert.deepEqual(w.top(), [p, last, g]);
     assert.equal((await row(w, g)).parentGuid, null);
     w.t.reset();
-    await w.store.update(g, { title: "x" }, await cur(w, g));
+    await w.store.update(g, { title: "x" }, await cur(w, g), undefined, w.pair);
     assert.ok(!writesTo(w, g).includes("move"), "no parent argument, no move");
   });
 
@@ -608,13 +609,13 @@ describe("Thymer adapter: update", () => {
     const expect = await cur(w, c);
     w.t.raw(p).status = null;
     w.t.reset();
-    assert.equal(await w.store.update(c, {}, expect, p), "stale");
+    assert.equal(await w.store.update(c, {}, expect, p, w.pair), "stale");
     assert.equal((await row(w, c)).parentGuid, null);
     assert.ok(!writesTo(w, c).includes("move"));
     // history entries are text lines; conflict and tombstone entries are task lines, so the status check does not see them
     const id = await w.store.log(w.pair, "history", { guid: "g1", vikunjaId: 3, field: "title", local: "a", remote: "b" });
     w.t.reset();
-    assert.equal(await w.store.update(c, {}, expect, id), "stale");
+    assert.equal(await w.store.update(c, {}, expect, id, w.pair), "stale");
     assert.ok(!writesTo(w, c).includes("move"));
   });
 
@@ -626,7 +627,7 @@ describe("Thymer adapter: update", () => {
     const entry = await w.store.log(w.pair, "conflict", { guid: "g1", vikunjaId: 3, field: "title", local: "a", remote: "b" });
     const away = w.t.addLine(w.t.addRecord("C2"));
     w.t.reset();
-    assert.equal(await w.store.update(c, {}, expect, entry), "stale");
+    assert.equal(await w.store.update(c, {}, expect, entry, w.pair), "stale");
     assert.equal(await w.store.update(c, {}, expect, away, w.pair), "stale");
     assert.ok(!writesTo(w, c).includes("move"));
     assert.deepEqual(w.top(), [c]);
@@ -643,12 +644,12 @@ describe("Thymer adapter: update", () => {
     const seen = await cur(w, g);
     w.t.raw(n).segments = [tx("user edit")];
     w.t.reset();
-    assert.equal(await w.store.update(g, { description: "engine" }, seen), "stale");
+    assert.equal(await w.store.update(g, { description: "engine" }, seen, undefined, w.pair), "stale");
     assert.deepEqual(w.t.calls, []);
     assert.deepEqual(segs(w, n), [tx("user edit")]);
     const seen2 = await cur(w, g);
     const added = w.t.addLine(w.target, { type: "text", parent: g, segments: [tx("two")] });
-    assert.equal(await w.store.update(g, { description: "engine" }, seen2), "stale");
+    assert.equal(await w.store.update(g, { description: "engine" }, seen2, undefined, w.pair), "stale");
     assert.deepEqual(w.t.calls, []);
     assert.deepEqual(w.t.kids(w.target, g), [n, added]);
   });
@@ -666,7 +667,7 @@ describe("Thymer adapter: update", () => {
       const seen = new Map((await w.store.list(w.pair)).map((l) => [l.guid, l.task]));
       w.t.reads.getLineItems = 0;
       w.t.reads.lineSnapshots = 0;
-      for (const g of gs) assert.equal(await w.store.update(g, { title: `U${g}` }, /** @type {Task} */ (seen.get(g))), "done");
+      for (const g of gs) assert.equal(await w.store.update(g, { title: `U${g}` }, /** @type {Task} */ (seen.get(g)), undefined, w.pair), "done");
       return { snaps: w.t.reads.lineSnapshots, calls: w.t.reads.getLineItems };
     };
     const a = await run(250);
@@ -681,15 +682,15 @@ describe("Thymer adapter: update", () => {
     const seen = await cur(w, g);
     w.t.raw(g).segments = [tx("A edited")];
     w.t.reset();
-    assert.equal(await w.store.update(g, { title: "B" }, seen), "stale");
+    assert.equal(await w.store.update(g, { title: "B" }, seen, undefined, w.pair), "stale");
     assert.deepEqual(w.t.calls, []);
-    assert.equal(await w.store.update("nope", { title: "B" }, seen), "stale");
+    assert.equal(await w.store.update("nope", { title: "B" }, seen, undefined, w.pair), "stale");
     const plain = w.t.addLine(w.target, { type: "text" });
-    assert.equal(await w.store.update(plain, { title: "B" }, seen), "stale");
+    assert.equal(await w.store.update(plain, { title: "B" }, seen, undefined, w.pair), "stale");
     const d = w.t.addLine(w.target, { segments: [tx("D")], status: "done" });
     const dSeen = await cur(w, d);
     w.t.raw(d).status = "none";
-    assert.equal(await w.store.update(d, { title: "E" }, dSeen), "stale");
+    assert.equal(await w.store.update(d, { title: "E" }, dSeen, undefined, w.pair), "stale");
   });
 
   it("a null or false setter result is a StoreError", async () => {
@@ -709,7 +710,7 @@ describe("Thymer adapter: update", () => {
       const line = op === "move" ? kid : g;
       const seen = await cur(w, line);
       w.t.inject(op, value);
-      await assert.rejects(w.store.update(line, changed, seen, parent), (/** @type {any} */ e) => isStore(e) && e.op === "update", op);
+      await assert.rejects(w.store.update(line, changed, seen, parent, w.pair), (/** @type {any} */ e) => isStore(e) && e.op === "update", op);
     }
   });
 
@@ -718,7 +719,7 @@ describe("Thymer adapter: update", () => {
     const g = w.t.addLine(w.target, { segments: [tx("A")] });
     const seen = await cur(w, g);
     w.t.inject("setSegments", new Error("boom"));
-    await assert.rejects(w.store.update(g, { title: "B" }, seen), (/** @type {any} */ e) => isStore(e) && /boom/.test(e.message));
+    await assert.rejects(w.store.update(g, { title: "B" }, seen, undefined, w.pair), (/** @type {any} */ e) => isStore(e) && /boom/.test(e.message));
   });
 });
 
@@ -1028,12 +1029,12 @@ describe("Thymer adapter: records, locate, lease", () => {
     const w = await world();
     assert.equal(await w.store.lease(w.pair), null);
     await w.store.setLease(w.pair, { instance: "A", until: 5 });
-    assert.deepEqual(await w.store.lease(w.pair), { instance: "A", until: 5 });
+    assert.deepEqual(await w.store.lease(w.pair), { instance: "A", until: 5, server: null });
     const held = w.t.kids(w.target).map((g) => w.t.raw(g)).filter((r) => r.props[LEASE]);
     assert.equal(held.length, 1);
     assert.ok(held[0]?.props[ROLE]);
     await w.store.setLease(w.pair, { instance: "B", until: 9 });
-    assert.deepEqual(await w.store.lease(w.pair), { instance: "B", until: 9 });
+    assert.deepEqual(await w.store.lease(w.pair), { instance: "B", until: 9, server: null });
     held[0].props[LEASE] = "{nope";
     assert.equal(await w.store.lease(w.pair), null);
     await w.store.setLease(w.pair, null);
@@ -1163,12 +1164,12 @@ describe("Thymer adapter: logs", () => {
 });
 
 /** The engine over this adapter and the fake Vikunja: full apply runs. @param {World} w */
-function engine(w) {
+function engine(w, baseUrl = "https://v.example") {
   const remote = fakeRemote();
   const box = { t: 1_800_000_000_000 };
-  const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [w.pair] };
+  const config = { baseUrl, intervalMinutes: 5, fullMinutes: 60, pairs: [w.pair] };
   /** @type {import("../src/engine.js").Deps} */
-  const deps = { store: w.store, remote, cache: newCache(), instance: "A", now: () => box.t, config, authBaseUrl: "https://v.example", sleep: async (ms) => { box.t += ms; } };
+  const deps = { store: w.store, remote, cache: newCache(), instance: "A", now: () => box.t, config, authBaseUrl: baseUrl, sleep: async (ms) => { box.t += ms; } };
   /** @param {Partial<import("../src/engine.js").Opts>} [o] */
   const go = (o = {}) => {
     remote.newRun();
@@ -1232,7 +1233,7 @@ describe("Thymer adapter under the engine", () => {
     const c = await w.store.create(w.pair, task({ title: "C" }), m(), null);
     assert.deepEqual(w.t.kids(w.target).slice(1), [a, c]);
     const d = await w.store.create(w.pair, task({ title: "D" }), m(), null);
-    assert.equal(await w.store.update(d, {}, task({ title: "D" }), a), "done");
+    assert.equal(await w.store.update(d, {}, task({ title: "D" }), a, w.pair), "done");
     const e = await w.store.create(w.pair, task({ title: "E" }), m(), a);
     assert.deepEqual(w.t.kids(w.target, a), [d, e]);
   });
@@ -1284,6 +1285,285 @@ describe("Thymer adapter under the engine", () => {
     await e.go();
     assert.equal(e.remote.row(id)?.task.start, "2026-03-04");
     assert.equal(e.remote.row(id)?.task.due, "2026-03-09");
+  });
+});
+
+describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)", () => {
+  const conflict = { guid: "g1", vikunjaId: 3, field: /** @type {const} */ ("title"), local: "mine", remote: "theirs" };
+  const tomb = { guid: "g2", vikunjaId: 4, side: /** @type {const} */ ("thymer"), recordGuid: "r1", at: 7, reason: /** @type {const} */ ("deleted"), survivor: task({ title: "S" }), base: null, mode: /** @type {const} */ ("flag") };
+  const SERVER = "davdittrich.vikunja-sync.server";
+  const CHOICE = "davdittrich.vikunja-sync.choice";
+  /** The predicate calls of every Array.prototype.filter while fn runs. @param {() => Promise<void>} fn */
+  const filterVisits = async (fn) => {
+    const real = Array.prototype.filter;
+    let calls = 0;
+    /** @this {any} @param {any} f @param {any} thisArg */
+    function counted(f, thisArg) {
+      return real.call(this, (/** @type {any[]} */ ...a) => (calls++, f.apply(thisArg, a)));
+    }
+    Array.prototype.filter = /** @type {any} */ (counted);
+    try {
+      await fn();
+    } finally {
+      Array.prototype.filter = real;
+    }
+    return calls;
+  };
+  /** @param {World} w @param {string} guid @returns {Promise<any>} */
+  const view = async (w, guid) => w.t.data.getLineItem(guid);
+
+  it("bj6.199: an edit or a removal while update awaits the tree read is seen: stale, nothing written", async () => {
+    for (const act of ["edit", "hide"]) {
+      const w = await world();
+      const g = w.t.addLine(w.target, { segments: [tx("A")] });
+      const seen = await cur(w, g);
+      const data = /** @type {any} */ (w.t.data);
+      const get = data.getLineItem;
+      let armed = true;
+      data.getLineItem = async (/** @type {string} */ id) => {
+        const v = await get(id);
+        if (!v || id !== g || !armed) return v;
+        armed = false;
+        const tree = v.getTreeContext;
+        v.getTreeContext = async () => {
+          if (act === "edit") w.t.raw(g).segments = [tx("A edited")];
+          else w.t.hide(g);
+          return tree();
+        };
+        return v;
+      };
+      w.t.reset();
+      assert.equal(await w.store.update(g, { title: "B" }, seen, undefined, w.pair), "stale", act);
+      assert.deepEqual(w.t.calls, [], act);
+      assert.deepEqual(segs(w, g), [tx(act === "edit" ? "A edited" : "A")], act);
+    }
+  });
+
+  it("bj6.199: for a line getLineItem misses, an edit while update reads the record is seen: stale", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const seen = await cur(w, g);
+    w.t.hide(g);
+    const rec = /** @type {any} */ (w.t.data.getRecord(w.target));
+    const read = rec.getLineItems;
+    let n = 0;
+    rec.getLineItems = async (/** @type {boolean} */ f) => {
+      if (++n >= 2) w.t.raw(g).segments = [tx("A edited")]; // the first read is the miss's workspace scan
+      return read(f);
+    };
+    w.t.reset();
+    assert.equal(await w.store.update(g, { title: "B" }, seen, undefined, w.pair), "stale");
+    assert.deepEqual(w.t.calls, []);
+    assert.deepEqual(segs(w, g), [tx("A edited")]);
+  });
+
+  it("bj6.200: a line moved to another collection is stale for update; create under a parent there is a StoreError; nothing is written", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const seen = await cur(w, g);
+    const away = w.t.addRecord("C2");
+    await (await view(w, g)).move(w.t.data.getRecord(away), null);
+    const p = w.t.addLine(away);
+    w.t.reset();
+    assert.equal(await w.store.update(g, { title: "B" }, seen, undefined, w.pair), "stale");
+    await assert.rejects(w.store.create(w.pair, task({ title: "C" }), { v: 1, vikunjaId: 9, base: task() }, p), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+    assert.deepEqual(w.t.calls, []);
+    assert.deepEqual(segs(w, g), [tx("A")]);
+    assert.deepEqual(w.t.kids(away, p), []);
+  });
+
+  it("bj6.200: the collection's records are read once per run for every update, create and locate", async () => {
+    const w = await world();
+    const p = w.t.addLine(w.target);
+    const gs = Array.from({ length: 10 }, (_, i) => w.t.addLine(w.target, { segments: [tx(`T${i}`)] }));
+    const seen = new Map((await w.store.list(w.pair)).map((l) => [l.guid, l.task]));
+    w.t.reads.getAllRecords = 0;
+    for (const g of gs) {
+      assert.equal(await w.store.update(g, { title: `U${g}` }, /** @type {Task} */ (seen.get(g)), undefined, w.pair), "done");
+      await w.store.create(w.pair, task({ title: `c${g}` }), { v: 1, vikunjaId: 1, base: task() }, p);
+      assert.equal(await w.store.locate(w.pair, g), "in-scope");
+    }
+    assert.equal(w.t.reads.getAllRecords, 1);
+  });
+
+  it("bj6.241: remove of a line moved to another collection or into a log record is stale: nothing is moved or deleted; in place it is done", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target, { segments: [tx("A")] });
+    const c = w.t.addLine(w.target, { parent: g });
+    const away = w.t.addRecord("C2");
+    await (await view(w, g)).move(w.t.data.getRecord(away), null);
+    const h = w.t.addLine(w.target, { segments: [tx("B")] });
+    await (await view(w, h)).move(w.t.data.getRecord(w.tombstones), null);
+    w.t.reset();
+    assert.equal(await w.store.remove(g, w.pair), "stale");
+    assert.equal(await w.store.remove(h, w.pair), "stale");
+    assert.deepEqual(w.t.calls, []);
+    assert.deepEqual(w.t.deletes, []);
+    assert.equal(w.t.raw(c).parent, g);
+    const k = w.t.addLine(w.target);
+    assert.equal(await w.store.remove(k, w.pair), "done");
+    assert.equal(w.t.raw(k), undefined);
+  });
+
+  it("bj6.264: remove of a line whose record moved to another collection after this run read the collection is stale", async () => {
+    const w = await world();
+    const rec = w.t.addRecord("C1");
+    const g = w.t.addLine(rec, { segments: [tx("A")] });
+    assert.equal(await w.store.locate(w.pair, g), "in-scope"); // the run has read the collection's records
+    w.t.moveRecord(rec, "C2");
+    w.t.reset();
+    assert.equal(await w.store.remove(g, w.pair), "stale");
+    assert.deepEqual(w.t.deletes, []);
+    assert.ok(w.t.raw(g));
+  });
+
+  it("bj6.203: a choice moved above the other keeps its side: ticking Vikunja reads remote; unmarked old entries read by position", async () => {
+    const w = await world();
+    const id = await w.store.log(w.pair, "conflict", conflict);
+    const [local, remote] = w.t.kids(w.conflicts, id);
+    await (await view(w, /** @type {string} */ (remote))).move(await view(w, id), null);
+    assert.deepEqual(w.t.kids(w.conflicts, id), [remote, local]);
+    w.t.raw(/** @type {string} */ (remote)).status = "done";
+    assert.equal((await w.store.readLog(w.pair, "conflict"))[0]?.picked, "remote");
+    for (const k of w.t.kids(w.conflicts, id)) delete w.t.raw(k).props[CHOICE];
+    assert.equal((await w.store.readLog(w.pair, "conflict"))[0]?.picked, "local", "no side marks: the first choice is local");
+  });
+
+  it("bj6.204: a conflict entry with a choice missing reads as incomplete; a whole one does not", async () => {
+    const w = await world();
+    const id = await w.store.log(w.pair, "conflict", conflict);
+    const whole = await w.store.log(w.pair, "conflict", conflict);
+    const [, remote] = w.t.kids(w.conflicts, id);
+    assert.equal(await (await view(w, /** @type {string} */ (remote))).delete(), true);
+    const rows = await w.store.readLog(w.pair, "conflict");
+    assert.deepEqual(rows.map((r) => [r.id, r.incomplete === true]), [[id, true], [whole, false]]);
+    assert.equal(rows[0]?.picked, null);
+  });
+
+  it("bj6.215: creates find the last sibling without rescanning the record: filter visits grow linearly", async (/** @type {any} */ t) => {
+    /** @param {number} n */
+    const run = async (n) => {
+      const w = await world();
+      await w.store.list(w.pair);
+      /** @type {string[]} */ const made = [];
+      const visits = await filterVisits(async () => {
+        for (let i = 0; i < n; i++) made.push(await w.store.create(w.pair, task({ title: `T${i}` }), { v: 1, vikunjaId: i + 1, base: task() }, null));
+      });
+      assert.deepEqual(w.t.kids(w.target).slice(1), made);
+      return visits;
+    };
+    const a = await run(250);
+    const b = await run(500);
+    t.diagnostic(`filter visits: 250 creates ${a}, 500 creates ${b}`);
+    assert.ok(b / a <= 2.5 && a <= 20 * 250, `filter visits ${a} -> ${b}`);
+  });
+
+  it("bj6.216: log appends do not reread the growing history: snapshots grow linearly, readLog still reads fresh", async (/** @type {any} */ t) => {
+    /** @param {number} n */
+    const run = async (n) => {
+      const w = await world();
+      await w.store.list(w.pair);
+      w.t.reads.lineSnapshots = 0;
+      w.t.reads.getLineItems = 0;
+      for (let i = 0; i < n; i++) await w.store.log(w.pair, "history", conflict);
+      const out = { snaps: w.t.reads.lineSnapshots, calls: w.t.reads.getLineItems };
+      assert.equal((await w.store.readLog(w.pair, "history")).length, n);
+      return out;
+    };
+    const a = await run(250);
+    const b = await run(500);
+    t.diagnostic(`log appends: 250 -> ${a.snaps} snapshots / ${a.calls} reads, 500 -> ${b.snaps} snapshots / ${b.calls} reads`);
+    assert.ok(b.snaps / a.snaps <= 2.5 && a.calls <= 3, `snapshots ${a.snaps} -> ${b.snaps}, reads ${a.calls}`);
+  });
+
+  it("bj6.216: an append after a dropLog of the last entry follows the lines that are left", async () => {
+    const w = await world();
+    const a = await w.store.log(w.pair, "history", conflict);
+    const b = await w.store.log(w.pair, "history", conflict);
+    await w.store.dropLog(w.pair, "history", b);
+    const c = await w.store.log(w.pair, "history", conflict);
+    assert.deepEqual(w.t.kids(w.conflicts).slice(1), [a, c]);
+  });
+
+  it("bj6.263: the user deleted the cached tail line during the run: a create that fails on it rescans once and appends after the lines left", async () => {
+    const w = await world();
+    const a = await w.store.log(w.pair, "history", conflict);
+    const b = await w.store.log(w.pair, "history", conflict);
+    await (await w.t.data.getLineItem(b)).delete(); // the user, not the store: the cached tail stays
+    const rec = w.t.data.getRecord(w.conflicts);
+    const create = rec.createLineItem;
+    // Whether Thymer refuses a deleted after-item is unknown: this fake rejects it.
+    rec.createLineItem = async (/** @type {any} */ parent, /** @type {any} */ after, /** @type {any[]} */ ...rest) => {
+      if (after && !w.t.raw(after.guid)) throw new Error("after item is deleted");
+      return create(parent, after, ...rest);
+    };
+    w.t.reads.getLineItems = 0;
+    const c = await w.store.log(w.pair, "history", conflict);
+    assert.deepEqual(w.t.kids(w.conflicts).slice(1), [a, c]);
+    assert.equal(w.t.reads.getLineItems, 1, "one rescan");
+    const d = await w.store.log(w.pair, "history", conflict);
+    assert.deepEqual([w.t.kids(w.conflicts).slice(1), w.t.reads.getLineItems], [[a, c, d], 1], "the new tail is cached again");
+  });
+
+  it("bj6.196: the server lives on the target's claim line under its own key, survives clearRebuild, and is null without a target", async () => {
+    const w = await world();
+    assert.equal(await w.store.server(w.pair), null);
+    await w.store.setServer(w.pair, "https://v.example/api/v1");
+    assert.equal(await w.store.server(w.pair), "https://v.example/api/v1");
+    const claimLine = /** @type {string} */ (w.t.kids(w.target)[0]);
+    assert.equal(JSON.parse(w.t.raw(claimLine).props[SERVER]), "https://v.example/api/v1");
+    assert.ok(!w.t.raw(claimLine).props[ROLE].includes("v.example"), "never inside the role JSON");
+    await w.store.clearRebuild(w.pair);
+    assert.equal(await w.store.server(w.pair), "https://v.example/api/v1");
+    await w.store.setServer(w.pair, null);
+    assert.equal(await w.store.server(w.pair), null);
+    const bare = await world({ noTarget: true });
+    assert.equal(await bare.store.server(bare.pair), null);
+    await assert.rejects(bare.store.setServer(bare.pair, "https://x"), (/** @type {any} */ e) => isStore(e) && e.op === "setServer");
+  });
+
+  it("bj6.196: forgetLinks clears the pair's sync meta, zeroes tombstone ids, drops conflicts, keeps tasks and history, then stores FORGOTTEN (bj6.267)", async () => {
+    const w = await world();
+    const m = (/** @type {number} */ id) => ({ v: 1, vikunjaId: id, base: task() });
+    const a = await w.store.create(w.pair, task({ title: "A" }), m(1), null);
+    const other = w.t.addRecord("C1");
+    const b = w.t.addLine(other, { props: { [META]: JSON.stringify(m(2)) } });
+    const r = await w.store.create(w.pair, task({ title: "R" }), { v: 1, restores: "x" }, null);
+    const away = w.t.addLine(w.t.addRecord("C2"), { props: { [META]: JSON.stringify(m(3)) } });
+    const stone = await w.store.log(w.pair, "tombstone", tomb);
+    w.t.raw(stone).status = "done";
+    await w.store.log(w.pair, "conflict", conflict);
+    const hist = await w.store.log(w.pair, "history", conflict);
+    await w.store.setServer(w.pair, "https://old/api/v1");
+    await w.store.forgetLinks(w.pair);
+    const rows = await w.store.list(w.pair);
+    assert.deepEqual(rows.map((l) => l.guid).sort(), [a, b, r].sort());
+    assert.deepEqual([a, b, r].map((g) => rows.find((l) => l.guid === g)).map((l) => [l?.meta, l?.restores]), [[null, undefined], [null, undefined], [null, "x"]], "a restore mark stays (bj6.250)");
+    assert.equal(JSON.parse(w.t.raw(away).props[META]).vikunjaId, 3, "another collection is not the pair's");
+    assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), [{ id: stone, entry: { ...tomb, vikunjaId: 0 }, picked: true }]);
+    assert.deepEqual(await w.store.readLog(w.pair, "conflict"), []);
+    assert.deepEqual((await w.store.readLog(w.pair, "history")).map((x) => x.id), [hist]);
+    assert.deepEqual(w.t.deletes.filter((d) => d.hadChildren), []);
+    assert.equal(await w.store.server(w.pair), FORGOTTEN);
+  });
+
+  it("bj6.242: a forgetLinks that stops midway leaves a server value that halts run() with no write, at the old and the new address", async () => {
+    const [before, after] = ["https://old.example", "https://new.example"];
+    for (const configured of [before, after]) {
+      const w = await world();
+      await w.store.create(w.pair, task({ title: "A" }), { v: 1, vikunjaId: 1, base: task() }, null);
+      await w.store.log(w.pair, "conflict", conflict);
+      await w.store.setServer(w.pair, before);
+      w.t.inject("delete", false); // the conflict drop fails, after the line links went
+      await assert.rejects(w.store.forgetLinks(w.pair), (/** @type {any} */ e) => isStore(e) && e.op === "forgetLinks");
+      assert.equal((await w.store.list(w.pair))[0]?.meta, null, "stopped midway: the link is gone");
+      w.t.inject("delete", undefined);
+      w.t.reset();
+      const e = engine(w, configured);
+      const r = await e.go();
+      assert.equal(r.halted, "server", configured);
+      assert.deepEqual([w.t.calls, e.remote.writes], [[], 0], configured);
+    }
   });
 });
 

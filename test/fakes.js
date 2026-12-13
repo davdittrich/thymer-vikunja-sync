@@ -17,7 +17,7 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
-import { FIELDS, sameTask } from "../src/engine.js";
+import { FIELDS, FORGETTING, FORGOTTEN, sameTask } from "../src/engine.js";
 import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -134,8 +134,8 @@ const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
  *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean }} Line
  * @typedef {{ guid: string, collectionGuid: string, role: string | null, title: string,
- *   lease: { instance: string, until: number } | null,
- *   entries: Array<{ id: string, kind: string, entry: any, picked: any }>, rebuild?: boolean }} Rec
+ *   lease: { instance: string, until: number } | null, server?: string | null,
+ *   entries: Array<{ id: string, kind: string, entry: any, picked: any, incomplete?: true }>, rebuild?: boolean }} Rec
  */
 
 export function fakeStore() {
@@ -155,6 +155,7 @@ export function fakeStore() {
     conflicts: roleRecords(pair, "conflicts").map((r) => r.guid),
     tombstones: roleRecords(pair, "tombstones").map((r) => r.guid),
     rebuild: roleRecords(pair, "target")[0]?.rebuild === true,
+    server: roleRecords(pair, "target")[0]?.server ?? null,
   });
   /** @param {Line} l @param {Pair} pair */
   const inScope = (l, pair) => {
@@ -227,19 +228,21 @@ export function fakeStore() {
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
     },
-    async remove(guid) {
+    async remove(guid, pair) {
       const mode = await hooks.enter("remove", true);
       const l = lines.get(guid);
       if (!l) throw storeError("remove", `no line ${guid}`);
+      if (pair && !inScope(l, pair)) return "stale"; // moved out of the pair's scope: not its to delete (bj6.241)
       for (const c of lines.values()) if (c.parentGuid === guid) c.parentGuid = l.parentGuid;
       lines.delete(guid);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
+      return "done";
     },
     async lease(pair) {
       await hooks.enter("lease", false);
       const r = records.get(roles(pair).target[0] ?? "");
-      return /** @type {{ instance: string, until: number } | null} */ (clone(r?.lease ?? null));
+      return r?.lease ? { .../** @type {{ instance: string, until: number }} */ (clone(r.lease)), server: r.server ?? null } : null;
     },
     async setLease(pair, lease) {
       await hooks.enter("setLease", true);
@@ -261,12 +264,39 @@ export function fakeStore() {
     async readLog(pair, kind) {
       await hooks.enter("readLog", false);
       const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
-      return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ id: e.id, entry: /** @type {any} */ (clone(e.entry)), picked: e.picked }));
+      return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ id: e.id, entry: /** @type {any} */ (clone(e.entry)), picked: e.picked, ...(e.incomplete ? { incomplete: e.incomplete } : {}) }));
     },
     async dropLog(pair, kind, id) {
       await hooks.enter("dropLog", true);
       const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
       if (rec) rec.entries = rec.entries.filter((e) => e.id !== id);
+      hooks.wrote();
+    },
+    async server(pair) {
+      await hooks.enter("server", false);
+      return records.get(roles(pair).target[0] ?? "")?.server ?? null;
+    },
+    async setServer(pair, url) {
+      await hooks.enter("setServer", true);
+      const r = records.get(roles(pair).target[0] ?? "");
+      if (!r) throw storeError("setServer", "target record missing");
+      r.server = url;
+      hooks.wrote();
+    },
+    async forgetLinks(pair) {
+      await hooks.enter("forgetLinks", true);
+      const target = records.get(roles(pair).target[0] ?? "");
+      if (target) target.server = FORGETTING;
+      for (const l of lines.values()) {
+        if (!inScope(l, pair) || l.meta === null || "restores" in l.meta) continue; // a restore mark stays (bj6.250)
+        hooks.hit("forgetLine", true); // a fault here stops the call midway, as thymer.js can stop between two lines
+        l.meta = null;
+      }
+      const tombs = records.get(roles(pair).tombstones[0] ?? "");
+      for (const e of tombs?.entries ?? []) if (e.kind === "tombstone") e.entry.vikunjaId = 0;
+      const confs = records.get(roles(pair).conflicts[0] ?? "");
+      if (confs) confs.entries = confs.entries.filter((e) => e.kind !== "conflict");
+      if (target) target.server = FORGOTTEN;
       hooks.wrote();
     },
     async roles(pair) {
@@ -360,6 +390,11 @@ export function fakeStore() {
       const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
       for (const e of rec?.entries ?? []) if (e.kind === kind && which(e.entry)) e.picked = picked;
     },
+    /** A conflict entry whose choice line was never written or was deleted (bj6.204). @param {Pair} pair @param {(e: any) => boolean} [which] */
+    breakChoice(pair, which = () => true) {
+      const rec = records.get(roles(pair).conflicts[0] ?? "");
+      for (const e of rec?.entries ?? []) if (e.kind === "conflict" && which(e.entry)) e.incomplete = true;
+    },
     /** @param {Pair} pair @param {string} kind */ entries(pair, kind) {
       const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
       return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ ...e, entry: /** @type {any} */ (clone(e.entry)) }));
@@ -380,8 +415,6 @@ export function fakeRemote(opts = {}) {
   let nextId = 1;
   let clock = opts.clock ?? 1_700_000_000;
   let requests = 0;
-  let labelsSeen = false;
-  const knownLabels = new Set();
   /** @typedef {{ id: number, projectId: number, updated: number, task: Task, markerGuid: string | null, reserved: ReservedKind[], rawDue: string | null, rawStart: string | null }} Row */
   /** @type {Map<number, Row>} */ const rows = new Map();
 
@@ -392,14 +425,6 @@ export function fakeRemote(opts = {}) {
     id: r.id, projectId: r.projectId, updated: iso(r.updated), task: /** @type {Task} */ (clone(r.task)),
     markerGuid: r.markerGuid, reserved: [...r.reserved],
   });
-  /** @param {string[]} labels */
-  const labelCost = (labels) => {
-    let n = 0;
-    if (!labelsSeen) { labelsSeen = true; n += Math.max(1, Math.ceil(knownLabels.size / 50)); }
-    for (const l of labels) if (!knownLabels.has(l)) { knownLabels.add(l); n++; }
-    return n;
-  };
-
   const api = /** @satisfies {TaskRemote} */ ({
     async check() {
       await hooks.enter("check", false);
@@ -462,13 +487,11 @@ export function fakeRemote(opts = {}) {
       bump(r);
       hooks.wrote();
       if (t.labels.length) {
-        requests += 1 + labelCost(t.labels);
         await hooks.enter("label", false);
         r.task.labels = [...t.labels];
         bump(r);
       }
       if (t.parent !== null) {
-        requests++;
         await hooks.enter("parent", false);
         r.task.parent = t.parent;
         bump(r);
@@ -476,13 +499,12 @@ export function fakeRemote(opts = {}) {
       if (mode === "lost") throw hooks.lostError();
       return id;
     },
-    async update(id, changed, expect, markerGuid) {
+    async update(id, changed, expect, markerGuid, projectId) {
       const mode = await hooks.enter("update", true);
       requests++;
       const r = rows.get(id);
       if (!r) throw remoteError("missing");
-      if (!sameTask(r.task, expect, true)) return "stale";
-      requests++;
+      if ((projectId !== undefined && r.projectId !== projectId) || !sameTask(r.task, expect, true)) return "stale"; // bj6.201
       for (const f of ["title", "done", "due", "start", "description"]) {
         if (!(f in changed)) continue;
         /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
@@ -493,13 +515,11 @@ export function fakeRemote(opts = {}) {
       bump(r);
       hooks.wrote();
       if (changed.labels !== undefined) {
-        requests += 1 + labelCost(changed.labels);
         await hooks.enter("label", false);
         r.task.labels = [...changed.labels];
         bump(r);
       }
       if ("parent" in changed) {
-        requests += expect.parent !== null ? 2 : 1;
         await hooks.enter("parent", false);
         r.task.parent = changed.parent ?? null;
         bump(r);
@@ -507,11 +527,12 @@ export function fakeRemote(opts = {}) {
       if (mode === "lost") throw hooks.lostError();
       return "done";
     },
-    async park(id, kind) {
+    async park(id, kind, projectId) {
       const mode = await hooks.enter("park", true);
       requests++;
       const r = rows.get(id);
       if (!r) throw remoteError("missing");
+      if (projectId !== undefined && r.projectId !== projectId) return; // another project's task: not the pair's to park (bj6.201)
       if (kind === null) r.reserved = [];
       else {
         if (!r.reserved.includes(kind)) r.reserved.push(kind);
@@ -521,12 +542,17 @@ export function fakeRemote(opts = {}) {
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
     },
-    async remove(id) {
+    async remove(id, projectId) {
       const mode = await hooks.enter("remove", true);
       requests++;
-      if (!rows.delete(id)) throw remoteError("missing");
+      const r = rows.get(id);
+      if (!r && projectId !== undefined) return "done"; // gone already, as the adapter answers (bj6.256)
+      if (!r) throw remoteError("missing");
+      if (projectId !== undefined && r.projectId !== projectId) return "stale"; // another project's task: not the pair's to delete (bj6.239)
+      rows.delete(id);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
+      return "done";
     },
     /** @param {(() => Promise<void>) | null} fn */
     onRequest(fn) {
@@ -538,20 +564,20 @@ export function fakeRemote(opts = {}) {
     hooks,
     /** @param {Fault | null} f */ fault: (f) => hooks.setFault(f),
     /** @param {string} name */ barrier: (name) => hooks.barrier(name),
+    /** Port calls (and list pages), not HTTP requests: the request budget is measured at `fetch` (vikunja.test.js, G10). */
     get requests() { return requests; },
     get writes() { return hooks.writes; },
     get calls() { return hooks.calls; },
     set afterWrite(/** @type {(() => void) | null} */ fn) { hooks.afterWrite = fn; },
     resetCounters() { requests = 0; hooks.writes = 0; hooks.calls.length = 0; },
-    /** A new remote object per run: label lookups are cached for one run only. */
-    newRun() { labelsSeen = false; },
+    /** A new remote object per run, as in the plugin: the fake keeps nothing per run. */
+    newRun() {},
     /** @param {number} s */ advance(s) { clock += s; },
     // ----- test helpers: the user's actions in Vikunja -----
     /** @param {number} projectId @param {Task} t @param {{ markerGuid?: string | null, reserved?: ReservedKind[] }} [o] */
     seed(projectId, t, o = {}) {
       const id = nextId++;
       const r = /** @type {Row} */ ({ id, projectId, updated: 0, task: /** @type {Task} */ (clone(t)), markerGuid: o.markerGuid ?? null, reserved: [...(o.reserved ?? [])], rawDue: raw(t.due), rawStart: raw(t.start) });
-      for (const l of t.labels) knownLabels.add(l);
       rows.set(id, r);
       bump(r);
       return id;
@@ -570,7 +596,6 @@ export function fakeRemote(opts = {}) {
       const r = rows.get(id);
       if (!r) return;
       Object.assign(r.task, clone(patch));
-      for (const l of r.task.labels) knownLabels.add(l);
       bump(r);
     },
     /** @param {number} id */ deleteTask(id) { rows.delete(id); },

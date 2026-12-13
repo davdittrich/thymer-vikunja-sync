@@ -8,7 +8,7 @@
 import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
-import { isTyped } from "../src/engine.js";
+import { FORGOTTEN, isTyped } from "../src/engine.js";
 import { task } from "./fakes.js";
 
 /**
@@ -56,9 +56,9 @@ export function storeContract(label, make) {
       const { store, pair } = await make();
       const t = task({ title: "A" });
       const guid = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
-      assert.equal(await store.update(guid, { title: "B" }, t), "done");
-      assert.equal(await store.update(guid, { title: "C" }, t), "stale");
-      assert.equal(await store.update("missing", { title: "C" }, t), "stale");
+      assert.equal(await store.update(guid, { title: "B" }, t, undefined, pair), "done");
+      assert.equal(await store.update(guid, { title: "C" }, t, undefined, pair), "stale");
+      assert.equal(await store.update("missing", { title: "C" }, t, undefined, pair), "stale");
       const l = (await store.list(pair)).find((x) => x.guid === guid);
       assert.equal(l?.task.title, "B");
     });
@@ -87,7 +87,7 @@ export function storeContract(label, make) {
       const parent = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
       const child = await store.create(pair, t, { v: 1, vikunjaId: 2, base: t }, parent);
       assert.equal((await store.list(pair)).find((x) => x.guid === child)?.parentGuid, parent);
-      await store.remove(parent);
+      assert.equal(await store.remove(parent, pair), "done");
       const rest = await store.list(pair);
       assert.equal(rest.find((x) => x.guid === parent), undefined);
       assert.equal(rest.find((x) => x.guid === child)?.parentGuid, null);
@@ -98,7 +98,7 @@ export function storeContract(label, make) {
       const { store, pair } = await make();
       assert.equal(await store.lease(pair), null);
       await store.setLease(pair, { instance: "A", until: 5 });
-      assert.deepEqual(await store.lease(pair), { instance: "A", until: 5 });
+      assert.deepEqual(await store.lease(pair), { instance: "A", until: 5, server: null });
       await store.setLease(pair, null);
       assert.equal(await store.lease(pair), null);
       const entry = { guid: "g", vikunjaId: 1, field: /** @type {const} */ ("title"), local: "a", remote: "b" };
@@ -108,6 +108,40 @@ export function storeContract(label, make) {
       assert.deepEqual(rows[0]?.entry, entry);
       await store.dropLog(pair, "conflict", id);
       assert.deepEqual(await store.readLog(pair, "conflict"), []);
+    });
+
+    it("bj6.196: setServer and server round trip", async () => {
+      const { store, pair } = await make();
+      assert.equal(await store.server(pair), null);
+      await store.setServer(pair, "https://v.example/api/v1");
+      assert.equal(await store.server(pair), "https://v.example/api/v1");
+      // bj6.260, bj6.247: the roles scan and the lease read return it from the same claim line, with no read of their own
+      assert.equal((await store.roles(pair)).server, "https://v.example/api/v1");
+      await store.setLease(pair, { instance: "A", until: 5 });
+      assert.equal((await store.lease(pair))?.server, "https://v.example/api/v1");
+      await store.setServer(pair, null);
+      assert.equal((await store.roles(pair)).server, null);
+      assert.equal(await store.server(pair), null);
+    });
+
+    it("bj6.196: forgetLinks clears every line's sync meta but a restore mark (bj6.250), gives tombstones id 0, drops conflicts, keeps history, stores FORGOTTEN last (bj6.267)", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A" });
+      const linked = await store.create(pair, t, { v: 1, vikunjaId: 4, base: t }, null);
+      const marked = await store.create(pair, task({ title: "R" }), { v: 1, restores: "x" }, null);
+      const tomb = { guid: "g", vikunjaId: 9, side: /** @type {const} */ ("thymer"), recordGuid: null, at: 1, reason: /** @type {const} */ ("deleted"), survivor: t, base: null, mode: /** @type {const} */ ("flag") };
+      const stone = await store.log(pair, "tombstone", tomb);
+      const entry = { guid: linked, vikunjaId: 4, field: /** @type {const} */ ("title"), local: "a", remote: "b" };
+      await store.log(pair, "conflict", entry);
+      const hist = await store.log(pair, "history", entry);
+      await store.setServer(pair, "https://old.example");
+      await store.forgetLinks(pair);
+      const rows = (await store.list(pair)).filter((l) => l.guid === linked || l.guid === marked);
+      assert.deepEqual(rows.map((l) => [l.meta, l.restores]), [[null, undefined], [null, "x"]]);
+      assert.deepEqual((await store.readLog(pair, "tombstone")).map((r) => [r.id, r.entry.vikunjaId, r.entry.survivor.title]), [[stone, 0, "A"]]);
+      assert.deepEqual(await store.readLog(pair, "conflict"), []);
+      assert.deepEqual((await store.readLog(pair, "history")).map((r) => r.id), [hist]);
+      assert.equal(await store.server(pair), FORGOTTEN);
     });
 
     it("rejects only with a typed StoreError", async () => {
@@ -171,12 +205,36 @@ export function remoteContract(label, make) {
       assert.deepEqual(got.reserved, []);
     });
 
+    it("bj6.201: with the pair's project named, update of another project's task is stale and park writes nothing", async () => {
+      const { remote, projectId } = await make();
+      const t = task({ title: "A" });
+      const away = await remote.create(projectId + 1, t, "G4");
+      assert.equal(await remote.update(away, { title: "B" }, t, undefined, projectId), "stale");
+      await remote.park(away, "deleted", projectId);
+      assert.equal(await remote.remove(away, projectId), "stale"); // bj6.239
+      const got = await remote.get(away);
+      assert.deepEqual([got.task.title, got.reserved, got.markerGuid], ["A", [], "G4"]);
+      const home = await remote.create(projectId, t, "G5");
+      assert.equal(await remote.update(home, { title: "B" }, t, undefined, projectId), "done");
+      await remote.park(home, "deleted", projectId);
+      assert.deepEqual((await remote.get(home)).reserved, ["deleted"]);
+      assert.equal(await remote.remove(home, projectId), "done");
+      assert.equal(await remote.locate(projectId, home), "gone");
+    });
+
     it("remove, then get rejects missing and locate says gone", async () => {
       const { remote, projectId } = await make();
       const id = await remote.create(projectId, task(), null);
       await remote.remove(id);
       assert.equal(await remote.locate(projectId, id), "gone");
       await assert.rejects(remote.get(id), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "missing");
+    });
+
+    it("bj6.256: with the pair's project named, remove of a task that is gone already is done (a retry after a lost answer, bj6.149)", async () => {
+      const { remote, projectId } = await make();
+      const id = await remote.create(projectId, task(), null);
+      assert.equal(await remote.remove(id, projectId), "done");
+      assert.equal(await remote.remove(id, projectId), "done");
     });
   });
 }

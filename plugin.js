@@ -4,7 +4,7 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { audit, configProblem, newCache, same, sync } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, newCache, releaseLease, renewLease, same, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
 import { adoptable, createTaskStore } from "./src/thymer.js";
 import { createRemote } from "./src/vikunja.js";
@@ -34,6 +34,7 @@ const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stal
 const ASK_MS = 120_000;
 const LOAD_DELAY_MS = 3_000; // diagnostics/plugin.js:929 started its autorun 3 s after onLoad
 const BUSY = "Another window runs this pair";
+const LEASED = "Another window or device runs this pair";
 const NO_TOKEN = "Set the server address and token in the settings first.";
 const ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
 const HALTS = /** @type {Record<string, string>} */ ({
@@ -42,6 +43,9 @@ const HALTS = /** @type {Record<string, string>} */ ({
   inactive: "pair is inactive: run Activate pair",
   "target-missing": "target record missing: run Activate pair",
   "plan-changed": "the plan changed",
+  incomplete: "activation not finished",
+  server: "the server address changed: run Activate pair to decide",
+  cancelled: "stopped: the plugin was unloaded",
 });
 
 /** @param {string} id */
@@ -128,7 +132,7 @@ function describeReport(r) {
   const e = r.errors[0];
   if (e) return `Sync failed (${e.class}): ${e.message}`;
   if (r.halted === "config") return `Configuration problem: ${r.reason ?? "invalid"}`;
-  if (r.halted) return HALTS[r.halted] ?? `halted: ${r.halted}`;
+  if (r.halted) return `${HALTS[r.halted] ?? `halted: ${r.halted}`}${r.reason ? ` (${r.reason})` : ""}`;
   const counts = Object.entries(r.counts ?? {}).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(", ");
   const warn = r.cycles ? ` (warning: ${r.cycles} in parent cycles synced without the parent link)` : "";
   return `${r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
@@ -157,6 +161,9 @@ export class Plugin extends AppPlugin {
   /** @type {Array<() => void>} */ cleanup = [];
   /** @type {PluginStatusBarItem | null} */ bar = null;
   /** Set by onUnload: runs queued on the chain must not start in the old instance. */ unloaded = false;
+  /** Set when the first connection check ends: automatic runs wait for it, so a rejected token is sent once (bj6.212). */ checked = false;
+  /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number }} */ pace = {};
+  /** The lease confirmation wait of the server question; undefined: the engine's timer. @type {((ms: number) => Promise<void>) | undefined} */ sleep;
   lastText = "not synced yet";
   warning = "";
 
@@ -190,7 +197,10 @@ export class Plugin extends AppPlugin {
     this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
     const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 60_000);
     // The check first: a rejected token halts the pairs before the load run would send it again.
-    const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => this.all({ type: "load" })), LOAD_DELAY_MS);
+    const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
+      this.checked = true;
+      this.all({ type: "load" });
+    }), LOAD_DELAY_MS);
     this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
   }
 
@@ -214,7 +224,7 @@ export class Plugin extends AppPlugin {
   all(ev) {
     for (const pair of this.cfg.pairs) {
       const d = this.dispatch(pair, ev);
-      if (d.run) this.autoRun(pair, d.run);
+      if (d.run && this.checked) this.autoRun(pair, d.run); // before the check, the load event after it runs a full
     }
   }
 
@@ -262,7 +272,7 @@ export class Plugin extends AppPlugin {
             if (loud) this.show(made.error);
             return null;
           }
-          return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, config: this.cfg, authBaseUrl: made.auth.baseUrl });
+          return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, sleep: this.sleep, config: this.cfg, authBaseUrl: made.auth.baseUrl, cancelled: () => this.unloaded });
         });
       } catch (e) {
         this.setStatus(describe(e));
@@ -317,7 +327,7 @@ export class Plugin extends AppPlugin {
     if (!auth) return { error: NO_TOKEN };
     if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
     try {
-      return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: (input, init) => globalThis.fetch(input, init), origin: globalThis.location?.origin ?? "" }), auth };
+      return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: (input, init) => globalThis.fetch(input, init), origin: globalThis.location?.origin ?? "", pace: this.pace }), auth };
     } catch (e) {
       const fix = e && typeof e === "object" && "fix" in e ? ` ${String(e.fix)}` : "";
       return { error: `${describe(e)}${fix}` };
@@ -370,7 +380,7 @@ export class Plugin extends AppPlugin {
         this.show(`Audit of project ${pair.projectId}: ${a.linkedPairs} linked, ${a.localCount} in Thymer, ${a.remoteCount} in Vikunja, ${a.doubleClaims.length} double claims, ${a.unlinked.length} unlinked, parked ${a.parked.local}/${a.parked.remote}${a.roleConflicts.length ? `, role conflicts: ${a.roleConflicts.length}` : ""}`);
         return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [] });
       } catch (e) {
-        if (!(e && typeof e === "object" && "class" in e)) throw e;
+        if (!isTyped(e)) throw e;
         return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [e] });
       }
     });
@@ -400,7 +410,7 @@ export class Plugin extends AppPlugin {
           break;
         }
         roles = await this.store.roles(p);
-        if (!roles.target.length) {
+        if (!roles.target.length || (await this.linkedElsewhere(p, this.cfg.baseUrl, this.cfg.baseUrl))) {
           pair = p;
           break;
         }
@@ -411,7 +421,6 @@ export class Plugin extends AppPlugin {
       return this.show(describe(e));
     }
     if (!pair || !roles) return this.cfg.pairs.length ? this.show("Every pair is already active.") : undefined; // pairsFor already said "Add a pair"
-    const wasActive = pair.active;
     if (!roles.target.length) {
       // The record open in the active panel can become the target; otherwise a new one is created.
       const open = await this.openFreeRecord(pair);
@@ -424,14 +433,21 @@ export class Plugin extends AppPlugin {
         await this.store.ensureRecords(pair, { createTarget: name });
       }
     }
-    let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
+    const dry = () => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
+    let r = await dry();
+    if (r?.halted === "server") {
+      // The configured address is not the one the links belong to (edited outside the settings), or a forget was
+      // interrupted: the user decides or the forget is finished (bj6.196), then the activation goes on (bj6.267).
+      if (!(await this.moveServer([pair], this.cfg.baseUrl))) return;
+      r = await dry();
+    }
     const needsConfirm = (/** @type {Report | null} */ x) => !!x && !x.errors.length && (x.halted === "plan-changed" || (x.mode === "dry" && !x.halted));
     while (r && needsConfirm(r)) {
       const plan = r.plan ?? [];
       if (!(await this.ask("Activate pair", `${planText(plan)}. Nothing is written before you confirm.\n${planLines(plan)}`, "Confirm"))) return;
       r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
     }
-    if (!r || r.errors.length || r.halted || wasActive) return; // a save reloads the plugin; an active pair has nothing to save
+    if (!r || r.errors.length || r.halted || pair.active) return; // a save reloads the plugin; an active pair has nothing to save
     await this.saveConfig({ ...this.cfg, pairs: this.cfg.pairs.map((p) => (p.id === pair.id ? { ...p, active: true } : p)) });
   }
 
@@ -466,7 +482,8 @@ export class Plugin extends AppPlugin {
     if (!guid) return this.show(roles.target.length ? "The record does not exist yet. Run Sync now: an applied sync creates it." : "The record does not exist yet. Run Activate pair first.");
     const panel = await withTimeout(this.ui.createPanel(), "createPanel"); // Q13: verified
     if (!panel) return this.show("Thymer made no panel.");
-    await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo"); // Q13: verified
+    const went = await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo"); // Q13: verified
+    if (went === false) this.show("Thymer did not open the record.");
   }
 
   // ---- settings ----------------------------------------------------------------------
@@ -551,7 +568,8 @@ export class Plugin extends AppPlugin {
     if ("error" in made) return [];
     try {
       return await made.remote.projects();
-    } catch {
+    } catch (e) {
+      if (isTyped(e) && e.class === "auth") this.haltAuth(); // the token serves every pair (bj6.211)
       return [];
     }
   }
@@ -562,7 +580,7 @@ export class Plugin extends AppPlugin {
     const token = typedToken.trim();
     const auth = readAuth();
     try {
-      createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: (input, init) => globalThis.fetch(input, init) }); // refuses an unsafe address; sends nothing
+      createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: (input, init) => globalThis.fetch(input, init), pace: this.pace }); // refuses an unsafe address; sends nothing
     } catch (e) {
       this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
       return false;
@@ -578,17 +596,130 @@ export class Plugin extends AppPlugin {
       return false;
     }
     if (rebind && auth && !(await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm"))) return false;
+    if (next.baseUrl !== this.cfg.baseUrl) {
+      /** @type {Pair[]} */ const linked = [];
+      for (const p of this.cfg.pairs) if (next.pairs.some((q) => q.id === p.id) && (await this.linkedElsewhere(p, next.baseUrl, this.cfg.baseUrl))) linked.push(p);
+      if (linked.length && !(await this.moveServer(linked, next.baseUrl))) return false;
+    }
     // The token goes to device storage only, never into the shared configuration.
+    const before = localStorage.getItem(AUTH_KEY);
     if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
-    if (!same(next, this.cfg)) await this.saveConfig(next);
-    else if (token) this.all({ type: "token" });
+    if (!same(next, this.cfg)) {
+      if (await this.saveConfig(next)) return true;
+      if (before === null) localStorage.removeItem(AUTH_KEY);
+      else localStorage.setItem(AUTH_KEY, before); // the token stays bound to the address still saved (bj6.210)
+      return false;
+    }
+    if (token) this.all({ type: "token" });
     return true;
   }
 
-  /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next */
+  /**
+   * Whether the pair's links may belong to another server than `url` (bj6.196). Links made before the address was stored
+   * leave none: then a target record and an address change from `old` count.
+   * @param {Pair} pair @param {string} url @param {string} old
+   */
+  async linkedElsewhere(pair, url, old) {
+    const stored = await this.store.server(pair);
+    return serverMoved(stored, url) || (stored === null && old !== url && (await this.store.roles(pair)).target.length > 0);
+  }
+
+  /**
+   * The server question (bj6.196). Same server: the links stay and `url` is stored as theirs. Another server: the links
+   * are forgotten (no task is deleted) and the stored FORGOTTEN halts every run but Activate pair's (bj6.267); nothing is
+   * saved and no active flag changes. A failed store call is told and keeps the saved address.
+   * A pair already FORGOTTEN has nothing to decide. A forget that was interrupted is finished without the question:
+   * "same" would keep half of the links (bj6.246); only the other pairs are asked about (bj6.249).
+   * Another device may write while the question is open: the server read under the lease decides each pair (bj6.272).
+   * The writes hold the pair lease a run holds, under the question's own owner ID, so no run of another device or of this
+   * one overlaps them or releases it (bj6.266, bj6.269): every lease is taken first, so a lease held elsewhere changes nothing.
+   * @param {Pair[]} pairs @param {string} url
+   * @returns {Promise<Set<string> | null>} the IDs of the pairs whose links are forgotten now; null: no answer or a failed store call
+   */
+  async moveServer(pairs, url) {
+    /** @type {Pair[]} */ const todo = [];
+    /** @type {Set<string>} */ const forgot = new Set();
+    let asked = false;
+    for (const p of pairs) {
+      const stored = await this.store.server(p);
+      if (stored === FORGOTTEN) continue;
+      todo.push(p);
+      asked ||= stored !== FORGETTING;
+    }
+    const yes = asked ? await this.ask("Server address", `Is this the same Vikunja server at a new address? New address: ${url}. Same server: the links stay. Another server: the links are forgotten and no task is deleted; syncing stops until Activate pair matches tasks by title and due date.`, "Same server", "Another server") : true;
+    if (yes === null) return null;
+    /** @type {Pair[]} */ const held = [];
+    /** @type {Map<string, string | null>} */ const read = new Map();
+    try {
+      try {
+        for (const p of todo) {
+          held.push(p);
+          await this.serial(p, async () => {
+            const mine = await takeLease(p, this.leaseDeps());
+            if (mine) return void read.set(p.id, mine.server);
+            held.pop(); // refused, or another instance's write came last: none to release (bj6.270)
+            throw new Error(LEASED);
+          });
+        }
+      } catch (e) {
+        this.show(`The server address is not changed: ${describe(e)}`);
+        return null;
+      }
+      try {
+        for (const p of todo) {
+          this.caches.delete(p.id);
+          Object.assign(this.pairState(p.id), { pending: null, authHalt: false });
+          const stored = read.get(p.id);
+          if (stored === FORGOTTEN) continue;
+          const forget = !yes || stored === FORGETTING;
+          if (forget) forgot.add(p.id);
+          await this.leasedWrite(p, () => (forget ? this.store.forgetLinks(p) : this.store.setServer(p, url)));
+        }
+      } catch (e) {
+        this.show(`The server address is not changed: ${describe(e)}${forgot.size ? ". If links were forgotten in part, syncing stays stopped until Activate pair." : ""}`);
+        return null;
+      }
+      if (forgot.size) this.show("The links are forgotten; no task was deleted. Syncing stops until Activate pair matches tasks by title and due date.");
+      return forgot;
+    } finally {
+      for (const p of held) await releaseLease(p, this.leaseDeps());
+    }
+  }
+
+  /** The engine's lease rules for the server question (bj6.266), under its own owner ID (bj6.269). */
+  leaseDeps() {
+    return { store: this.store, instance: `${this.instance}:server`, now: Date.now, sleep: this.sleep };
+  }
+
+  /** A server-question write under the pair's lock, after a renewal of the lease `moveServer` took. @param {Pair} pair @param {() => Promise<void>} fn */
+  leasedWrite(pair, fn) {
+    return this.serial(pair, async () => {
+      const deps = this.leaseDeps();
+      const mine = await renewLease(pair, deps);
+      if (!mine || mine.until <= deps.now()) throw new Error(LEASED); // ran out: another device may have held it since (bj6.274)
+      await fn();
+    });
+  }
+
+  /**
+   * Store writes outside a run (the server question): after the runs queued on the chain and under the pair's lock, so
+   * no run of this window or another one writes links between them (bj6.247). A held lock rejects.
+   * @param {Pair} pair @param {() => Promise<void>} fn @returns {Promise<void>}
+   */
+  serial(pair, fn) {
+    const job = this.chain.then(() => this.locked(pair, false, async () => (await fn(), true))).then((done) => {
+      if (!done) throw new Error(BUSY);
+    });
+    this.chain = job.catch(() => null);
+    return job;
+  }
+
+  /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next @returns {Promise<boolean>} false: Thymer refused (told) */
   async saveConfig(next) {
     const me = /** @type {PluginGlobalPluginAPI} */ (this.data.getPluginByGuid(this.getGuid())); // Q13: verified
-    await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration");
+    if ((await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration")) !== false) return true;
+    this.show("Thymer did not save the configuration.");
+    return false;
   }
 
   // ---- messages ----------------------------------------------------------------------
@@ -606,18 +737,18 @@ export class Plugin extends AppPlugin {
     this.ui.addToaster({ title: "Vikunja Sync", message: redact(text), dismissible: true, autoDestroyTime: 10_000 }); // unverified SDK call: addToaster
   }
 
-  /** @param {string} title @param {string} message @param {string} primaryLabel @returns {Promise<boolean>} */
-  ask(title, message, primaryLabel) {
+  /** @param {string} title @param {string} message @param {string} primaryLabel @param {string} [cancelLabel] @returns {Promise<boolean | null>} null: no answer in 120 s */
+  ask(title, message, primaryLabel, cancelLabel = "Cancel") {
     return new Promise((resolve) => {
       /** @type {PluginToaster | undefined} */ let toaster;
-      const end = (/** @type {boolean} */ v) => {
+      const end = (/** @type {boolean | null} */ v) => {
         clearTimeout(giveUp);
         toaster?.destroy();
         resolve(v);
       };
-      const giveUp = setTimeout(() => end(false), ASK_MS);
+      const giveUp = setTimeout(() => end(null), ASK_MS);
       // unverified SDK call: addToaster with primary and cancel buttons (Q13: the SDK has no prompt dialog)
-      toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel: "Cancel", onPrimary: () => end(true), onCancel: () => end(false) });
+      toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel, onPrimary: () => end(true), onCancel: () => end(false) });
     });
   }
 

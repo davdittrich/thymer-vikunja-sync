@@ -48,6 +48,10 @@ var plugins = (() => {
   var put = /* @__PURE__ */ __name((o, k, v) => {
     o[k] = v;
   }, "put");
+  var serverMoved = /* @__PURE__ */ __name((stored, url) => stored !== null && stored !== url, "serverMoved");
+  var FORGETTING = "(links being forgotten)";
+  var FORGOTTEN = "(links forgotten)";
+  var serverHalts = /* @__PURE__ */ __name((stored, url, initial) => serverMoved(stored, url) && !(initial && stored === FORGOTTEN), "serverHalts");
   var isTyped = /* @__PURE__ */ __name((e) => typeof e === "object" && e !== null && typeof /** @type {any} */
   e.class === "string", "isTyped");
   var timer = /* @__PURE__ */ __name((ms) => new Promise((r) => setTimeout(r, ms)), "timer");
@@ -241,7 +245,7 @@ var plugins = (() => {
         rs
       );
       for (const loser2 of losers) {
-        j.dupRemote.push({ winner, loser: loser2, guid });
+        j.dupRemote.push(loser2);
         handledR.add(loser2.id);
         redirect.set(loser2.id, winner.id);
       }
@@ -456,7 +460,15 @@ var plugins = (() => {
       rep.halted = "target-missing";
       return;
     }
-    if (opts.mode === "apply" && (!roles.conflicts.length || !roles.tombstones.length)) await store.ensureRecords(pair);
+    const server = roles.server;
+    if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
+      serverHalt(rep, server);
+      return;
+    }
+    const setup = /* @__PURE__ */ __name(async () => {
+      if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
+      if (server === null) await store.setServer(pair, deps.config.baseUrl);
+    }, "setup");
     const local = await store.list(pair);
     if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
       rep.halted = "config";
@@ -553,7 +565,7 @@ var plugins = (() => {
       newLocal = newLocal.filter((x) => !drop.has(x.l.guid));
       newRemote = newRemote.filter((r) => !drop.has(r.id));
     }
-    for (const d of j.dupRemote) if (!sameTask(d.winner.task, d.loser.task)) parkRemote.push({ r: d.loser, kind: "duplicate" });
+    for (const r of j.dupRemote) parkRemote.push({ r, kind: "duplicate" });
     const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
     const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
     rep.cycles = badL.size + badR.size;
@@ -579,9 +591,34 @@ var plugins = (() => {
       return { Lv, Rv, m: mergeFields(Lv, Rv, p.base) };
     }, "mergeOf");
     const merged = new Map(j.pairs.map((p) => [p, mergeOf(p)]));
-    const mergedParent = new Map(newRemote.map((r) => [r.id, rpar(r)]));
-    for (const [p, { m }] of merged) mergedParent.set(p.r.id, m.nb.parent ?? null);
-    const badM = cycles(mergedParent);
+    const rowsOf = new Map([...groupBy(conflictRows, (row) => (
+      /** @type {string} */
+      row.entry.guid
+    ))].map(([g, rs]) => [g, new Map(rs.map((row) => [
+      /** @type {string} */
+      row.entry.field,
+      row
+    ]))]));
+    const logged = /* @__PURE__ */ __name((f, v) => f === "description" ? normalize({ description: (
+      /** @type {string} */
+      v
+    ) }).description : v, "logged");
+    const current = /* @__PURE__ */ __name((row, f, Lv, Rv) => same(logged(f, row.entry.local), Lv[f]) && same(logged(f, row.entry.remote), Rv[f]), "current");
+    const sideOf = /* @__PURE__ */ __name((guid, f, Lv, Rv) => {
+      if (pair.prefer !== "none") return pair.prefer === "thymer" ? "local" : "remote";
+      const row = rowsOf.get(guid)?.get(f);
+      return row && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote") ? row.picked : null;
+    }, "sideOf");
+    const localAfter = new Map(newRemote.map((r) => [r.id, rpar(r)]));
+    const remoteAfter = new Map(localAfter);
+    for (const [p, { Lv, Rv, m }] of merged) {
+      const side = m.conflicts.includes("parent") ? sideOf(p.l.guid, "parent", Lv, Rv) : "merged";
+      const won = side === "local" ? Lv.parent : side === "remote" ? Rv.parent : m.nb.parent ?? null;
+      localAfter.set(p.r.id, side === null ? Lv.parent : won);
+      remoteAfter.set(p.r.id, side === null ? Rv.parent : won);
+    }
+    const badM = /* @__PURE__ */ new Set([...cycles(localAfter), ...cycles(remoteAfter)]);
+    const held = /* @__PURE__ */ new Set();
     for (const id of badM) {
       const guid = idToGuid.get(id);
       if (!badR.has(id) && !(guid !== void 0 && badL.has(guid))) rep.cycles++;
@@ -589,18 +626,17 @@ var plugins = (() => {
       if (guid !== void 0) badL.add(guid);
     }
     if (badM.size) {
-      for (const p of j.pairs) if (badM.has(p.r.id)) merged.set(p, mergeOf(p));
+      for (const p of j.pairs) {
+        if (!badM.has(p.r.id)) continue;
+        if (merged.get(p)?.m.conflicts.includes("parent")) held.add(p);
+        merged.set(p, mergeOf(p));
+      }
     }
     const steps = [];
     const open = [];
-    const rowsByGuid = groupBy(conflictRows, (row) => (
-      /** @type {string} */
-      row.entry.guid
-    ));
     const tombOnce = /* @__PURE__ */ __name(async (entry) => {
       const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
-      if (tombRows.some((row) => row.picked !== true && sameLoss(row.entry))) return;
-      await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+      return tombRows.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
     }, "tombOnce");
     for (const p of j.pairs) {
       const { l, r } = p;
@@ -612,32 +648,26 @@ var plugins = (() => {
       const history = [];
       const fresh = [];
       const drop = [];
-      const logged = /* @__PURE__ */ __name((f, v) => f === "description" ? normalize({ description: (
-        /** @type {string} */
-        v
-      ) }).description : v, "logged");
-      const rows = new Map((rowsByGuid.get(l.guid) ?? []).map((row) => [row.entry.field, row]));
-      for (const [f, row] of rows) if (!m.conflicts.includes(f)) drop.push(row);
+      const rows = rowsOf.get(l.guid) ?? /* @__PURE__ */ new Map();
+      for (const [f, row] of rows) if (!m.conflicts.includes(
+        /** @type {keyof Task} */
+        f
+      ) && !(f === "parent" && held.has(p))) drop.push(row);
       for (const f of m.conflicts) {
         const entry = (
           /** @type {ConflictEntry} */
           { guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f] }
         );
         const row = rows.get(f);
-        if (pair.prefer !== "none") {
-          const winner = pair.prefer === "thymer" ? Lv[f] : Rv[f];
-          put(pair.prefer === "thymer" ? toRemote2 : toLocal, f, winner);
+        const side = sideOf(l.guid, f, Lv, Rv);
+        if (side) {
+          const winner = side === "local" ? Lv[f] : Rv[f];
+          put(side === "local" ? toRemote2 : toLocal, f, winner);
           put(nb, f, winner);
-          history.push(entry);
+          if (pair.prefer !== "none") history.push(entry);
           if (row) drop.push(row);
-        } else if (row && same(logged(f, row.entry.local), entry.local) && same(logged(f, row.entry.remote), entry.remote)) {
-          if (row.picked === "local" || row.picked === "remote") {
-            const winner = row.picked === "local" ? Lv[f] : Rv[f];
-            put(row.picked === "local" ? toRemote2 : toLocal, f, winner);
-            put(nb, f, winner);
-            drop.push(row);
-          } else open.push(entry);
-        } else {
+        } else if (row && !row.incomplete && current(row, f, Lv, Rv)) open.push(entry);
+        else {
           if (row) drop.push(row);
           fresh.push(entry);
           open.push(entry);
@@ -670,7 +700,7 @@ var plugins = (() => {
             let res;
             try {
               const expectRemote = p.assumed ? { ...r.task, parent: (await remote.get(r.id)).task.parent } : r.task;
-              res = await remote.update(r.id, toRemote2, expectRemote, p.needMarker ? l.guid : void 0);
+              res = await remote.update(r.id, toRemote2, expectRemote, p.needMarker ? l.guid : void 0, pair.projectId);
             } catch (e) {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
@@ -700,7 +730,7 @@ var plugins = (() => {
             counts.updated++;
           }
           if (p.unparkL) await store.park(l.guid, null);
-          if (p.unparkR) await remote.park(r.id, null);
+          if (p.unparkR) await remote.park(r.id, null, pair.projectId);
           if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
@@ -708,6 +738,27 @@ var plugins = (() => {
           for (const e of fresh) await store.log(pair, "conflict", e);
         }
       });
+    }
+    if (isComplete) {
+      const live = new Set(j.liveL.map((l) => l.guid));
+      const tombTitle = /* @__PURE__ */ new Map();
+      for (const t of tombRows) if (!tombTitle.has(t.entry.guid)) tombTitle.set(t.entry.guid, t.entry.survivor.title);
+      for (const row of conflictRows) {
+        const e = (
+          /** @type {ConflictEntry} */
+          row.entry
+        );
+        if (live.has(e.guid) || remoteById.has(e.vikunjaId)) continue;
+        const title = tombTitle.get(e.guid) ?? e.guid;
+        steps.push({
+          stage: 80,
+          writes: [{ op: "resolve", side: "thymer", ref: row.id, title }],
+          async run() {
+            await store.log(pair, "history", e);
+            await store.dropLog(pair, "conflict", row.id);
+          }
+        });
+      }
     }
     counts.conflicts = open.length;
     rep.conflicts = open;
@@ -723,7 +774,7 @@ var plugins = (() => {
       return guid;
     }, "createLine");
     const markLine = /* @__PURE__ */ __name(async (guid, id, t, expect) => {
-      const res = await remote.update(id, {}, expect, guid);
+      const res = await remote.update(id, {}, expect, guid, pair.projectId);
       if (res === "stale") {
         counts.stale++;
         return false;
@@ -784,24 +835,32 @@ var plugins = (() => {
       row.entry.vikunjaId,
       row
     ]));
+    const tickedByGuid = new Map(ticked.map((row) => [
+      /** @type {TombstoneEntry} */
+      row.entry.guid,
+      row
+    ]));
     const restoreDepth = /* @__PURE__ */ __name((row, guard = 0) => {
-      const par = (
+      const e = (
         /** @type {TombstoneEntry} */
-        row.entry.survivor.parent
+        row.entry
       );
-      const up = par === null ? void 0 : tickedByVid.get(par);
+      const l = e.side === "vikunja" ? localByGuid.get(e.guid) : void 0;
+      const pg = l ? lpar(l) : null;
+      const up = l ? pg === null ? void 0 : tickedByGuid.get(pg) : e.survivor.parent === null ? void 0 : tickedByVid.get(e.survivor.parent);
       return up && up !== row && guard < 1e3 ? 1 + restoreDepth(up, guard + 1) : 0;
     }, "restoreDepth");
     const restoring = new Map(j.liveL.flatMap((l) => l.restores === void 0 ? [] : [[l.restores, l]]));
+    const restoredAs = /* @__PURE__ */ new Map();
     for (const row of ticked) {
       const e = (
         /** @type {TombstoneEntry} */
         row.entry
       );
-      const sv = e.survivor;
+      const sv = e.vikunjaId === 0 ? { ...e.survivor, parent: null } : e.survivor;
       const nest = /* @__PURE__ */ __name((t) => {
-        const pg = t.parent === null ? null : idToGuid.get(t.parent) ?? null;
-        return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
+        const pg = t.parent === null ? null : idToGuid.get(t.parent) ?? restoredAs.get(t.parent) ?? null;
+        return { pg, t: { ...t, parent: pg === null ? null : guidToId.get(pg) ?? null } };
       }, "nest");
       const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", row.id), "drop");
       const recreate = /* @__PURE__ */ __name(async () => {
@@ -809,6 +868,7 @@ var plugins = (() => {
         const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id }, pg, e.recordGuid);
         await drop();
         await createTask(guid, t);
+        if (e.vikunjaId !== 0) restoredAs.set(e.vikunjaId, guid);
         counts.restored++;
       }, "recreate");
       let body = recreate;
@@ -825,6 +885,7 @@ var plugins = (() => {
       if (marked) {
         op = "resolve";
         stage = 5;
+        if (e.vikunjaId !== 0) restoredAs.set(e.vikunjaId, marked.guid);
         body = /* @__PURE__ */ __name(async () => {
           const fix = {};
           if (!marked.task.done && sv.done) fix.done = true;
@@ -845,12 +906,12 @@ var plugins = (() => {
       } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
         op = "resolve";
         body = /* @__PURE__ */ __name(async () => {
-          if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null);
+          if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null, pair.projectId);
           await drop();
         }, "body");
       } else if (e.side === "thymer") {
         let cur = remoteById.get(e.vikunjaId) ?? null;
-        if (!cur) {
+        if (!cur && e.vikunjaId !== 0) {
           try {
             cur = await remote.get(e.vikunjaId);
           } catch (err) {
@@ -866,7 +927,7 @@ var plugins = (() => {
           body = /* @__PURE__ */ __name(async () => {
             const { pg, t } = nest(c.task);
             const guid = await createLine(c.id, t, pg, e.recordGuid);
-            if (c.reserved.length) await remote.park(c.id, null);
+            if (c.reserved.length) await remote.park(c.id, null, pair.projectId);
             await markLine(guid, c.id, t, c.task);
             counts.restored++;
             await drop();
@@ -875,6 +936,7 @@ var plugins = (() => {
       } else {
         side = "vikunja";
         const l = localByGuid.get(e.guid);
+        if (l && e.vikunjaId !== 0) restoredAs.set(e.vikunjaId, l.guid);
         if (l?.meta) {
           op = "resolve";
           body = /* @__PURE__ */ __name(async () => {
@@ -906,9 +968,13 @@ var plugins = (() => {
             counts.parked++;
             return;
           }
-          await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
+          const tomb = await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
           if (del) {
-            await remove();
+            if (await remove() === "stale") {
+              await store.dropLog(pair, "tombstone", tomb);
+              counts.stale++;
+              return;
+            }
             counts.deleted++;
           } else {
             await park("deleted");
@@ -922,28 +988,14 @@ var plugins = (() => {
         /** @type {const} */
         "vikunja"
       ), recordGuid: l.recordGuid, survivor: { ...l.task }, base: l.meta?.base ?? null };
-      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k), () => store.remove(l.guid));
+      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k), () => store.remove(l.guid, pair));
     }
     for (const { r, guid, kind } of j.lostLocal) {
       const lost = { guid, vikunjaId: r.id, side: (
         /** @type {const} */
         "thymer"
       ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k), () => remote.remove(r.id));
-    }
-    for (const d of j.dupRemote) {
-      if (!sameTask(d.winner.task, d.loser.task)) continue;
-      const line = localByGuid.get(d.guid);
-      steps.push({
-        stage: 70,
-        writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
-        async run() {
-          await tombOnce({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null });
-          await remote.remove(d.loser.id);
-          counts.deleted++;
-          counts.repaired++;
-        }
-      });
+      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId));
     }
     for (const { l, kind } of parkLocal) {
       steps.push({
@@ -961,7 +1013,7 @@ var plugins = (() => {
         stage: 70,
         writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
         async run() {
-          await remote.park(r.id, kind);
+          await remote.park(r.id, kind, pair.projectId);
           counts.parked++;
           if (kind === "duplicate") counts.repaired++;
         }
@@ -983,7 +1035,15 @@ var plugins = (() => {
       return;
     }
     rep.plan = plan;
-    if (!await execute(pair, deps, opts, rep, steps)) return;
+    const serverDue = server === null && local.some((l) => l.meta?.vikunjaId !== void 0);
+    const finish = server === FORGOTTEN ? async () => {
+      if (!retry) await store.setServer(pair, deps.config.baseUrl);
+    } : null;
+    if (!await execute(pair, deps, opts, rep, steps, setup, serverDue, finish)) return;
+    if (opts.allowInitialMatch && retry) {
+      rep.halted = "incomplete";
+      rep.reason = "a task changed during the apply; run Activate pair again";
+    }
     if (roles.rebuild && isComplete) await store.clearRebuild(pair);
     for (const l of local) {
       const id = guidToId.get(l.guid);
@@ -995,6 +1055,7 @@ var plugins = (() => {
     }
     for (const [g, id] of guidToId) cache.knownLinks.set(g, id);
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
+    for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g);
     if (isComplete) cache.onePage = listing.onePage;
     cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
     if (listing.maxUpdated !== null && !retry) {
@@ -1003,42 +1064,84 @@ var plugins = (() => {
     }
   }
   __name(run, "run");
+  async function takeLease(pair, deps) {
+    const now = deps.now();
+    const cur = await deps.store.lease(pair);
+    if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) return null;
+    await deps.store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
+    await (deps.sleep ?? timer)(LEASE_CONFIRM_MS);
+    const mine = await deps.store.lease(pair);
+    return mine?.instance === deps.instance ? mine : null;
+  }
+  __name(takeLease, "takeLease");
+  async function renewLease(pair, deps) {
+    const mine = await deps.store.lease(pair);
+    if (mine?.instance !== deps.instance) return null;
+    await deps.store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
+    return mine;
+  }
+  __name(renewLease, "renewLease");
+  async function releaseLease(pair, deps) {
+    try {
+      if ((await deps.store.lease(pair))?.instance === deps.instance) await deps.store.setLease(pair, null);
+    } catch {
+    }
+  }
+  __name(releaseLease, "releaseLease");
   var LEASE_LOST = /* @__PURE__ */ Symbol("lease lost");
-  async function execute(pair, deps, opts, rep, steps) {
+  var CANCELLED = /* @__PURE__ */ Symbol("cancelled");
+  var SERVER_MOVED = /* @__PURE__ */ Symbol("server moved");
+  var serverHalt = /* @__PURE__ */ __name((rep, server) => {
+    rep.halted = "server";
+    rep.reason = server === FORGOTTEN ? "the links are forgotten; Activate pair matches the tasks by title and due date" : `the links belong to ${server}`;
+  }, "serverHalt");
+  async function execute(pair, deps, opts, rep, steps, setup, setupDue, finish) {
     const { store } = deps;
     const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
-    if (steps.length && rep.breaker && !authorized) {
+    const writes = steps.length > 0 || setupDue || finish !== null;
+    if (writes && rep.breaker && !authorized) {
       rep.halted = "breaker";
+      return false;
+    }
+    if (writes && deps.cancelled?.()) {
+      rep.halted = "cancelled";
       return false;
     }
     let lastRenew = 0;
     let held = false;
-    const sleep = deps.sleep ?? timer;
     try {
-      if (steps.length) {
-        const now = deps.now();
-        const cur = await store.lease(pair);
-        if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) {
+      if (writes) {
+        held = true;
+        const mine = await takeLease(pair, deps);
+        if (!mine) {
+          held = false;
           rep.halted = "lease";
           return false;
         }
-        await store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
-        held = true;
-        await sleep(LEASE_CONFIRM_MS);
-        if ((await store.lease(pair))?.instance !== deps.instance) {
-          rep.halted = "lease";
+        if (serverHalts(mine.server, deps.config.baseUrl, opts.allowInitialMatch)) {
+          serverHalt(rep, mine.server);
           return false;
         }
         lastRenew = deps.now();
       }
+      let movedTo = null;
       const renew = /* @__PURE__ */ __name(async () => {
+        if (deps.cancelled?.()) throw CANCELLED;
         if (deps.now() - lastRenew < LEASE_RENEW_MS) return;
-        if ((await store.lease(pair))?.instance !== deps.instance) throw LEASE_LOST;
-        await store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
+        const mine = await renewLease(pair, deps);
+        if (!mine) throw LEASE_LOST;
+        if (serverHalts(mine.server, deps.config.baseUrl, opts.allowInitialMatch)) {
+          movedTo = mine.server;
+          throw SERVER_MOVED;
+        }
         lastRenew = deps.now();
       }, "renew");
       if (held) deps.remote.onRequest(renew);
       try {
+        if (held) {
+          await renew();
+          await setup();
+        }
         for (const s of steps) {
           await renew();
           await s.run();
@@ -1058,7 +1161,19 @@ var plugins = (() => {
             await store.dropLog(pair, "history", row.id);
           }
         }
+        if (finish) {
+          await renew();
+          await finish();
+        }
       } catch (e) {
+        if (e === CANCELLED) {
+          rep.halted = "cancelled";
+          return false;
+        }
+        if (e === SERVER_MOVED) {
+          serverHalt(rep, movedTo);
+          return false;
+        }
         if (e !== LEASE_LOST) throw e;
         held = false;
         rep.halted = "lease";
@@ -1067,12 +1182,11 @@ var plugins = (() => {
         deps.remote.onRequest(null);
       }
     } finally {
-      if (held) {
-        try {
-          if ((await store.lease(pair))?.instance === deps.instance) await store.setLease(pair, null);
-        } catch {
-        }
-      }
+      if (held) await releaseLease(pair, deps);
+    }
+    if (deps.cancelled?.()) {
+      rep.halted = "cancelled";
+      return false;
     }
     return true;
   }
@@ -1139,6 +1253,8 @@ var plugins = (() => {
   var ROLE_KEY = `${META_KEY}.role`;
   var LEASE_KEY = `${META_KEY}.lease`;
   var ENTRY_KEY = `${META_KEY}.entry`;
+  var SERVER_KEY = `${META_KEY}.server`;
+  var CHOICE_KEY = `${META_KEY}.choice`;
   var ROLES = (
     /** @type {const} */
     ["target", "conflicts", "tombstones"]
@@ -1361,9 +1477,13 @@ var plugins = (() => {
   }
   __name(scan, "scan");
   var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
+  var serverOn = /* @__PURE__ */ __name((claim) => {
+    const url = json(claim?.line.props?.[SERVER_KEY]);
+    return typeof url === "string" ? url : null;
+  }, "serverOn");
   var rolesOf = /* @__PURE__ */ __name((all, pair) => {
     const target = claims(all, pair, "target");
-    return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true };
+    return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
   }, "rolesOf");
   var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...rebuild ? { rebuild } : {} }), "claimJson");
   var inScope = /* @__PURE__ */ __name((s) => !s.claim || s.claim.role === "target", "inScope");
@@ -1417,17 +1537,47 @@ var plugins = (() => {
     }
     __name(claimed, "claimed");
     const tails = /* @__PURE__ */ new Map();
+    const tailOf = /* @__PURE__ */ __name((rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: inScope({ claim: claimOf(lines) }) }), "tailOf");
+    const members = /* @__PURE__ */ new Map();
+    async function inCollection(pair, recGuid, fresh2 = false) {
+      if (!fresh2 && members.get(pair.collectionGuid)?.has(recGuid)) return true;
+      const m = new Set((await (await collection(pair)).getAllRecords()).map((r) => r.guid));
+      members.set(pair.collectionGuid, m);
+      return m.has(recGuid);
+    }
+    __name(inCollection, "inCollection");
+    const logTails = /* @__PURE__ */ new Map();
+    const logRole = /* @__PURE__ */ __name((kind) => kind === "tombstone" ? "tombstones" : "conflicts", "logRole");
     async function logHolder(pair, kind) {
-      const role = kind === "tombstone" ? "tombstones" : "conflicts";
+      const role = logRole(kind);
       return { role, holder: await claimed(pair, role) };
     }
     __name(logHolder, "logHolder");
+    async function dropEntries(lines, ids, op) {
+      logTails.clear();
+      const byGuid = new Map(lines.map((l) => [l.guid, l]));
+      const kids = groupBy(lines, (l) => l.parent_guid);
+      for (const id of ids) {
+        const line = byGuid.get(id);
+        if (!line) continue;
+        const seen = /* @__PURE__ */ new Set([id]);
+        const below = /* @__PURE__ */ __name((g) => (kids.get(g) ?? []).flatMap((l) => {
+          if (seen.has(l.guid)) throw storeError(op, `parent cycle at line ${l.guid}`);
+          seen.add(l.guid);
+          return [...below(l.guid), l];
+        }), "below");
+        for (const l of [...below(id), line]) ok(op, [await l.delete()]);
+      }
+    }
+    __name(dropEntries, "dropEntries");
     const store = (
       /** @satisfies {TaskStore} */
       {
         async list(pair) {
           workspace = null;
           tails.clear();
+          members.clear();
+          logTails.clear();
           const out = [];
           for (const s of await scanPair(pair)) {
             if (!inScope(s)) continue;
@@ -1448,67 +1598,89 @@ var plugins = (() => {
           const line = await located(guid);
           if (!line) return "gone";
           const rec = line.getRecord();
-          if (!(await (await collection(pair)).getAllRecords()).some((r) => r.guid === rec.guid)) return "elsewhere";
+          if (!await inCollection(pair, rec.guid)) return "elsewhere";
           const claim = claimOf(await rec.getLineItems(false));
           return claim && claim.role !== "target" ? "elsewhere" : "in-scope";
         },
         async create(pair, task, meta, parentGuid, recordGuid) {
           let parent = null;
-          let rec;
           let tail;
           if (parentGuid) {
             parent = await fresh("create", parentGuid);
             if (parent.getTaskStatus() === null) throw storeError("create", `parent ${parentGuid} is no task line`);
-            rec = parent.getRecord();
-            tail = tails.get(rec.guid) ?? { rec, lines: await rec.getLineItems(false) };
-            if (!inScope({ claim: claimOf(tail.lines) })) throw storeError("create", `parent ${parentGuid} is in a log record`);
+            const rec2 = parent.getRecord();
+            if (!await inCollection(pair, rec2.guid)) throw storeError("create", `parent ${parentGuid} is outside the pair's collection`);
+            tail = tails.get(rec2.guid) ?? tailOf(rec2, await rec2.getLineItems(false));
+            if (!tail.scoped) throw storeError("create", `parent ${parentGuid} is in a log record`);
           } else {
-            const cached = recordGuid ? void 0 : tails.get(known.get(pair.id)?.target[0] ?? "");
-            const home = cached ?? (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : void 0) ?? await claimed(pair, "target");
-            if (!home) throw storeError("create", "target record missing");
-            rec = home.rec;
-            tail = { rec, lines: home.lines };
+            tail = recordGuid ? void 0 : tails.get(known.get(pair.id)?.target[0] ?? "");
+            if (!tail) {
+              const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : void 0) ?? await claimed(pair, "target");
+              if (!home) throw storeError("create", "target record missing");
+              tail = tailOf(home.rec, home.lines);
+            }
           }
+          const { rec, last } = tail;
           tails.set(rec.guid, tail);
-          const lines = tail.lines;
-          const after = lastChild(lines, parent ? parent.guid : null);
-          const line = await createLine(rec, parent, after, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null);
+          const under = parent ? parent.guid : null;
+          const line = await createLine(rec, parent, last.get(under) ?? null, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null);
           ok("create", [line]);
           const made = (
             /** @type {PluginLineItem} */
             line
           );
-          lines.push(made);
+          last.set(under, made);
           if (task.done) ok("create", [await made.setTaskStatus("done")]);
           let prev = null;
           for (const text of noteTexts(task.description)) {
             prev = await createLine(rec, made, prev, "text", noteSegments(text), null);
             ok("create", [prev]);
-            lines.push(
+            last.set(
+              made.guid,
               /** @type {PluginLineItem} */
               prev
             );
           }
           return made.guid;
         },
-        /** @param {Pair} [pair] known: a new parent in another collection is out of scope (bj6.111) */
+        /** @param {Pair} [pair] known: a line or a new parent outside the pair's collection is out of scope (bj6.111, bj6.200) */
         async update(guid, changed, expect, parentGuid, pair) {
           const hit = await data.getLineItem(guid);
-          const line = hit ?? await lineOf(data, guid);
-          if (!line || line.getTaskStatus() === null) return "stale";
-          const rec = line.getRecord();
-          const { up, below } = hit ? await line.getTreeContext().then(({ ancestors, descendants }) => ({ up: ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null, below: descendants })) : await rec.getLineItems(false).then((lines) => ({ up: taskAncestor(line, new Map(lines.map((l) => [l.guid, l]))), below: lines }));
-          const kids = below.filter((l) => l.parent_guid === guid);
-          let move = null;
-          if (parentGuid !== void 0 && parentGuid !== up) {
+          const first = hit ?? await lineOf(data, guid);
+          if (!first || first.getTaskStatus() === null) return "stale";
+          const rec = first.getRecord();
+          if (pair && !await inCollection(pair, rec.guid)) return "stale";
+          let dest = null;
+          if (parentGuid !== void 0) {
             const np = parentGuid === null ? null : await lineOf(data, parentGuid);
             if (parentGuid !== null && (!np || np.getTaskStatus() === null)) return "stale";
             const home = np ? np.getRecord() : rec;
             const room = await home.getLineItems(false);
             if (!inScope({ claim: claimOf(room) })) return "stale";
-            if (np && pair && !(await (await collection(pair)).getAllRecords()).some((r) => r.guid === home.guid)) return "stale";
-            move = { np: np ?? rec, after: lastChild(room, parentGuid, guid) };
+            if (np && pair && !await inCollection(pair, home.guid)) return "stale";
+            dest = { np: np ?? rec, room };
           }
+          let up;
+          let below;
+          let line;
+          if (hit) {
+            const tree = await hit.getTreeContext();
+            up = tree.ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null;
+            below = tree.descendants;
+            line = await data.getLineItem(guid);
+          } else {
+            below = await rec.getLineItems(false);
+            line = below.find((l) => l.guid === guid);
+            up = line ? taskAncestor(line, new Map(below.map((l) => [l.guid, l]))) : null;
+          }
+          if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return "stale";
+          const kids = below.filter((l) => l.parent_guid === guid);
+          const move = dest && parentGuid !== up ? { np: dest.np, after: lastChild(
+            dest.room,
+            /** @type {string | null} */
+            parentGuid,
+            guid
+          ) } : null;
           const parents = parentSet(below);
           const notes = kids.filter((k) => isNote(k, parents));
           const { task: read } = readLine(sdk, line, notes);
@@ -1573,11 +1745,14 @@ var plugins = (() => {
           )]);
           if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
         },
-        async remove(guid) {
+        /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */
+        async remove(guid, pair) {
           tails.clear();
           const line = await fresh("remove", guid);
           const rec = line.getRecord();
+          if (pair && !await inCollection(pair, rec.guid, true)) return "stale";
           const lines = await rec.getLineItems(false);
+          if (pair && !inScope({ claim: claimOf(lines) })) return "stale";
           const parents = parentSet(lines);
           const kids = lines.filter((l) => l.parent_guid === guid);
           const above = parentOf(line);
@@ -1591,11 +1766,12 @@ var plugins = (() => {
           ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
           ok("remove", [await line.delete()]);
+          return "done";
         },
         async lease(pair) {
           const target = await claimed(pair, "target");
           const l = json(target?.claim?.line.props?.[LEASE_KEY]);
-          return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until } : null;
+          return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until, server: serverOn(target?.claim) } : null;
         },
         async setLease(pair, lease) {
           const target = await claimed(pair, "target");
@@ -1603,25 +1779,34 @@ var plugins = (() => {
           ok("setLease", [await target.claim.line.setMetaProperty(LEASE_KEY, lease ? JSON.stringify(lease) : null)]);
         },
         async log(pair, kind, entry) {
-          const { role, holder } = await logHolder(pair, kind);
-          if (!holder) throw storeError("log", `no ${role} record`);
+          const key = `${pair.id}
+${logRole(kind)}`;
           const e = (
             /** @type {any} */
             entry
           );
           const show = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "show");
           const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
-          const rec = holder.rec;
-          const line = await createLine(rec, null, lastChild(holder.lines, null), kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+          const add = /* @__PURE__ */ __name((t) => createLine(t.rec, null, t.last, kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) }), "add");
+          let tail = logTails.get(key);
+          let line = tail ? await add(tail).catch(() => null) : null;
+          if (!line || !tail) {
+            const { role, holder } = await logHolder(pair, kind);
+            if (!holder) throw storeError("log", `no ${role} record`);
+            tail = { rec: holder.rec, last: lastChild(holder.lines, null) };
+            line = await add(tail);
+          }
+          const rec = tail.rec;
           ok("log", [line]);
           const made = (
             /** @type {PluginLineItem} */
             line
           );
+          logTails.set(key, { rec, last: made });
           if (kind === "conflict") {
-            const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], null);
+            const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], { [CHOICE_KEY]: "local" });
             ok("log", [local]);
-            ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], null)]);
+            ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
           }
           return made.guid;
         },
@@ -1630,26 +1815,59 @@ var plugins = (() => {
           if (!holder) return [];
           const ticked = /* @__PURE__ */ __name((l) => l?.getTaskStatus() === "done", "ticked");
           const kids = groupBy(holder.lines, (l) => l.parent_guid);
-          return holder.lines.flatMap((l) => {
-            const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
-            if (!e || e.kind !== kind) return [];
-            const [local, remote] = kids.get(l.guid) ?? [];
-            const picked = kind === "tombstone" ? ticked(l) : kind === "history" ? null : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
-            return [{ id: l.guid, entry: e.entry, picked }];
-          });
+          return holder.lines.flatMap(
+            /** @returns {LogRow[]} */
+            (l) => {
+              const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
+              if (!e || e.kind !== kind) return [];
+              if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? ticked(l) : null }];
+              const choices = kids.get(l.guid) ?? [];
+              const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== void 0);
+              const choice = /* @__PURE__ */ __name((side) => sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1], "choice");
+              const local = choice("local");
+              const remote = choice("remote");
+              const picked = ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+              return [{ id: l.guid, entry: e.entry, picked, ...local && remote ? {} : { incomplete: true } }];
+            }
+          );
         },
         async dropLog(pair, kind, id) {
           const { holder } = await logHolder(pair, kind);
-          const line = holder?.lines.find((l) => l.guid === id);
-          if (!holder || !line) return;
-          const kids = groupBy(holder.lines, (l) => l.parent_guid);
-          const seen = /* @__PURE__ */ new Set([id]);
-          const below = /* @__PURE__ */ __name((g) => (kids.get(g) ?? []).flatMap((l) => {
-            if (seen.has(l.guid)) throw storeError("dropLog", `parent cycle at line ${l.guid}`);
-            seen.add(l.guid);
-            return [...below(l.guid), l];
-          }), "below");
-          for (const l of [...below(id), line]) ok("dropLog", [await l.delete()]);
+          if (holder) await dropEntries(holder.lines, [id], "dropLog");
+        },
+        async server(pair) {
+          return serverOn((await claimed(pair, "target"))?.claim);
+        },
+        async setServer(pair, url) {
+          const target = await claimed(pair, "target");
+          if (!target?.claim) throw storeError("setServer", "target record missing");
+          ok("setServer", [await target.claim.line.setMetaProperty(SERVER_KEY, url === null ? null : JSON.stringify(url))]);
+        },
+        /**
+         * Forget every link of the pair (bj6.196: the new address is another server). No task line goes; a tombstone keeps
+         * its row with Vikunja id 0, so a restore makes a new task. The stored server is FORGETTING first and FORGOTTEN
+         * last: an interruption at any point leaves a marker, and every automatic run stays halted (bj6.267).
+         */
+        async forgetLinks(pair) {
+          tails.clear();
+          const all = await scanPair(pair);
+          const line = claims(all, pair, "target")[0]?.claim?.line;
+          const stamp2 = /* @__PURE__ */ __name(async (v) => {
+            if (line) ok("forgetLinks", [await line.setMetaProperty(SERVER_KEY, JSON.stringify(v))]);
+          }, "stamp");
+          await stamp2(FORGETTING);
+          for (const s of all.filter(inScope)) {
+            for (const l of s.lines) if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) ok("forgetLinks", [await l.setMetaProperty(META_KEY, null)]);
+          }
+          const entryOf = /* @__PURE__ */ __name((l) => parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null, "entryOf");
+          for (const s of claims(all, pair, "tombstones")) {
+            for (const l of s.lines) {
+              const e = entryOf(l);
+              if (e?.kind === "tombstone" && e.entry?.vikunjaId !== 0) ok("forgetLinks", [await l.setMetaProperty(ENTRY_KEY, JSON.stringify({ ...e, entry: { ...e.entry, vikunjaId: 0 } }))]);
+            }
+          }
+          for (const s of claims(all, pair, "conflicts")) await dropEntries(s.lines, s.lines.filter((l) => entryOf(l)?.kind === "conflict").map((l) => l.guid), "forgetLinks");
+          await stamp2(FORGOTTEN);
         },
         async roles(pair) {
           return remember(pair, await scanPair(pair));
@@ -1834,32 +2052,35 @@ var plugins = (() => {
     };
   }
   __name(toRemote, "toRemote");
-  function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS }) {
+  function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, pace = {} }) {
     const base = normalizeBase(baseUrl, origin);
     const api = `${base}/api/v1`;
     const baseOrigin = new URL(base).origin;
     const redact2 = /* @__PURE__ */ __name((s) => token ? String(s).split(token).join("***") : String(s), "redact");
     const fail = /* @__PURE__ */ __name((cls, status, message) => ({ class: cls, ...status === void 0 ? {} : { status }, message: redact2(message) }), "fail");
     const wrong = /* @__PURE__ */ __name((what, kind) => fail("server", void 0, `${what}: the answer is not a ${kind}`), "wrong");
+    const hasId = /* @__PURE__ */ __name((b) => b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number", "hasId");
+    const isNamed = /* @__PURE__ */ __name((b) => hasId(b) && typeof b.title === "string", "isNamed");
+    const absentOrAll = /* @__PURE__ */ __name((v, ok2) => v === void 0 || v === null || Array.isArray(v) && v.every(ok2), "absentOrAll");
+    const isRow = /* @__PURE__ */ __name((b) => isNamed(b) && absentOrAll(b.labels, isNamed) && absentOrAll(b.related_tasks?.parenttask, hasId), "isRow");
     const arr = /* @__PURE__ */ __name((r, what) => {
       if (r.body === null) return [];
-      if (Array.isArray(r.body)) return r.body;
+      if (Array.isArray(r.body) && r.body.every(isRow)) return r.body;
       throw wrong(what, "list");
     }, "arr");
     const row = /* @__PURE__ */ __name((r, what, kind) => {
-      const b = r.body;
-      if (b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number") return b;
+      if (isRow(r.body)) return r.body;
       throw wrong(what, kind);
     }, "row");
-    let lastStart = -Infinity;
     let tail = Promise.resolve();
     let compositeOk = true;
     let labelIndex = null;
     let hook = null;
     async function once(method, path, { query, body, auth = true }) {
-      const gap = lastStart + MIN_GAP_MS - now();
-      if (gap > 0) await sleep(gap);
-      lastStart = now();
+      const at = Math.max(now(), (pace.at ?? -Infinity) + MIN_GAP_MS);
+      pace.at = at;
+      if (at > now()) await sleep(at - now());
+      pace.at = Math.max(pace.at, now());
       const what = `${method} ${path}`;
       const headers = { accept: "application/json" };
       if (auth) headers.authorization = `Bearer ${token}`;
@@ -1927,6 +2148,7 @@ var plugins = (() => {
       return Number.isFinite(total) && total > 0 ? page < total : count > 0;
     }
     __name(more, "more");
+    const promised = /* @__PURE__ */ __name((r, page) => page < Number(r.headers.get("x-pagination-total-pages")), "promised");
     async function paged(path, query, add) {
       const seen = /* @__PURE__ */ new Set();
       for (let page = 1; ; page++) {
@@ -1937,6 +2159,7 @@ var plugins = (() => {
           seen.add(row2.id);
           add(row2);
         }
+        if (seen.size === before && promised(r, Math.max(1, page - 1))) throw fail("server", void 0, `GET ${path}: page ${page} adds nothing and more are promised, the listing is incomplete`);
         if (seen.size === before || !more(r, page, rows.length)) return page;
       }
     }
@@ -1969,6 +2192,7 @@ var plugins = (() => {
     __name(labelId, "labelId");
     const setLabels2 = /* @__PURE__ */ __name((id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } }), "setLabels");
     const addParent = /* @__PURE__ */ __name((id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true }), "addParent");
+    const outside = /* @__PURE__ */ __name((raw, projectId) => projectId !== void 0 && raw.project_id !== projectId, "outside");
     const remote = {
       /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
       async projects() {
@@ -2030,7 +2254,7 @@ var plugins = (() => {
             pages++;
             const rows = arr(r, "GET /tasks");
             if (rows.length && rows.every((t) => found.has(t.id))) {
-              needsFull = rows.length > 1 && rows.length >= prev;
+              needsFull = promised(r, 1) || rows.length > 1 && rows.length >= prev;
               break;
             }
             prev = rows.length;
@@ -2075,9 +2299,9 @@ var plugins = (() => {
         if (t.parent !== null) await addParent(id, t.parent);
         return id;
       },
-      async update(id, changed, expect, markerGuid) {
+      async update(id, changed, expect, markerGuid, projectId) {
         const raw = await getRaw(id);
-        if (!raw) return "stale";
+        if (!raw || outside(raw, projectId)) return "stale";
         const cur = toRemote(raw);
         if (!sameTask(cur.task, expect)) return "stale";
         const body = { ...raw };
@@ -2113,9 +2337,9 @@ var plugins = (() => {
         }
         return "done";
       },
-      async park(id, kind) {
+      async park(id, kind, projectId) {
         const raw = await getRaw(id);
-        if (!raw) return;
+        if (!raw || outside(raw, projectId)) return;
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []
@@ -2130,8 +2354,20 @@ var plugins = (() => {
           if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
         }
       },
-      async remove(id) {
+      async remove(id, projectId) {
+        if (projectId !== void 0) {
+          let raw;
+          try {
+            raw = await getRaw(id);
+          } catch (e) {
+            if (isTyped(e) && /** @type {RemoteError} */
+            e.class === "missing") return "done";
+            throw e;
+          }
+          if (!raw || outside(raw, projectId)) return "stale";
+        }
         await request("DELETE", `/tasks/${id}`);
+        return "done";
       },
       onRequest(fn) {
         hook = fn;
@@ -2150,6 +2386,7 @@ var plugins = (() => {
   var ASK_MS = 12e4;
   var LOAD_DELAY_MS = 3e3;
   var BUSY = "Another window runs this pair";
+  var LEASED = "Another window or device runs this pair";
   var NO_TOKEN = "Set the server address and token in the settings first.";
   var ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
   var HALTS = (
@@ -2159,7 +2396,10 @@ var plugins = (() => {
       breaker: "deletion breaker: run Sync now to confirm",
       inactive: "pair is inactive: run Activate pair",
       "target-missing": "target record missing: run Activate pair",
-      "plan-changed": "the plan changed"
+      "plan-changed": "the plan changed",
+      incomplete: "activation not finished",
+      server: "the server address changed: run Activate pair to decide",
+      cancelled: "stopped: the plugin was unloaded"
     }
   );
   var lastFullKey = /* @__PURE__ */ __name((id) => `${KEY}.lastFull.${id}`, "lastFullKey");
@@ -2231,7 +2471,7 @@ var plugins = (() => {
     const e = r.errors[0];
     if (e) return `Sync failed (${e.class}): ${e.message}`;
     if (r.halted === "config") return `Configuration problem: ${r.reason ?? "invalid"}`;
-    if (r.halted) return HALTS[r.halted] ?? `halted: ${r.halted}`;
+    if (r.halted) return `${HALTS[r.halted] ?? `halted: ${r.halted}`}${r.reason ? ` (${r.reason})` : ""}`;
     const counts = Object.entries(r.counts ?? {}).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(", ");
     const warn = r.cycles ? ` (warning: ${r.cycles} in parent cycles synced without the parent link)` : "";
     return `${r.mode === "dry" ? "Dry run" : "Synced"} ${(/* @__PURE__ */ new Date()).toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
@@ -2268,6 +2508,12 @@ var plugins = (() => {
     bar = null;
     /** Set by onUnload: runs queued on the chain must not start in the old instance. */
     unloaded = false;
+    /** Set when the first connection check ends: automatic runs wait for it, so a rejected token is sent once (bj6.212). */
+    checked = false;
+    /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number }} */
+    pace = {};
+    /** The lease confirmation wait of the server question; undefined: the engine's timer. @type {((ms: number) => Promise<void>) | undefined} */
+    sleep;
     lastText = "not synced yet";
     warning = "";
     onLoad() {
@@ -2296,7 +2542,10 @@ var plugins = (() => {
       window.addEventListener("focus", onFocus);
       this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
       const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 6e4);
-      const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => this.all({ type: "load" })), LOAD_DELAY_MS);
+      const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
+        this.checked = true;
+        this.all({ type: "load" });
+      }), LOAD_DELAY_MS);
       this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
     }
     onUnload() {
@@ -2316,7 +2565,7 @@ var plugins = (() => {
     all(ev) {
       for (const pair of this.cfg.pairs) {
         const d = this.dispatch(pair, ev);
-        if (d.run) this.autoRun(pair, d.run);
+        if (d.run && this.checked) this.autoRun(pair, d.run);
       }
     }
     /** An automatic run: apply mode, no initial matching, no breaker confirmation. @param {Pair} pair @param {RunKind} kind */
@@ -2358,7 +2607,7 @@ var plugins = (() => {
               if (loud) this.show(made.error);
               return null;
             }
-            return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, config: this.cfg, authBaseUrl: made.auth.baseUrl });
+            return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, sleep: this.sleep, config: this.cfg, authBaseUrl: made.auth.baseUrl, cancelled: /* @__PURE__ */ __name(() => this.unloaded, "cancelled") });
           });
         } catch (e) {
           this.setStatus(describe(e));
@@ -2407,7 +2656,7 @@ var plugins = (() => {
       if (!auth) return { error: NO_TOKEN };
       if (auth.baseUrl !== this.cfg.baseUrl) return { error: ADDRESS_DIFFERS };
       try {
-        return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), origin: globalThis.location?.origin ?? "" }), auth };
+        return { remote: createRemote({ baseUrl: auth.baseUrl, token: auth.token, fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), origin: globalThis.location?.origin ?? "", pace: this.pace }), auth };
       } catch (e) {
         const fix = e && typeof e === "object" && "fix" in e ? ` ${String(e.fix)}` : "";
         return { error: `${describe(e)}${fix}` };
@@ -2456,7 +2705,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
             { kind: "full", mode: "dry", errors: [] }
           );
         } catch (e) {
-          if (!(e && typeof e === "object" && "class" in e)) throw e;
+          if (!isTyped(e)) throw e;
           return (
             /** @type {RunReport} */
             { kind: "full", mode: "dry", errors: [e] }
@@ -2485,7 +2734,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
             break;
           }
           roles = await this.store.roles(p);
-          if (!roles.target.length) {
+          if (!roles.target.length || await this.linkedElsewhere(p, this.cfg.baseUrl, this.cfg.baseUrl)) {
             pair = p;
             break;
           }
@@ -2496,7 +2745,6 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
         return this.show(describe(e));
       }
       if (!pair || !roles) return this.cfg.pairs.length ? this.show("Every pair is already active.") : void 0;
-      const wasActive = pair.active;
       if (!roles.target.length) {
         const open = await this.openFreeRecord(pair);
         if (open && await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
@@ -2508,7 +2756,12 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
           await this.store.ensureRecords(pair, { createTarget: name });
         }
       }
-      let r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }));
+      const dry = /* @__PURE__ */ __name(() => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false })), "dry");
+      let r = await dry();
+      if (r?.halted === "server") {
+        if (!await this.moveServer([pair], this.cfg.baseUrl)) return;
+        r = await dry();
+      }
       const needsConfirm = /* @__PURE__ */ __name((x) => !!x && !x.errors.length && (x.halted === "plan-changed" || x.mode === "dry" && !x.halted), "needsConfirm");
       while (r && needsConfirm(r)) {
         const plan = r.plan ?? [];
@@ -2516,7 +2769,7 @@ ${list}`, "Confirm")) await this.syncNow(pair, r.plan ?? []);
 ${planLines(plan)}`, "Confirm")) return;
         r = await this.runCommand(pair, (deps) => sync(pair, deps, { mode: "apply", kind: "full", allowInitialMatch: true, confirmBreaker: false, confirmedPlan: plan }));
       }
-      if (!r || r.errors.length || r.halted || wasActive) return;
+      if (!r || r.errors.length || r.halted || pair.active) return;
       await this.saveConfig({ ...this.cfg, pairs: this.cfg.pairs.map((p) => p.id === pair.id ? { ...p, active: true } : p) });
     }
     async testConnection() {
@@ -2547,7 +2800,8 @@ ${planLines(plan)}`, "Confirm")) return;
       if (!guid) return this.show(roles.target.length ? "The record does not exist yet. Run Sync now: an applied sync creates it." : "The record does not exist yet. Run Activate pair first.");
       const panel = await withTimeout(this.ui.createPanel(), "createPanel");
       if (!panel) return this.show("Thymer made no panel.");
-      await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo");
+      const went = await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo");
+      if (went === false) this.show("Thymer did not open the record.");
     }
     // ---- settings ----------------------------------------------------------------------
     async openSettings() {
@@ -2657,7 +2911,8 @@ ${planLines(plan)}`, "Confirm")) return;
       if ("error" in made) return [];
       try {
         return await made.remote.projects();
-      } catch {
+      } catch (e) {
+        if (isTyped(e) && e.class === "auth") this.haltAuth();
         return [];
       }
     }
@@ -2667,7 +2922,7 @@ ${planLines(plan)}`, "Confirm")) return;
       const token = typedToken.trim();
       const auth = readAuth();
       try {
-        createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch") });
+        createRemote({ baseUrl: next.baseUrl, token: token || auth?.token || "unused", fetch: /* @__PURE__ */ __name((input, init) => globalThis.fetch(input, init), "fetch"), pace: this.pace });
       } catch (e) {
         this.show(`${describe(e)} ${e && typeof e === "object" && "fix" in e ? String(e.fix) : ""}`);
         return false;
@@ -2683,18 +2938,126 @@ ${planLines(plan)}`, "Confirm")) return;
         return false;
       }
       if (rebind && auth && !await this.ask("Server address", `Send the token to ${next.baseUrl}?`, "Confirm")) return false;
+      if (next.baseUrl !== this.cfg.baseUrl) {
+        const linked = [];
+        for (const p of this.cfg.pairs) if (next.pairs.some((q) => q.id === p.id) && await this.linkedElsewhere(p, next.baseUrl, this.cfg.baseUrl)) linked.push(p);
+        if (linked.length && !await this.moveServer(linked, next.baseUrl)) return false;
+      }
+      const before = localStorage.getItem(AUTH_KEY);
       if (token) localStorage.setItem(AUTH_KEY, JSON.stringify({ baseUrl: next.baseUrl, token }));
-      if (!same(next, this.cfg)) await this.saveConfig(next);
-      else if (token) this.all({ type: "token" });
+      if (!same(next, this.cfg)) {
+        if (await this.saveConfig(next)) return true;
+        if (before === null) localStorage.removeItem(AUTH_KEY);
+        else localStorage.setItem(AUTH_KEY, before);
+        return false;
+      }
+      if (token) this.all({ type: "token" });
       return true;
     }
-    /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next */
+    /**
+     * Whether the pair's links may belong to another server than `url` (bj6.196). Links made before the address was stored
+     * leave none: then a target record and an address change from `old` count.
+     * @param {Pair} pair @param {string} url @param {string} old
+     */
+    async linkedElsewhere(pair, url, old) {
+      const stored = await this.store.server(pair);
+      return serverMoved(stored, url) || stored === null && old !== url && (await this.store.roles(pair)).target.length > 0;
+    }
+    /**
+     * The server question (bj6.196). Same server: the links stay and `url` is stored as theirs. Another server: the links
+     * are forgotten (no task is deleted) and the stored FORGOTTEN halts every run but Activate pair's (bj6.267); nothing is
+     * saved and no active flag changes. A failed store call is told and keeps the saved address.
+     * A pair already FORGOTTEN has nothing to decide. A forget that was interrupted is finished without the question:
+     * "same" would keep half of the links (bj6.246); only the other pairs are asked about (bj6.249).
+     * Another device may write while the question is open: the server read under the lease decides each pair (bj6.272).
+     * The writes hold the pair lease a run holds, under the question's own owner ID, so no run of another device or of this
+     * one overlaps them or releases it (bj6.266, bj6.269): every lease is taken first, so a lease held elsewhere changes nothing.
+     * @param {Pair[]} pairs @param {string} url
+     * @returns {Promise<Set<string> | null>} the IDs of the pairs whose links are forgotten now; null: no answer or a failed store call
+     */
+    async moveServer(pairs, url) {
+      const todo = [];
+      const forgot = /* @__PURE__ */ new Set();
+      let asked = false;
+      for (const p of pairs) {
+        const stored = await this.store.server(p);
+        if (stored === FORGOTTEN) continue;
+        todo.push(p);
+        asked ||= stored !== FORGETTING;
+      }
+      const yes = asked ? await this.ask("Server address", `Is this the same Vikunja server at a new address? New address: ${url}. Same server: the links stay. Another server: the links are forgotten and no task is deleted; syncing stops until Activate pair matches tasks by title and due date.`, "Same server", "Another server") : true;
+      if (yes === null) return null;
+      const held = [];
+      const read = /* @__PURE__ */ new Map();
+      try {
+        try {
+          for (const p of todo) {
+            held.push(p);
+            await this.serial(p, async () => {
+              const mine = await takeLease(p, this.leaseDeps());
+              if (mine) return void read.set(p.id, mine.server);
+              held.pop();
+              throw new Error(LEASED);
+            });
+          }
+        } catch (e) {
+          this.show(`The server address is not changed: ${describe(e)}`);
+          return null;
+        }
+        try {
+          for (const p of todo) {
+            this.caches.delete(p.id);
+            Object.assign(this.pairState(p.id), { pending: null, authHalt: false });
+            const stored = read.get(p.id);
+            if (stored === FORGOTTEN) continue;
+            const forget = !yes || stored === FORGETTING;
+            if (forget) forgot.add(p.id);
+            await this.leasedWrite(p, () => forget ? this.store.forgetLinks(p) : this.store.setServer(p, url));
+          }
+        } catch (e) {
+          this.show(`The server address is not changed: ${describe(e)}${forgot.size ? ". If links were forgotten in part, syncing stays stopped until Activate pair." : ""}`);
+          return null;
+        }
+        if (forgot.size) this.show("The links are forgotten; no task was deleted. Syncing stops until Activate pair matches tasks by title and due date.");
+        return forgot;
+      } finally {
+        for (const p of held) await releaseLease(p, this.leaseDeps());
+      }
+    }
+    /** The engine's lease rules for the server question (bj6.266), under its own owner ID (bj6.269). */
+    leaseDeps() {
+      return { store: this.store, instance: `${this.instance}:server`, now: Date.now, sleep: this.sleep };
+    }
+    /** A server-question write under the pair's lock, after a renewal of the lease `moveServer` took. @param {Pair} pair @param {() => Promise<void>} fn */
+    leasedWrite(pair, fn) {
+      return this.serial(pair, async () => {
+        const deps = this.leaseDeps();
+        const mine = await renewLease(pair, deps);
+        if (!mine || mine.until <= deps.now()) throw new Error(LEASED);
+        await fn();
+      });
+    }
+    /**
+     * Store writes outside a run (the server question): after the runs queued on the chain and under the pair's lock, so
+     * no run of this window or another one writes links between them (bj6.247). A held lock rejects.
+     * @param {Pair} pair @param {() => Promise<void>} fn @returns {Promise<void>}
+     */
+    serial(pair, fn) {
+      const job = this.chain.then(() => this.locked(pair, false, async () => (await fn(), true))).then((done) => {
+        if (!done) throw new Error(BUSY);
+      });
+      this.chain = job.catch(() => null);
+      return job;
+    }
+    /** Saving the configuration reloads the plugin (Q13), so nothing may rely on this instance afterwards. @param {Config} next @returns {Promise<boolean>} false: Thymer refused (told) */
     async saveConfig(next) {
       const me = (
         /** @type {PluginGlobalPluginAPI} */
         this.data.getPluginByGuid(this.getGuid())
       );
-      await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration");
+      if (await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration") !== false) return true;
+      this.show("Thymer did not save the configuration.");
+      return false;
     }
     // ---- messages ----------------------------------------------------------------------
     /** @param {string} text */
@@ -2708,8 +3071,8 @@ ${planLines(plan)}`, "Confirm")) return;
     show(text) {
       this.ui.addToaster({ title: "Vikunja Sync", message: redact(text), dismissible: true, autoDestroyTime: 1e4 });
     }
-    /** @param {string} title @param {string} message @param {string} primaryLabel @returns {Promise<boolean>} */
-    ask(title, message, primaryLabel) {
+    /** @param {string} title @param {string} message @param {string} primaryLabel @param {string} [cancelLabel] @returns {Promise<boolean | null>} null: no answer in 120 s */
+    ask(title, message, primaryLabel, cancelLabel = "Cancel") {
       return new Promise((resolve) => {
         let toaster;
         const end = /* @__PURE__ */ __name((v) => {
@@ -2717,8 +3080,8 @@ ${planLines(plan)}`, "Confirm")) return;
           toaster?.destroy();
           resolve(v);
         }, "end");
-        const giveUp = setTimeout(() => end(false), ASK_MS);
-        toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel: "Cancel", onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
+        const giveUp = setTimeout(() => end(null), ASK_MS);
+        toaster = this.ui.addToaster({ title, message: redact(message), dismissible: false, primaryLabel, cancelLabel, onPrimary: /* @__PURE__ */ __name(() => end(true), "onPrimary"), onCancel: /* @__PURE__ */ __name(() => end(false), "onCancel") });
       });
     }
     /** @param {() => Promise<unknown>} fn */

@@ -14,13 +14,18 @@ import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, isLoopbac
  * @typedef {import("./engine.js").RemoteError} RemoteError
  * @typedef {import("./engine.js").ReservedKind} ReservedKind
  * @typedef {import("./engine.js").TaskRemote} TaskRemote
- * @typedef {TaskRemote & { projects(): Promise<Array<{ id: number, title: string }>> }} VikunjaRemote The port plus the project list the settings panel needs.
+ * @typedef {Omit<TaskRemote, "update" | "park"> & {
+ *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number): Promise<"done" | "stale">,
+ *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<void>,
+ *   projects(): Promise<Array<{ id: number, title: string }>>,
+ * }} VikunjaRemote The port plus the project list the settings panel needs; `projectId` is the pair's project, and a task of another one is not written.
  * @typedef {{ class: "insecure", message: string, origin: string, fix: string }} InsecureError
  * @typedef {{ baseUrl: string, token: string, fetch: typeof fetch, origin?: string,
  *   sleep?: (ms: number) => Promise<void>, now?: () => number, random?: () => number,
- *   timeoutMs?: number }} RemoteOptions
- *   `origin` is the plugin's own origin, named in the CORS fix. The other optional fields
- *   are for tests: the clock, the sleep, the jitter source and the request timeout.
+ *   timeoutMs?: number, pace?: { at?: number } }} RemoteOptions
+ *   `origin` is the plugin's own origin, named in the CORS fix. `pace` holds the last request
+ *   start: remotes given the same object share one pace. The other optional fields are for
+ *   tests: the clock, the sleep, the jitter source and the request timeout.
  */
 
 /** Pause between two request starts: about 3 per second (the design's Q7 note: 550 requests in a few minutes took the author's server down). */
@@ -200,7 +205,7 @@ function toRemote(t) {
  * @param {RemoteOptions} o
  * @returns {VikunjaRemote}
  */
-export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS }) {
+export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, pace = {} }) {
   const base = normalizeBase(baseUrl, origin);
   const api = `${base}/api/v1`;
   const baseOrigin = new URL(base).origin;
@@ -211,20 +216,26 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
 
   /** The one error for an answer of the wrong shape. @param {string} what e.g. "GET /labels" @param {string} kind */
   const wrong = (what, kind) => fail("server", undefined, `${what}: the answer is not a ${kind}`);
-  /** A list answer: `null` is an empty list, anything else that is no array is a server error. @param {{ body: any }} r @param {string} what @returns {any[]} */
+  /** An object with a numeric id. @param {any} b */
+  const hasId = (b) => b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number";
+  /** @param {any} b */
+  const isNamed = (b) => hasId(b) && typeof b.title === "string";
+  /** A nested list the adapter reads: absent, or all entries good. @param {unknown} v @param {(x: any) => boolean} ok */
+  const absentOrAll = (v, ok) => v === undefined || v === null || (Array.isArray(v) && v.every(ok));
+  /** A task, project or label: an id and a title, and a task's labels and parents as sound. A parent needs only its id. @param {any} b */
+  const isRow = (b) => isNamed(b) && absentOrAll(b.labels, isNamed) && absentOrAll(b.related_tasks?.parenttask, hasId);
+  /** A list answer: `null` is an empty list, anything else that is no array of rows is a server error. @param {{ body: any }} r @param {string} what @returns {any[]} */
   const arr = (r, what) => {
     if (r.body === null) return [];
-    if (Array.isArray(r.body)) return r.body;
+    if (Array.isArray(r.body) && r.body.every(isRow)) return r.body;
     throw wrong(what, "list");
   };
-  /** A single row (a task or a label): an object with a numeric id, else a server error. @param {{ body: any }} r @param {string} what @param {string} kind @returns {any} */
+  /** A single row (a task or a label): a sound row, else a server error. @param {{ body: any }} r @param {string} what @param {string} kind @returns {any} */
   const row = (r, what, kind) => {
-    const b = r.body;
-    if (b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number") return b;
+    if (isRow(r.body)) return r.body;
     throw wrong(what, kind);
   };
 
-  let lastStart = -Infinity;
   let tail = Promise.resolve();
   let compositeOk = true;
   /** @type {Map<string, { id: number, title: string }> | null} */
@@ -238,9 +249,11 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
    * @returns {Promise<{ ok: true, body: any, headers: Headers } | { ok: false, err: RemoteError, wait?: number }>}
    */
   async function once(method, path, { query, body, auth = true }) {
-    const gap = lastStart + MIN_GAP_MS - now();
-    if (gap > 0) await sleep(gap);
-    lastStart = now();
+    // The slot is taken before the sleep, so remotes that share `pace` never take the same one.
+    const at = Math.max(now(), (pace.at ?? -Infinity) + MIN_GAP_MS);
+    pace.at = at;
+    if (at > now()) await sleep(at - now());
+    pace.at = Math.max(pace.at, now()); // a late timer pushes the next slot
     const what = `${method} ${path}`;
     /** @type {Record<string, string>} */ const headers = { accept: "application/json" };
     if (auth) headers.authorization = `Bearer ${token}`;
@@ -303,9 +316,13 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     return Number.isFinite(total) && total > 0 ? page < total : count > 0; // no header (CORS hides it): only an empty page is the last, the seen-set in paged() stops a proxy that repeats
   }
 
+  /** The server's page count says there are pages after `page`. @param {{ headers: Headers }} r @param {number} page */
+  const promised = (r, page) => page < Number(r.headers.get("x-pagination-total-pages"));
+
   /**
    * Calls `add` once per row with a new id, page after page, until the server says last page
    * or a page adds no new id (a proxy that ignores `page` and hides the total would loop forever).
+   * A page with no new id while the server's page count promises more is an incomplete listing: a server error.
    * Returns the number of requests. @param {string} path @param {string[][]} query @param {(row: any) => void} add @returns {Promise<number>}
    */
   async function paged(path, query, add) {
@@ -318,6 +335,8 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         seen.add(row.id);
         add(row);
       }
+      // The page before this one already promised it, so a repeat of the last page counts too.
+      if (seen.size === before && promised(r, Math.max(1, page - 1))) throw fail("server", undefined, `GET ${path}: page ${page} adds nothing and more are promised, the listing is incomplete`);
       if (seen.size === before || !more(r, page, rows.length)) return page;
     }
   }
@@ -360,6 +379,9 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
 
   /** @param {number} id @param {number} parent */
   const addParent = (id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true });
+
+  /** The caller named the pair's project and the task lies in another one: not the pair's to write. @param {any} raw @param {number} [projectId] */
+  const outside = (raw, projectId) => projectId !== undefined && raw.project_id !== projectId;
 
   /** @type {VikunjaRemote} */
   const remote = {
@@ -420,7 +442,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
           if (rows.length && rows.every((t) => found.has(t.id))) {
             // a page of tasks all seen: ties beyond a page; only a full listing is complete. A shorter page is the repeat of the last rows: the end (no header, bj6.90).
             // shortcut: with no header and no composite filter, k>=2 tasks written in the same second still give prev === k and needsFull true; the page cap is unknown, so that cannot be told from a clamped page. A single row cannot be a clamped page (bj6.117).
-            needsFull = rows.length > 1 && rows.length >= prev;
+            needsFull = promised(r, 1) || (rows.length > 1 && rows.length >= prev);
             break;
           }
           prev = rows.length;
@@ -464,9 +486,9 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return id;
     },
 
-    async update(id, changed, expect, markerGuid) {
+    async update(id, changed, expect, markerGuid, projectId) {
       const raw = await getRaw(id);
-      if (!raw) return "stale"; // not visible: the next run's join reads it as moved
+      if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: the next run's join reads it as moved
       const cur = toRemote(raw);
       if (!sameTask(cur.task, expect)) return "stale";
       // The full task goes back (Q5): everything the API returned, with only the changed fields replaced.
@@ -501,9 +523,9 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return "done";
     },
 
-    async park(id, kind) {
+    async park(id, kind, projectId) {
       const raw = await getRaw(id);
-      if (!raw) return; // not visible: nothing here to park
+      if (!raw || outside(raw, projectId)) return; // not visible or moved: nothing of the pair's here to park
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const name = kind === null ? null : `thymer-${kind}`;
       // Parking removes the link (the marker); un-parking removes the reserved labels.
@@ -518,8 +540,20 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       }
     },
 
-    async remove(id) {
+    async remove(id, projectId) {
+      if (projectId !== undefined) {
+        // Vikunja has no conditional delete: one GET first, as update and park do (bj6.239).
+        let raw;
+        try {
+          raw = await getRaw(id);
+        } catch (e) {
+          if (isTyped(e) && /** @type {RemoteError} */ (e).class === "missing") return "done"; // gone already: a retry after a lost answer (bj6.149)
+          throw e;
+        }
+        if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: not the pair's to delete
+      }
       await request("DELETE", `/tasks/${id}`);
+      return "done";
     },
 
     onRequest(fn) {

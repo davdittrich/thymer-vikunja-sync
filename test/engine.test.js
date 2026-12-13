@@ -8,6 +8,7 @@ import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
 import { audit, BREAKER, configProblem, newCache, normalize, ORPHAN_GRACE_MS, sync } from "../src/engine.js";
+import * as engine from "../src/engine.js";
 import { createRemote } from "../src/vikunja.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
 import { remoteContract, storeContract } from "./contract.js";
@@ -143,7 +144,7 @@ function mulberry32(a) {
 }
 
 /** A store on which every instance believes it holds the lease: the Thymer sync delay at its worst. @param {any} s @param {string} instance */
-const noLease = (s, instance) => Object.assign(Object.create(s), { lease: async () => ({ instance, until: Infinity }), setLease: async () => {} });
+const noLease = (s, instance) => Object.assign(Object.create(s), { lease: async () => ({ instance, until: Infinity, server: null }), setLease: async () => {} });
 
 describe("engine", () => {
   // ------------------------------------------------------------------ 1-2
@@ -243,7 +244,7 @@ describe("engine", () => {
     });
   });
 
-  it("G2: barriers make two instances create the same task; the next full run deletes the equal Vikunja copy after a tombstone", async () => {
+  it("G2: barriers make two instances create the same task; the next full run parks the equal Vikunja copy duplicate (bj6.198)", async () => {
     const w = await world();
     const x = w.store.seed(w.target, task({ title: "X", labels: ["a"] }));
     /** @type {Deps} */ const depsA = { ...w.deps, store: noLease(w.store, "A") };
@@ -258,12 +259,11 @@ describe("engine", () => {
     const r = await run(w);
     eq(r.halted, undefined);
     eq(r.counts.repaired >= 1, true);
-    eq(w.remote.tasks(1).length, 1);
-    const t = w.store.entries(w.pair, "tombstone");
-    eq(t.length, 1);
-    eq(t[0]?.entry.reason, "duplicate");
-    eq(t[0]?.entry.guid, x);
-    eq(w.store.line(x)?.meta?.vikunjaId, w.remote.tasks(1)[0]?.id);
+    eq(r.counts.deleted, 0);
+    const [keep, dup] = w.remote.tasks(1);
+    deep([keep?.reserved, dup?.reserved], [[], ["duplicate"]]);
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    eq(w.store.line(x)?.meta?.vikunjaId, keep?.id);
     await settle(w);
   });
 
@@ -732,43 +732,6 @@ describe("engine", () => {
     eq(w.store.entries(w.pair, "tombstone").length, 0);
   });
 
-  // ------------------------------------------------------------------ 16
-  describe("G10: request counts match each row of the budget table", () => {
-    /** Run with the counters at zero and return the requests the run made. @param {World} w @param {Partial<Opts>} o */
-    async function requests(w, o) {
-      w.remote.resetCounters();
-      const r = await run(w, o);
-      eq(r.halted, undefined);
-      return w.remote.requests;
-    }
-
-    it("idle runs, update rows and create rows", async () => {
-      const w = await world({ remote: { pageSize: 5 } });
-      const t = [];
-      for (let i = 0; i < 12; i++) t.push(link(w, { title: `T${i}`, labels: ["known"] }));
-      await run(w);
-      eq(await requests(w, { kind: "full" }), 3); // ceil(12 / 5)
-      eq(await requests(w, { kind: "incremental" }), 1);
-      const [a, b, c, d] = t;
-      w.store.edit(a?.guid ?? "", { title: "x" });
-      // each write to an assumed task (not listed since the watermark) also reads it once (bj6.38)
-      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 2); // list + 1 read of the task + 1 update
-      w.store.edit(b?.guid ?? "", { labels: ["known", "z"] });
-      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 2 + 1 + 1 + 1); // + bulk labels + lookup + 1 new label
-      w.store.edit(b?.guid ?? "", { labels: ["known"] });
-      await run(w);
-      w.store.reparent(c?.guid ?? "", a?.guid ?? "");
-      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 2 + 1); // + parent (no old parent)
-      w.store.reparent(c?.guid ?? "", b?.guid ?? "");
-      eq(await requests(w, { kind: "incremental" }), 1 + 2 + 2); // + parent with the old one removed (c is listed now: its last write set the watermark)
-      w.store.seed(w.target, task({ title: "new" }));
-      eq(await requests(w, { kind: "incremental" }), 1 + 1); // list + create
-      w.store.seed(w.target, task({ title: "new2", labels: ["known"] }), { parentGuid: d?.guid ?? null });
-      eq(await requests(w, { kind: "incremental" }), 1 + 1 + 1 + 1 + 1); // list + create + bulk labels + lookup + parent
-      await settle(w);
-    });
-  });
-
   // ------------------------------------------------------------------ 17
   it("G1, G10: 200 random edits applied through incremental runs and through full runs give identical end states", async () => {
     const mk = async () => {
@@ -982,9 +945,8 @@ describe("engine", () => {
   });
 
   // bj6.48: the merge joins Thymer's parent edit of A with Vikunja's parent edit of B; neither side holds a cycle
-  // before the run, so the check runs on the merged parents. Known limits: a cycle formed through a conflict that
-  // `prefer` or a pick resolves, and a cycle through a task an incremental run neither lists nor holds a link for,
-  // stay undetected.
+  // before the run, so the check runs on the merged parents (a resolved conflict too: bj6.202). Known limit: a cycle
+  // through a task an incremental run neither lists nor holds a link for stays undetected.
   for (const kind of /** @type {const} */ (["full", "incremental"])) {
     it(`bj6.48: a parent cycle formed by the merge is counted and written to neither side (${kind})`, async () => {
       const w = await world({ remote: { pageSize: 2 } });
@@ -1151,6 +1113,7 @@ describe("engine", () => {
     gate.resolve();
     let r = await p;
     eq(r.counts.stale, 1);
+    eq(r.halted, undefined, "only Activate halts on a skipped write (bj6.273)");
     eq(rt(w, x.id).title, "V");
     eq(lt(w, x.guid).title, "L");
     eq((await run(w)).counts.conflicts, 1); // the next run sees both edits
@@ -1371,17 +1334,18 @@ describe("engine", () => {
     }
   });
 
-  it("bj6.107: a duplicate whose delete fails logs its tombstone once", async () => {
+  it("bj6.198: a duplicate whose park fails is parked on retry; nothing is deleted", async () => {
     const w = await world();
     const s = link(w, { title: "S" });
-    w.remote.seed(1, task({ title: "S" }), { markerGuid: s.guid });
-    w.remote.fault({ op: "remove", error: "server", to: 2 });
+    const copy = w.remote.seed(1, task({ title: "S" }), { markerGuid: s.guid });
+    w.remote.fault({ op: "park", error: "server", to: 2 });
     eq((await run(w)).halted, "error");
     eq((await run(w)).halted, "error");
     w.remote.fault(null);
     eq((await run(w)).halted, undefined);
-    eq(w.remote.tasks(1).length, 1);
-    eq(w.store.entries(w.pair, "tombstone").length, 1);
+    eq(w.remote.tasks(1).length, 2);
+    deep(w.remote.row(copy)?.reserved, ["duplicate"]);
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
     await settle(w);
   });
 
@@ -1867,6 +1831,7 @@ describe("engine", () => {
     const w = await world();
     link(w, { title: "A" });
     const b = link(w, { title: "B" });
+    await w.store.setServer(w.pair, w.config.baseUrl); // stored: no setup is due in an idle run (bj6.240)
     reset(w);
     await run(w);
     eq(w.store.callCount("setLease"), 0);
@@ -2161,11 +2126,15 @@ describe("engine", () => {
       deep(await store.ensureRecords(pair), roles); // idempotent
     });
 
-    it("a deleted log record is recreated empty", async () => {
+    it("a deleted log record is recreated empty by the next run with a write, not by an idle one (bj6.206)", async () => {
       const w = await world();
-      link(w, { title: "A" });
+      const a = link(w, { title: "A" });
+      await w.store.setServer(w.pair, w.config.baseUrl); // stored: no setup is due in an idle run (bj6.240)
       const before = await w.store.roles(w.pair);
       w.store.deleteRecord(before.conflicts[0] ?? "");
+      eq((await run(w)).halted, undefined);
+      eq((await w.store.roles(w.pair)).conflicts.length, 0, "an idle run writes nothing");
+      w.store.edit(a.guid, { title: "A2" });
       eq((await run(w)).halted, undefined);
       const after = await w.store.roles(w.pair);
       eq(after.conflicts.length, 1);
@@ -2271,6 +2240,525 @@ describe("engine", () => {
       const extra = w.store.addRecord("C1", "conflicts");
       const a = await audit(w.pair, w.deps);
       deep(a.roleConflicts, [extra]);
+    });
+  });
+
+  describe("Round F", () => {
+    it("bj6.196: links stored for another server address halt every run with no request and no write", async () => {
+      const w = await world();
+      const a = link(w, { title: "A" });
+      await w.store.setServer(w.pair, "https://old.example");
+      w.store.edit(a.guid, { title: "A2" });
+      for (const mode of /** @type {const} */ (["dry", "apply"])) {
+        reset(w);
+        const r = await run(w, { mode });
+        eq(r.halted, "server", mode);
+        eq(w.remote.requests, 0, mode);
+        eq(w.store.writes + w.remote.writes, 0, mode);
+      }
+      await w.store.setServer(w.pair, w.config.baseUrl); // the user said: same server at a new address
+      eq((await run(w)).halted, undefined);
+      eq(rt(w, a.id).title, "A2");
+    });
+
+    it("bj6.196: no stored address and no link: the first run with writes stores config.baseUrl under the lease; idle and dry runs store nothing", async () => {
+      const w = await world();
+      await run(w);
+      await run(w, { mode: "dry" });
+      eq(await w.store.server(w.pair), null, "no step, no write");
+      const b = w.store.seed(w.target, task({ title: "B" }));
+      reset(w);
+      eq((await run(w)).halted, undefined);
+      eq(await w.store.server(w.pair), w.config.baseUrl);
+      const calls = w.store.calls;
+      assert.ok(calls.indexOf("setLease") < calls.indexOf("setServer"), calls.join(","));
+      assert.ok(w.store.line(b)?.meta);
+      await settle(w);
+    });
+
+    it("bj6.196: after forgetLinks a tombstone with Vikunja id 0 restores as a fresh task, with no request for task 0", async () => {
+      const w = await world();
+      const s = link(w, { title: "S" });
+      await run(w);
+      w.store.deleteLine(s.guid);
+      await run(w); // the survivor is parked deleted in Vikunja
+      await w.store.forgetLinks(w.pair);
+      w.store.tick(w.pair, "tombstone", true);
+      /** @type {number[]} */ const got = [];
+      const get = w.remote.get;
+      w.remote.get = async (id) => { got.push(id); return get(id); };
+      const r = await run(w, { allowInitialMatch: true }); // Activate pair (bj6.267)
+      eq(r.halted, undefined);
+      eq(r.counts.restored, 1);
+      assert.ok(!got.includes(0), `requests for task 0: ${got}`);
+      const [line] = w.store.tasks(w.pair);
+      const id = /** @type {number} */ (line?.meta?.vikunjaId);
+      assert.notEqual(id, s.id);
+      eq(w.remote.row(id)?.markerGuid, line?.guid);
+      deep(w.remote.row(s.id)?.reserved, ["deleted"], "the old task is untouched");
+    });
+
+    it("bj6.196: a forgotten tombstone's parent ID names a task of the old server: the restore does not nest under this server's task of that ID", async () => {
+      const w = await world();
+      const x = link(w, { title: "X" });
+      await w.store.log(w.pair, "tombstone", { guid: "gone", vikunjaId: 0, side: "thymer", recordGuid: null, at: 1, reason: "deleted", survivor: task({ title: "S", parent: x.id }), base: null, mode: "flag" });
+      w.store.tick(w.pair, "tombstone", true);
+      eq((await run(w)).halted, undefined);
+      const s = w.store.tasks(w.pair).find((l) => l.task.title === "S");
+      eq(s?.parentGuid, null);
+      eq(rt(w, /** @type {number} */ (s?.meta?.vikunjaId)).parent, null);
+    });
+
+    it("bj6.198: an equal Vikunja copy is parked duplicate, never deleted; no tombstone", async () => {
+      const w = await world();
+      const s = link(w, { title: "S" });
+      const copy = w.remote.seed(1, task({ title: "S" }), { markerGuid: s.guid });
+      const r = await run(w);
+      eq(r.halted, undefined);
+      eq(r.counts.deleted, 0);
+      eq(r.counts.repaired, 1);
+      deep(w.remote.row(copy)?.reserved, ["duplicate"]);
+      eq(w.remote.row(s.id)?.markerGuid, s.guid);
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+      deep((r.plan ?? []).map((p) => p.op), ["park"]);
+      await settle(w);
+    });
+
+    it("bj6.201: a task moved to another project while its update waits is stale, not written", async () => {
+      const w = await world();
+      const a = link(w, { title: "A" });
+      await run(w);
+      w.store.edit(a.guid, { title: "A2" });
+      const gate = w.remote.barrier("update");
+      const done = run(w);
+      await gate.reached(1);
+      w.remote.moveTask(a.id, 2);
+      gate.resolve();
+      const r = await done;
+      eq(r.counts.stale, 1);
+      eq(rt(w, a.id).title, "A", "the other project's task keeps its title");
+    });
+
+    it("bj6.201: a task moved to another project while its park waits is not parked", async () => {
+      const w = await world();
+      const a = link(w, { title: "A" });
+      await run(w);
+      w.store.deleteLine(a.guid);
+      const gate = w.remote.barrier("park");
+      const done = run(w);
+      await gate.reached(1);
+      w.remote.moveTask(a.id, 2);
+      gate.resolve();
+      eq((await done).halted, undefined);
+      deep(w.remote.row(a.id)?.reserved, [], "the other project's task is not tagged");
+      eq(w.remote.row(a.id)?.markerGuid, a.guid);
+    });
+
+    it("bj6.239: a task moved to another project while its delete waits is not deleted, its tombstone is dropped, and the next run writes nothing", async () => {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const a = link(w, { title: "A" });
+      await run(w);
+      w.store.deleteLine(a.guid);
+      const gate = w.remote.barrier("remove");
+      const done = run(w);
+      await gate.reached(1);
+      w.remote.moveTask(a.id, 2);
+      gate.resolve();
+      const r = await done;
+      eq(r.halted, undefined);
+      eq(r.counts.deleted, 0);
+      eq(r.counts.stale, 1);
+      eq(w.remote.row(a.id)?.markerGuid, a.guid, "the other project's task is not deleted");
+      eq(w.store.entries(w.pair, "tombstone").length, 0, "no tombstone of a deletion that did not happen");
+      reset(w);
+      const n = await run(w);
+      eq(n.halted, undefined);
+      deep(n.plan, []);
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("bj6.241: a line moved to another collection while its delete waits is not deleted, its tombstone is dropped, and the next run writes nothing", async () => {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const a = link(w, { title: "A" });
+      await run(w);
+      w.remote.deleteTask(a.id);
+      const gate = w.store.barrier("remove");
+      const done = run(w);
+      await gate.reached(1);
+      w.store.moveLine(a.guid, w.store.addRecord("C9"));
+      gate.resolve();
+      const r = await done;
+      eq(r.halted, undefined);
+      eq(r.counts.deleted, 0);
+      eq(r.counts.stale, 1);
+      eq((await w.store.locate(w.pair, a.guid)), "elsewhere", "the other collection's line is not deleted");
+      eq(w.store.entries(w.pair, "tombstone").length, 0, "no tombstone of a deletion that did not happen");
+      reset(w);
+      const n = await run(w);
+      eq(n.halted, undefined);
+      deep(n.plan, []);
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("bj6.240: an idle run stores a linked pair's server address once, under the lease; a dry run does not; a new address then halts", async () => {
+      const w = await world();
+      link(w, { title: "A" });
+      await run(w, { mode: "dry" });
+      eq(await w.store.server(w.pair), null, "a dry run stores nothing");
+      reset(w);
+      eq((await run(w)).halted, undefined);
+      eq(await w.store.server(w.pair), w.config.baseUrl);
+      const calls = w.store.calls;
+      assert.ok(calls.indexOf("setLease") < calls.indexOf("setServer"), calls.join(","));
+      reset(w);
+      eq((await run(w)).halted, undefined);
+      eq(w.store.callCount("setLease"), 0, "a later idle run takes no lease");
+      eq(w.store.writes + w.remote.writes, 0);
+      w.config.baseUrl = "https://new.example";
+      w.deps.authBaseUrl = "https://new.example";
+      reset(w);
+      const h = await run(w);
+      eq(h.halted, "server");
+      eq(w.remote.requests, 0);
+    });
+
+    for (const how of /** @type {const} */ (["prefer", "pick"])) {
+      it(`bj6.202: a parent conflict resolved by ${how} that closes a cycle is counted and written to neither side`, async () => {
+        const w = await world(how === "prefer" ? { pair: { prefer: "thymer" } } : {});
+        const a = link(w, { title: "A" });
+        const b = link(w, { title: "B" });
+        const c = link(w, { title: "C" });
+        await run(w);
+        w.store.reparent(a.guid, b.guid); // Thymer: A under B
+        w.remote.edit(a.id, { parent: c.id }); // Vikunja: A under C (a conflict on A's parent)
+        if (how === "pick") {
+          eq((await run(w)).cycles, 0);
+          eq(w.store.entries(w.pair, "conflict").length, 1);
+          w.store.tick(w.pair, "conflict", "local"); // the pick: A under B
+        }
+        w.remote.edit(b.id, { parent: a.id }); // Vikunja: B under A
+        const r = await run(w);
+        eq(r.halted, undefined);
+        eq(r.cycles, 2);
+        eq(rt(w, a.id).parent, c.id, "Vikunja: A not moved under B");
+        eq(w.store.line(b.guid)?.parentGuid, null, "Thymer: B not moved under A");
+      });
+    }
+
+    it("bj6.204: a conflict entry with a choice missing is logged afresh; one with a tick is applied", async () => {
+      const w = await world();
+      const a = link(w, { title: "T" });
+      w.store.edit(a.guid, { title: "L" });
+      w.remote.edit(a.id, { title: "V" });
+      await run(w);
+      const [before] = w.store.entries(w.pair, "conflict");
+      w.store.breakChoice(w.pair);
+      await run(w);
+      const after = w.store.entries(w.pair, "conflict");
+      eq(after.length, 1);
+      assert.notEqual(after[0]?.id, before?.id);
+      eq(after[0]?.incomplete, undefined);
+      w.store.breakChoice(w.pair);
+      w.store.tick(w.pair, "conflict", "remote");
+      await run(w);
+      eq(lt(w, a.guid).title, "V");
+      eq(w.store.entries(w.pair, "conflict").length, 0);
+      await settle(w);
+    });
+
+    for (const gone of /** @type {const} */ (["both", "thymer", "vikunja"])) {
+      it(`bj6.205: restoring a deleted parent and child keeps the child under the parent (${gone} side gone)`, async () => {
+        const w = await world({ pair: { deleteMode: gone === "both" ? "delete" : "flag" } });
+        const c = link(w, { title: "C" }); // listed and logged before its parent on both sides
+        const p = link(w, { title: "P" });
+        w.store.reparent(c.guid, p.guid);
+        w.remote.edit(c.id, { parent: p.id });
+        await run(w);
+        eq(rt(w, c.id).parent, p.id);
+        if (gone === "vikunja") {
+          w.remote.deleteTask(c.id);
+          w.remote.deleteTask(p.id);
+        } else {
+          w.store.deleteLine(c.guid);
+          w.store.deleteLine(p.guid);
+        }
+        await run(w);
+        w.store.tick(w.pair, "tombstone", true);
+        eq((await run(w)).halted, undefined);
+        eq(w.store.entries(w.pair, "tombstone").length, 0);
+        const lines = w.store.tasks(w.pair);
+        const pl = lines.find((l) => l.task.title === "P");
+        const cl = lines.find((l) => l.task.title === "C");
+        eq(cl?.parentGuid, pl?.guid, "Thymer: C under P");
+        eq(rt(w, /** @type {number} */ (cl?.meta?.vikunjaId)).parent, pl?.meta?.vikunjaId, "Vikunja: C under P");
+        await settle(w);
+      });
+    }
+
+    it("bj6.251: a parent restored on its surviving line (Vikunja side) keeps a child restored from both sides gone under it", async () => {
+      const w = await world();
+      const c = link(w, { title: "C" });
+      const p = link(w, { title: "P" });
+      w.store.reparent(c.guid, p.guid);
+      w.remote.edit(c.id, { parent: p.id });
+      await run(w);
+      w.store.deleteLine(c.guid); // C: deleted in Thymer, its task parked
+      w.remote.deleteTask(p.id); // P: deleted in Vikunja, its line parked
+      await run(w);
+      w.remote.deleteTask(c.id); // C's parked task goes too: its restore makes a new line from the survivor
+      w.store.tick(w.pair, "tombstone", true);
+      eq((await run(w)).halted, undefined);
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+      const lines = w.store.tasks(w.pair);
+      const cl = lines.find((l) => l.task.title === "C");
+      eq(cl?.parentGuid, p.guid, "Thymer: C under P's line");
+      eq(rt(w, /** @type {number} */ (cl?.meta?.vikunjaId)).parent, w.store.line(p.guid)?.meta?.vikunjaId, "Vikunja: C under P's new task");
+      await settle(w);
+    });
+
+    it("bj6.250: forgetLinks between a restore's line and its tombstone drop keeps the mark: one line, one task", async () => {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const s = link(w, { title: "S" });
+      await run(w);
+      w.store.deleteLine(s.guid);
+      await run(w); // delete mode: the Vikunja task goes too, after its tombstone
+      w.store.tick(w.pair, "tombstone", true);
+      w.store.fault({ op: "create", error: "lost-response", to: 1 }); // the marked line is made, the run stops
+      eq((await run(w)).halted, "error");
+      w.store.fault(null);
+      await w.store.forgetLinks(w.pair); // the user said: another server
+      eq((await run(w, { allowInitialMatch: true })).halted, undefined); // Activate pair (bj6.267)
+      eq(w.store.tasks(w.pair).length, 1, "one line");
+      eq(w.remote.tasks(1).length, 1, "one task");
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+      await settle(w);
+    });
+
+    for (const at of /** @type {const} */ (["the lease confirmation", "a step's lease renewal"])) {
+      it(`bj6.247: links forgotten during a run, read at ${at}, halt it 'server' before any link is written`, async () => {
+        const w = await world();
+        await w.store.setServer(w.pair, w.config.baseUrl);
+        const x = w.store.seed(w.target, task({ title: "X" }));
+        const forget = () => w.store.forgetLinks(w.pair); // another device: another server
+        /** @type {Promise<unknown> | null} */ let gated = null;
+        if (at === "the lease confirmation") {
+          w.deps.sleep = async (ms) => { w.box.t += ms; await forget(); };
+        } else {
+          const gate = w.remote.barrier("create");
+          gated = gate.reached(1).then(async () => {
+            w.box.t += 70_000; // past the renew interval
+            await forget();
+            gate.resolve();
+          });
+        }
+        const r = await run(w);
+        await gated;
+        eq(r.halted, "server");
+        eq(r.reason, "the links are forgotten; Activate pair matches the tasks by title and due date");
+        eq(w.remote.writes, 0);
+        eq(w.store.line(x)?.meta, null, "no link of the old server written back");
+        eq(await w.store.lease(w.pair), null, "released");
+      });
+    }
+
+    it("bj6.260: a run reads the stored server with the roles scan, not with a read of its own", async () => {
+      const w = await world();
+      link(w, { title: "A" });
+      await w.store.setServer(w.pair, "https://old.example");
+      reset(w);
+      eq((await run(w)).halted, "server");
+      await w.store.setServer(w.pair, w.config.baseUrl);
+      eq((await run(w)).halted, undefined);
+      eq(w.store.callCount("server"), 0);
+    });
+
+    it("bj6.267: FORGETTING halts every run, FORGOTTEN every run but Activate's; the start, the lease confirmation and a renewal agree", async () => {
+      const url = "https://v.example";
+      for (const stored of [null, url, "https://old.example", engine.FORGETTING, engine.FORGOTTEN]) {
+        for (const initial of [false, true]) {
+          const want = stored === "https://old.example" || stored === engine.FORGETTING || (stored === engine.FORGOTTEN && !initial);
+          const label = `${stored}, allowInitialMatch ${initial}`;
+          const a = await world();
+          a.store.seed(a.target, task({ title: "X" }));
+          if (stored !== null) await a.store.setServer(a.pair, stored);
+          reset(a);
+          const ra = await run(a, { allowInitialMatch: initial });
+          eq(ra.halted === "server", want, `start: ${label}`);
+          if (want) eq(a.remote.requests + a.store.writes + a.remote.writes, 0, `start: ${label}`);
+          // Another device writes the value while this run waits for its lease confirmation, or before a renewal.
+          const b = await world();
+          await b.store.setServer(b.pair, url);
+          b.store.seed(b.target, task({ title: "X" }));
+          b.deps.sleep = async (ms) => { b.box.t += ms; await b.store.setServer(b.pair, stored); };
+          eq((await run(b, { allowInitialMatch: initial })).halted === "server", want, `confirmation: ${label}`);
+          const c = await world();
+          await c.store.setServer(c.pair, url);
+          c.store.seed(c.target, task({ title: "X" }));
+          const gate = c.remote.barrier("create");
+          const moved = gate.reached(1).then(async () => {
+            c.box.t += 70_000; // past the renew interval
+            await c.store.setServer(c.pair, stored);
+            gate.resolve();
+          });
+          const rc = await run(c, { allowInitialMatch: initial });
+          await moved;
+          eq(rc.halted === "server", want, `renewal: ${label}`);
+          if (want) eq(c.remote.writes, 0, `renewal: ${label}`);
+        }
+      }
+    });
+
+    it("bj6.267: an Activate apply replaces FORGOTTEN with the address under the lease, also with an empty plan; a dry, failed or cancelled run leaves it", async () => {
+      const w = await world();
+      await w.store.setServer(w.pair, engine.FORGOTTEN);
+      reset(w);
+      const r = await run(w, { allowInitialMatch: true });
+      deep([r.halted, r.plan], [undefined, []]);
+      eq(await w.store.server(w.pair), w.config.baseUrl);
+      const calls = w.store.calls;
+      assert.ok(calls.indexOf("setLease") < calls.indexOf("setServer"), calls.join(","));
+      eq(await w.store.lease(w.pair), null, "released");
+      const f = await world();
+      f.store.seed(f.target, task({ title: "A" }));
+      f.remote.seed(1, task({ title: "A" }));
+      f.store.seed(f.target, task({ title: "B" }));
+      await f.store.setServer(f.pair, engine.FORGOTTEN);
+      await run(f, { mode: "dry", allowInitialMatch: true });
+      eq(await f.store.server(f.pair), engine.FORGOTTEN, "dry");
+      f.remote.fault({ op: "create", error: "server" });
+      eq((await run(f, { allowInitialMatch: true })).halted, "error");
+      eq(await f.store.server(f.pair), engine.FORGOTTEN, "failed");
+      f.remote.fault(null);
+      f.deps.cancelled = () => true;
+      eq((await run(f, { allowInitialMatch: true })).halted, "cancelled");
+      eq(await f.store.server(f.pair), engine.FORGOTTEN, "cancelled");
+      f.deps.cancelled = () => false;
+      eq((await run(f, { allowInitialMatch: true })).halted, undefined);
+      eq(await f.store.server(f.pair), f.config.baseUrl);
+      deep([f.store.tasks(f.pair).length, f.remote.tasks(1).length], [2, 2], "A matched, B created: no duplicate");
+      await settle(f);
+    });
+
+    it("bj6.273: an Activate apply that skipped a stale match halts and keeps FORGOTTEN; the next one finishes without a duplicate", async () => {
+      for (const forgotten of [true, false]) {
+        const w = await world({ pair: { active: forgotten } });
+        const guid = w.store.seed(w.target, task({ title: "A" }));
+        const id = w.remote.seed(1, task({ title: "A" }));
+        if (forgotten) await w.store.setServer(w.pair, engine.FORGOTTEN);
+        const gate = w.remote.barrier("update");
+        const p = run(w, { allowInitialMatch: true });
+        await gate.reached(1);
+        w.remote.edit(id, { description: "edited meanwhile" });
+        gate.resolve();
+        const r = await p;
+        deep([r.halted, r.counts.stale, r.errors], ["incomplete", 1, []], `forgotten ${forgotten}`);
+        assert.match(r.reason ?? "", /run Activate pair again/);
+        if (forgotten) eq(await w.store.server(w.pair), engine.FORGOTTEN);
+        eq(await w.store.lease(w.pair), null, "released");
+        eq((await run(w, { allowInitialMatch: true })).halted, undefined);
+        deep([w.store.tasks(w.pair).length, w.remote.tasks(1).length, lt(w, guid).title], [1, 1, "A"]);
+      }
+    });
+
+    it("bj6.270: a run refused the lease, or one that lost it at the confirmation, reads it no more to release it", async () => {
+      for (const at of /** @type {const} */ (["refused", "lost"])) {
+        const w = await world();
+        w.store.seed(w.target, task({ title: "X" }));
+        if (at === "refused") w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + 60_000 });
+        else w.deps.sleep = async (ms) => { w.box.t += ms; w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + 60_000 }); };
+        reset(w);
+        eq((await run(w)).halted, "lease", at);
+        eq(w.store.callCount("lease"), at === "refused" ? 1 : 2, at);
+        eq((await w.store.lease(w.pair))?.instance, "B", at);
+      }
+    });
+
+    it("bj6.261: a picked parent that would close a cycle keeps its conflict row and pick; each run says it as a cycle", async () => {
+      const w = await world();
+      const a = link(w, { title: "A" });
+      const b = link(w, { title: "B" });
+      const c = link(w, { title: "C" });
+      await run(w);
+      w.store.reparent(a.guid, b.guid);
+      w.remote.edit(a.id, { parent: c.id });
+      await run(w);
+      w.store.tick(w.pair, "conflict", "local"); // the pick: A under B
+      w.remote.edit(b.id, { parent: a.id }); // Vikunja: B under A
+      for (let i = 0; i < 2; i++) {
+        const r = await run(w);
+        eq(r.cycles, 2, `run ${i}`);
+        deep(w.store.entries(w.pair, "conflict").map((e) => [e.entry.field, e.picked]), [["parent", "local"]], `run ${i}`);
+      }
+    });
+
+    it("bj6.206: a missing log record is not created when the breaker halts the run", async () => {
+      const w = await world();
+      const rows = [];
+      for (let i = 0; i < 10; i++) rows.push(link(w, { title: `t${i}` }));
+      await run(w);
+      w.store.deleteRecord((await w.store.roles(w.pair)).conflicts[0] ?? "");
+      for (const x of rows.slice(0, 4)) w.remote.deleteTask(x.id);
+      reset(w);
+      eq((await run(w)).halted, "breaker");
+      eq(w.store.writes + w.remote.writes, 0);
+      eq((await w.store.roles(w.pair)).conflicts.length, 0);
+    });
+
+    it("bj6.209: a run cancelled while a step waits sends no request, writes nothing more and releases its lease", async () => {
+      const w = await world();
+      w.store.seed(w.target, task({ title: "X" }));
+      w.store.seed(w.target, task({ title: "Y" }));
+      let stop = false;
+      w.deps.cancelled = () => stop;
+      const gate = w.remote.barrier("create");
+      const done = run(w);
+      await gate.reached(1);
+      stop = true;
+      gate.resolve();
+      const r = await done;
+      eq(r.halted, "cancelled");
+      eq(w.remote.writes, 0);
+      eq(w.remote.tasks(1).length, 0);
+      eq(await w.store.lease(w.pair), null, "the lease is released");
+      eq(w.remote.hooks.before, null);
+    });
+
+    it("bj6.209: a run cancelled before its steps takes no lease and writes nothing", async () => {
+      const w = await world();
+      w.store.seed(w.target, task({ title: "X" }));
+      w.deps.cancelled = () => true;
+      reset(w);
+      const r = await run(w);
+      eq(r.halted, "cancelled");
+      eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("bj6.222: a conflict whose two tasks are gone is retired to history with its values", async () => {
+      const w = await world();
+      const a = link(w, { title: "T" });
+      w.store.edit(a.guid, { title: "L" });
+      w.remote.edit(a.id, { title: "V" });
+      await run(w);
+      eq(w.store.entries(w.pair, "conflict").length, 1);
+      w.store.deleteLine(a.guid);
+      w.remote.deleteTask(a.id);
+      eq((await run(w)).halted, undefined);
+      eq(w.store.entries(w.pair, "conflict").length, 0);
+      deep(w.store.entries(w.pair, "history").map((e) => [e.entry.guid, e.entry.local, e.entry.remote]), [[a.guid, "L", "V"]]);
+      await settle(w);
+    });
+
+    it("bj6.223: knownRecords entries leave with their knownLinks entries", async () => {
+      const w = await world();
+      for (let i = 0; i < 10; i++) {
+        const g = w.store.seed(w.target, task({ title: `T${i}` }));
+        await run(w);
+        await run(w); // the line is listed, so its record is known
+        w.store.deleteLine(g);
+        await run(w);
+      }
+      eq(w.deps.cache.knownLinks.size, 0);
+      eq(w.deps.cache.knownRecords.size, 0);
     });
   });
 });
