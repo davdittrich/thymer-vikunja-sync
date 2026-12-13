@@ -32,7 +32,6 @@ sixth journey and the web app were last checked on 2026-12-12.
 
 Not verified:
 
-* installing from the GitHub link;
 * a second device reading the links (Q2);
 * a lock shared between two real browser tabs (the plugin sandbox took the lock
   option correctly);
