@@ -25,14 +25,15 @@ one minute.
 | --- | --- |
 | Test connection, a few times | 10 |
 | Create the VS-Test fixtures (40 lines, 35 tasks) | 120 |
-| CUJ 1: dry run, apply (30 links, 10 creates), audit, repeat sync | 140 |
+| CUJ 1: dry run, apply (30 links, 10 creates in Vikunja, 5 in Thymer), audit, repeat sync | 140 |
+| Step 4b: the VS-Match pair | 12 |
 | CUJ 2 to CUJ 4 | 50 |
 | CUJ 5: list, 15 deletions, the sync runs | 25 |
 | Checks: sort order, deleted label | 10 |
 | Timer and focus runs while you work (about 3 hours) | 50 |
 | Request-budget measurement, 1 visible hour (optional) | 55 |
 | Clean up (delete about 45 tasks, 4 projects, labels, and look each up) | 150 |
-| **Total** | **about 600** |
+| **Total** | **about 620** |
 
 If the server answers with an error, a timeout or a slow reply, we stop and
 do not retry until you say so.
@@ -40,8 +41,9 @@ do not retry until you say so.
 ## Fixtures and one change from the design
 
 * The fixtures are the design's: Thymer record "VS-Test tasks" with 40 task
-  lines, Vikunja project "VS-Test" with 35 tasks, 30 of them with the same
-  title and due date.
+  lines and Vikunja project "VS-Test" with 35 tasks. 30 tasks match by title
+  and due date (2026-07-15). 5 Vikunja tasks carry labels. Each side has 3
+  parent-child pairs.
 * **Change for CUJ 5.** The design says 200 linked tasks and 60 deletions.
   That would mean 200 tasks on your server. The fixtures have about 45 linked
   tasks. The breaker trips when deletions exceed `max(3, 10 % of links)`, so
@@ -106,19 +108,20 @@ reaches Vikunja.
 2. Open the record "VS-Test tasks" in a panel.
 3. Run `Vikunja Sync: Activate pair`. Choose **Use it** when the plugin offers
    the open record. (This checks the adopt option.)
-4. The dry run appears. **Pass criterion:** it says 40 create in Vikunja and
-   35 create in Thymer (the two sides share no titles, so nothing links).
+4. The dry run appears. **Pass criterion:** it says 10 create in Vikunja, 5
+   create in Thymer and 30 link in Vikunja.
    Claude confirms through the MCP and one Vikunja request that nothing was
    written so far.
 5. Choose **Confirm**.
-6. Run `Vikunja Sync: Audit`. **Pass:** 75 linked, 0 double claims, 0 unlinked.
+6. Run `Vikunja Sync: Audit`. **Pass:** 45 linked, 0 double claims, 0 unlinked.
 7. Run `Vikunja Sync: Sync now`. **Pass:** nothing written. Claude compares a
    snapshot of the Thymer record and of the Vikunja tasks (`updated` stamps)
    from before and after.
 
 ## Step 4b: first-sync matching (Claude)
 
-The VS-Test fixtures share no titles, so they cannot show matching. Claude
+Each match in the VS-Test fixtures is unambiguous, so they cannot show how
+ambiguous tasks are parked. Claude
 makes a second, small pair: a collection `VS-Match` with the record "VS-Match
 tasks" (11 lines) and a Vikunja project "VS-Match" (9 tasks), about 12
 requests.

@@ -96,6 +96,50 @@ One collection pairs with one project, and the reverse. Choose **Save** to
 keep the settings. Saving the shared configuration reloads the plugin. Use
 **Test connection** to check the address and the token.
 
+## Change the server address
+
+The links between tasks belong to one server. The plugin stores that server
+address with each pair. **Save** asks "Is this the same Vikunja server at a new
+address?" when you change the address and, for a pair:
+
+* the stored address differs from the new one; or
+* no address is stored and the pair has a target record.
+
+Enter the token for the new address first. **Activate** asks the same question
+when the stored address differs from the configured one, for example after an
+edit outside the settings.
+
+* **Same server:** the links stay.
+* **Another server:** the plugin forgets the links and deletes no task. It
+  also removes the open conflict entries. The pair keeps its active setting,
+  but syncing of the pair stops until **Activate** finishes. Activate matches
+  tasks by title and due date. From Activate, the plugin goes on to the dry run
+  at once.
+
+The plugin records the state of the forget with the pair's data, not in the
+settings. A refused save, a cancelled confirmation, or a forget or Activate
+that stops halfway leaves syncing stopped. Only an Activate that finishes
+without errors starts it again. **Save** does not ask again about a pair whose
+links are forgotten.
+
+If an interruption stops the forgetting of links, the plugin finishes it for
+that pair without the question. It asks once about the other pairs.
+
+Before the plugin changes links or the stored address, it waits for the queued
+runs. Then it takes the browser lock and the lease of each pair. If another
+window or device holds a pair, the plugin changes nothing. It says "Another
+window runs this pair" or "Another window or device runs this pair".
+
+These messages can appear:
+
+| Message | Meaning |
+| --- | --- |
+| "the server address changed: run Activate pair to decide" | The links belong to another address, or they are forgotten ("the links are forgotten" follows). A run that starts with this sends no request and writes nothing. If the stored address changes during a run, the run stops and releases its lease. |
+| "activation not finished" | A task changed while Activate pair wrote, and the plugin skipped that write. Run Activate pair again. |
+| "stopped: the plugin was unloaded" | Thymer unloaded or reloaded the plugin during a run. |
+| "Thymer did not save the configuration." | Thymer refused to store the settings. |
+| "Thymer did not open the record." | The panel could not show the log record. |
+
 ## First run: Activate pair
 
 1. Add a pair in the settings and save.
@@ -125,8 +169,8 @@ without errors.
 All commands are in the command palette. A command acts on the pair of the
 open collection. If no pair matches, Sync now, Dry run and Audit act on every
 pair. Open conflict log and Restore deleted task open the record of the first
-pair only. Activate pair takes the first pair that is inactive or has lost its
-target record.
+pair only. Activate pair takes the first one that is inactive, has lost its
+target record, or has links to another server address.
 
 | Command | What it does |
 | --- | --- |
@@ -217,6 +261,9 @@ plugin never decides by clock time.
 * With a preferred side, that side wins. The other value goes to the log as a
   history line. The newest 500 per pair are kept.
 
+A parent pick that would make a cycle of subtasks is not applied. It stays in
+the conflict log, and the status bar warns about the parent cycle.
+
 Open the log with `Vikunja Sync: Open conflict log`.
 
 ## Restore
@@ -230,8 +277,13 @@ loses its Vikunja-only fields. The newest 500 tombstones per pair are kept.
 
 Thymer calls your Vikunja server from its own origin. The server must allow
 that origin. If it does not, **Test connection** says "Network or CORS
-problem", names the origin and lists the headers a proxy must send. The origin Thymer sends is not yet recorded
-for any platform (Q1). Use the one the message shows.
+problem", names the origin and lists the headers a proxy must send.
+
+In the live run, the web app sent the address of the workspace
+(`https://<workspace>.thymer.com`). After the server allowed that origin, the
+desktop app also connected. No origin is recorded for iOS or Android (see Q1
+in the [design](docs/designs/vikunja-sync.md#milestone-0-diagnostics)). Use
+the origin the message shows.
 
 **Fix 1: Vikunja setting (preferred).** Set this environment variable on the
 Vikunja server and restart it:
@@ -353,8 +405,10 @@ The build uses the Thymer plugin SDK files from commit
   a filter on (`updated`, `id`). That filter was tested with only four such
   tasks. If the server rejects it (400), the plugin reads all tasks instead
   when the ties fill more than a page.
-* **Speed.** The per-run scan measured 3.5 ms for 1,000 lines on one desktop
-  device. The slowest supported device was not tested.
+* **Speed.** One `getLineItems` call on a record with 1,000 lines took 3.5 ms
+  cold, after a restart, and 2 to 3 ms warm, on one Linux desktop. This is not
+  the time of the whole scan: reading the meta and normalising the tasks were
+  not measured. The slowest supported device was not tested.
 * **Server load.** An earlier diagnostic run of about 550 requests in a few
   minutes took a small server down. The plugin paces its requests at about
   three per second. It does not limit how many tasks a pair holds.

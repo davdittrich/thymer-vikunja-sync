@@ -73,7 +73,9 @@ Four facts make the sync hard:
     absence in `types.d.ts` and `all.md`)*. Vikunja allows cross-origin
     requests only from `localhost` by default *(verified: vikunja.io config
     docs, `pkg/config/config.go`)*, so a default server blocks the plugin in
-    Thymer's web app. Desktop and mobile: *(unverified: Q1)*.
+    Thymer's web app. The live run on 2026-12-12 saw this in the web app; the
+    desktop app connected after the server allowed the same origin (see Q1 in
+    the results). Mobile: *(unverified: Q1)*.
 4.  **A missing task is ambiguous.** It can mean deleted, moved, filtered out,
     not yet loaded, or a failed request. Vikunja's REST API has no trash
     *(unverified)*, so a deleted Vikunja task comes back only as a new task
@@ -94,17 +96,15 @@ the goal fails. The goal's test must rule out its false pass.
     links to exactly one task on the other side. A duplicate can exist for a
     short time (after two instances create at once, or after a lost create
     response), because neither platform offers an atomic claim
-    *(unverified absence)*. The next full run deletes a Vikunja copy that
-    equals its original, after writing a tombstone, and parks any other copy
-    for the user.
+    *(unverified absence)*. The next full run parks the copy for the user. It
+    never deletes a copy.
     *   Check: after any fixture and one full run, "Audit" reports linked pairs
         = Thymer tasks = Vikunja tasks (each minus parked), zero double
         claims, zero unlinked tasks, and the parked count.
     *   False pass: tasks hidden by a filter or a paging error. Ruled out by
         comparing "Audit" with counts taken directly from each side.
-*   **G3. No lost tasks.** The plugin removes a task only in two cases: the
-    user turned on real deletion for the pair, or a Vikunja copy equals its
-    original (G2). Every removal writes a tombstone first (a retried removal
+*   **G3. No lost tasks.** The plugin removes a task only in one case: the
+    user turned on real deletion for the pair. Every removal writes a tombstone first (a retried removal
     reuses its unticked one). A tombstone holds
     the surviving side's current task and, when Thymer survives, the last
     synced state. "Restore deleted task" opens the tombstone record; ticking a
@@ -231,7 +231,7 @@ result, and the rule it fixes, is written into this document first. A
 | Q5 | Does a Vikunja task update reset fields the request leaves out? | Behavior recorded | Common | Every Vikunja update |
 | Q6 | Which marker form survives the Vikunja web editor: hidden comment, last-line token, or only a label? | First surviving form chosen | Common | Crash recovery |
 | Q7 | Endpoints, view lookup, page size, sorting and filtering by `updated`, time precision, listing-versus-`GET` field parity, and `GET` on moved and deleted tasks | Listing reproduces direct counts; parity holds; each behavior recorded | Common | Listing, change and delete detection |
-| Q8 | Which HTML subset does Vikunja's editor write, and does the plugin's text conversion round-trip it? | Two round trips, no difference | Common | Description |
+| Q8 | Does Vikunja keep the sample HTML over two round trips? The probe does not run the plugin's text converter; the converter's gate is its unit tests | Two round trips, no difference | Common | Description |
 | Q10 | Does every synced change raise `updated`? | Each change moves it | Common | Incremental runs |
 | Q11 | Does Vikunja refuse a core update carrying an outdated `updated` value? | Outdated update refused | Common | Stale-write window |
 | Q12 | Does a due date at 12:00 UTC show as that calendar day in Vikunja's UI? | Correct day | Common | Date encoding |
@@ -409,9 +409,9 @@ exists.
         removed and it counts as new. If the marker names none of them (an
         interrupted concurrent create), the lowest GUID keeps the link and
         the others are parked `duplicate`.
-    *   Several Vikunja tasks name one line: the lowest ID keeps the link. A
-        losing task equal to the winner is deleted after a tombstone; any
-        other is parked `duplicate`.
+    *   Several Vikunja tasks name one line: the lowest ID keeps the link.
+        Every other task is parked `duplicate`, never deleted, even when it
+        equals the winner: Vikunja holds fields the sync does not see.
 
 ### Task states
 
@@ -497,6 +497,9 @@ Request budget, counted at the network boundary *(provisional until Q7)*:
 | Each new label | 1 |
 | Each task updated in Vikunja | 1 read + 1 update, + 1 if labels changed, + 1 if the parent changed (2 when an old parent is removed) |
 | Each task created in Vikunja | 1 create, + 1 if it has labels, + 1 if it has a parent |
+| Each task deleted in Vikunja | 1 read + 1 delete, + 1 lookup if the run did not list it |
+| Incremental run: each updated task not listed since the watermark | + 1 read before the update's own read |
+| Server hides `X-Pagination-Total-Pages` (CORS) | + 1 empty page per listing: idle incremental run 2, idle full run ⌈tasks ÷ page size⌉ + 1 |
 
 Pairs run one after another on each device. Per visible hour, idle:
 devices × pairs × (12 incremental runs + ⌈tasks ÷ page size⌉ for the full
@@ -536,10 +539,15 @@ here *(unmeasured)*.
     lease halts the run.
 7.  **Report** counts, conflicts, parked tasks, errors and duration.
 
-**Stale-write window.** The Thymer check and its setters run in one
-JavaScript task, so a same-device edit cannot slip between them; an edit
-arriving from another device in that moment can. On the Vikunja side, an edit
-between the re-read and the update can be overwritten unless Q11 passes.
+**Stale-write window.** The Thymer adapter reads the line's tree, then reads
+the line again (one `await`). Then it compares and starts the setters in one
+JavaScript task. So the compare sees the line itself as it is now, but a change
+to a note line during that one `await` is not seen. New note lines and a parent
+move are written after later `await`s.
+
+When `getLineItem` misses the line, the adapter reads the record once and takes
+the line from that read. On the Vikunja side, an edit between
+the re-read and the update can be overwritten unless Q11 passes.
 
 ### Deletion
 
@@ -623,6 +631,64 @@ another; two records claiming one role resolve to the lowest GUID, and
 matches are parked `unmatched` on both sides (see
 [Task states](#task-states) for how they are resolved).
 
+### Server address change
+
+The links belong to the server they were made on. A run whose configured address
+differs from the stored one halts as `server` before any request or write. A run
+also halts as `server` when the stored address changes after it started: it
+checks at the lease confirmation and at each renewal, and releases its lease.
+One rule (`serverHalts`) decides at all three points.
+
+The stored value can also be one of two markers. `forgetLinks` stores
+`FORGETTING` first and `FORGOTTEN` last. `FORGETTING` halts every run.
+`FORGOTTEN` halts every run except the one of "Activate pair" (the run with
+initial matching).
+
+That run stores the configured address in place of
+`FORGOTTEN`, under the lease, after its last step and the log trim. It does
+this only when the apply ends without an error or a halt and skips no write,
+also with an empty plan. An Activate apply that skips a write (stale or gone
+task) halts as `incomplete` and asks for Activate pair again; the pair does
+not become active. A dry run, a failed or cancelled apply, or a cancelled confirmation
+leaves `FORGOTTEN`, so the automatic runs stay halted. The state lives in the
+data only; the configuration and the active flag of the pair do not change.
+
+Save asks "Is this the same Vikunja server at a new address?" when you change the
+address and a pair either stores a different address, or stores none and has a
+target record. Activate asks when the stored address differs from the configured
+one (an edit outside the settings).
+
+*   **Same server:** the links stay and the new address is stored.
+*   **Another server:** `forgetLinks` runs and no task is deleted. The answer
+    saves no configuration. "Activate pair" then matches by title and due date.
+
+A pair whose forget was interrupted (`FORGETTING`) is finished without the
+question. Save does not ask about a pair that is `FORGOTTEN`: there is nothing
+to decide. Another device can write while the question is open, so the value
+read under the lease decides each pair: `FORGETTING` finishes the forget and
+`FORGOTTEN` gets no write. The other pairs are asked once. Save then stores the new address in
+the configuration as usual.
+
+Activate takes a pair whose stored value is a marker. It finishes an
+interrupted forget first. After "Another server", or on `FORGOTTEN`, it goes
+straight on to the dry run, the plan confirmation and the apply.
+
+The store writes of this question wait for the queued runs. Each takes the Web
+Lock of its pair. The plugin takes the leases of all pairs before the first
+write, under an owner ID of its own (`<instance>:server`). A run of the same
+device therefore cannot take or release that lease. If another window or device
+holds one, it changes nothing and says so. It renews a lease before each write
+and refuses the write if that lease already ran out; at the end it releases the
+leases.
+
+The status texts are "the server address changed: run Activate pair to decide"
+(`server`; with `FORGOTTEN` the reason says the links are forgotten and that
+Activate pair matches by title and due date), "activation not finished"
+(`incomplete`) and "stopped: the plugin was unloaded" (`cancelled`).
+
+A refused configuration save shows "Thymer did not save the configuration." A
+log record that does not open shows "Thymer did not open the record."
+
 ### Concurrency
 
 *   **One device:** each run holds a browser lock (Web Locks API) for its pair
@@ -631,8 +697,8 @@ matches are parked `unmatched` on both sides (see
     one pending run, never a queue. A trigger that finds another window holding
     the lock is dropped: the status bar says "Another window runs this pair",
     and a later trigger runs it.
-*   **Several devices:** a best-effort lease in a meta property of the target
-    record. A run with planned writes claims it (expiry in 2 minutes), waits
+*   **Several devices:** a best-effort lease in a meta property of the reserved
+    first line of the target record. A run with planned writes claims it (expiry in 2 minutes), waits
     for the meta sync delay that Q2 measures (2 seconds until then), and
     re-reads it; it executes only if the lease still names
     this instance.
@@ -640,7 +706,9 @@ matches are parked `unmatched` on both sides (see
     While it executes, it renews the lease when 30 s have passed. It checks
     between steps and before each Vikunja request attempt. It clears the lease
     at the end. Each renewal and the release first check that the lease still
-    names this instance. A run that finds it lost halts at once.
+    names this instance. A run that finds it lost halts at once. The lease read
+    also returns the stored server address; if it moved, the run halts as
+    `server` (see [Server address change](#server-address-change)).
 
     A run that finds another instance's valid lease stops with "lease held". A
     lease more than 4 minutes in the future counts as expired, which bounds
@@ -688,7 +756,8 @@ matches are parked `unmatched` on both sides (see
 | Last full run, instance ID | device storage | per device; losing them costs one full run |
 | Vikunja ID and merge base | meta property on each task line | travels with the task |
 | Thymer GUID | marker on each Vikunja task | travels with the task |
-| Record role (target, conflicts, tombstones) and lease | meta properties on records | shared; found by role, the lowest GUID winning if two claim one role |
+| Record role (target, conflicts, tombstones) and lease | meta properties on a reserved first line of each record (records take no meta, Q2) | shared; found by role, the lowest GUID winning if two claim one role |
+| Server address the links belong to | meta property on the reserved first line of the target record | shared; links made on one server name other tasks on another |
 | Conflicts, history, tombstones | lines in the two log records | visible without a special screen |
 
 ### Milestone 0: diagnostics
@@ -713,7 +782,7 @@ device, copy and paste, undo, or mobile run was possible.
 | Q5 | pass (behavior recorded) | A title-only update reset `priority`, `description` and `due_date` | Always send the full task |
 | Q6 | pass | Last-line token survived the web editor; the hidden comment did not | Marker form: last-line token (then label) |
 | Q7 | pass, one gap | List with `GET /api/v1/tasks?filter=project = <id>`: 58 of 58 tasks, 50 per page. The view listing hid the 10 done tasks. `/tasks/all` returned 400. No field differences from `GET`. Sort by `updated`, `updated >=` and the composite tie filter worked. The tie group had only 4 tasks (bulk call skipped), so the same-second case with many ties is untested. `updated` has second precision and a UTC offset. A moved task `GET`s as `elsewhere`; a deleted task answers 404 | Use the `/tasks?filter` endpoint, page size 50; page ties with the composite filter (tested on 4 ties only); on a 400, page by `updated >=` and run full when the ties fill more than a page |
-| Q8 | pass | Rich HTML was stable over two round trips; entities are stored escaped (`&amp;`). The editor itself was not driven | Narrowest converter that keeps the fixtures stable |
+| Q8 | pass | Vikunja kept the sample HTML over two round trips; entities are stored escaped (`&amp;`). Neither the editor nor the plugin's converter ran | Narrowest converter that keeps the fixtures stable; its gate is the unit tests |
 | Q10 | pass | Title, description, done, priority, due date, label and relation each moved `updated`; a plain `GET` did not | Incremental runs as designed |
 | Q11 | fail | An update carrying an outdated `updated` was accepted (status 200, title changed) | No conditional update: keep the stated stale-write window |
 | Q12 | pass | Due date `2026-07-15T12:00:00Z` was stored as `14:00+02:00`; the author saw day 15 in the web UI | Date encoding as designed |
@@ -722,7 +791,7 @@ device, copy and paste, undo, or mobile run was possible.
 | Q4 | pass (meta); status not set | `createLineItem` with `properties {key: value}` set the meta, readable on a fresh line, right after the call. The `{__mp:{...}}` form also worked. A task made that way had status `none` | Create the line with meta in the call; set task status with `setTaskStatus` afterwards |
 | Q13 | partial | Command, status bar item (icon `refresh` accepted without error), custom panel type, creating a panel and opening a record in it all worked. `saveConfiguration` reloaded the plugin and it restarted cleanly. The SDK has no prompt dialog. Whether the `refresh` icon looks right was not checked by eye | Take address, token and collection from the `custom` fields (file 17 fallback); icon unverified |
 | Q14 | pass (behavior recorded) | `delete()` on a parent with children returned `false` and removed nothing; the children survived. Hashtag text kept whole: `plain`, `a-b`, `a/b`, `1abc`, `été`. Not kept whole: a space, `.`, `_`, `:`, `,`, `!` | Delete or move children first (already planned). Label to hashtag: a label is synced only when its title holds letters, digits, `-` and `/`; any other label stays on the task in Vikunja and is not synced (decided 2026-12-12) |
-| Q15 | pass on this device | 1,000 lines read in 2–3 ms warm and 3.5 ms cold after a restart (Linux desktop app, Thymer 1.0.20, Electron 43.4.1). `localStorage` persisted across the restart. `navigator.locks` exists and ran. The slowest supported device was not tested | Per-run scan and locks as designed |
+| Q15 | pass on this device | One `getLineItems` call on a record with 1,000 lines took 2–3 ms warm and 3.5 ms cold after a restart; meta reading and normalising were not timed (Linux desktop app, Thymer 1.0.20, Electron 43.4.1). `localStorage` persisted across the restart. `navigator.locks` exists and ran. The slowest supported device was not tested | Per-run scan and locks as designed |
 
 Request budget note: about 550 requests in a few minutes, with 120-task
 fixtures and a 60-task bulk update, exhausted the author's PostgreSQL
@@ -911,7 +980,7 @@ the rows of the assumptions register, which step 1 settles.
 
 | Assumption | Question | Contract it affects | If it passes | If it fails | Result (2026-12-12) |
 | --- | --- | --- | --- | --- | --- |
-| Plugins reach Vikunja with `fetch` | Q1 | the whole plugin on that platform | supported | platform listed as unsupported | untested per platform (node: pass; no browser or app run) |
+| Plugins reach Vikunja with `fetch` | Q1 | the whole plugin on that platform | supported | platform listed as unsupported | web and desktop: pass; iOS and Android: untested (see [the results](#milestone-0-diagnostics), Q1) |
 | Line meta persists and syncs | Q2 | link, base | as designed | stop the build | persists: pass (app restart, move, indent); syncs to a second device: untested |
 | Records take meta | Q2 | roles, lease | record meta | reserved first line in the record | fail: no `setMetaProperty` on records; reserved first line applies |
 | GUIDs survive move and undo | Q3 | link, deletion | as designed | stop the build | move and indent: pass; undo: untested |
@@ -919,13 +988,13 @@ the rows of the assumptions register, which step 1 settles.
 | Updates reset omitted fields | Q5 | Vikunja update | full-task update | full-task update (harmless) | confirmed: priority, description, due_date reset; send the full task |
 | Hidden comment survives the editor | Q6 | marker | comment | last-line token, then label | fail; last-line token survived |
 | Listing endpoint, paging, `updated` filter, composite tie filter, `GET` lookups | Q7 | file 9 endpoints, keyset paging | as recorded | full listings; ties read in full | pass on `/tasks?filter`; tie filter checked on 4 ties only; the plugin uses it and falls back on a 400 |
-| HTML subset of the editor | Q8 | description conversion | smallest converter that passes the fixtures | narrow the description rule | pass for the converter sample; editor not driven |
+| HTML subset of the editor | Q8 | description conversion | smallest converter that passes the fixtures | narrow the description rule | pass: Vikunja keeps the sample HTML; editor and converter not run by the probe (the unit tests gate the converter) |
 | Every synced change raises `updated` | Q10 | incremental runs | as designed | that field waits for full runs | pass |
 | Conditional update | Q11 | stale-write window | conditional update | window as stated | fail: outdated `updated` accepted; keep the window as stated |
 | 12:00 UTC shows the right day | Q12 | date encoding | as designed | choose another hour | pass (day 15) |
 | UI calls, prompt, icon, config save | Q13 | file 1, file 16 | as designed | adjust file 1 | partial: all work except prompt (none); icon unverified by eye |
 | `delete()` cascade, hashtag characters | Q14 | deletion, labels | as designed | children moved up (already planned) | delete refused with children; hashtag set recorded |
-| Scan under 50 ms, storage, Web Locks | Q15 | per-run scan, locks | as designed | change tracking from edit events; in-window flag | pass on the desktop app (3.5 ms cold); slowest device untested |
+| Scan under 50 ms, storage, Web Locks | Q15 | per-run scan, locks | as designed | change tracking from edit events; in-window flag | pass on the desktop app (one `getLineItems` call, 1,000 lines, 3.5 ms cold; the rest of the scan not timed); slowest device untested |
 
 The safety tests for G2, G3 and G4 depend on no row: they run against the
 fakes.
@@ -1020,8 +1089,9 @@ says otherwise:
 | `davdittrich.vikunja-sync.lease` | meta of the reserved first line of the target record | `{ instance, until }` |
 | `davdittrich.vikunja-sync.entry` | log line meta | `ConflictEntry`, history entry or `TombstoneEntry` JSON |
 
-Fallback if records take no meta (Q2): a reserved first line in the record
-carries the same JSON as line meta.
+Records take no meta (Q2), so a reserved first line in the record carries this
+JSON as line meta. The key `davdittrich.vikunja-sync.server` on the reserved
+first line of the target record holds the server address the links belong to.
 
 ### Port interfaces (JSDoc in `src/engine.js`)
 
@@ -1051,23 +1121,39 @@ PlannedWrite = { op: "create" | "update" | "park" | "unpark" | "delete" |
                  title: string, why?: ReservedKind }  // prompts name the task; why: a duplicate or unmatched park
 Lease      = { instance: string, until: number }
 Roles      = { target: string[], conflicts: string[], tombstones: string[],
-               rebuild?: boolean }     // record GUIDs per role, lowest first
+               rebuild?: boolean,      // record GUIDs per role, lowest first
+               server: string | null } // from the same scan; run() uses it, not server()
 
 TaskStore (src/thymer.js; fake in test/fakes.js)
   list(pair)                    → LocalTask[]       scope minus log records
   locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
   create(pair, task, meta | RestoreMark | null, parentGuid | null, recordGuid?: string | null) → guid
                                                      restores pass the original record
-  update(guid, changed: Partial<Task>, expect: Task, parentGuid?, pair?) → "done" | "stale"
-                                                     with pair: a move to another
-                                                     collection is "stale"
+  update(guid, changed: Partial<Task>, expect: Task, parentGuid | undefined, pair)
+                                → "done" | "stale"  a line or new parent outside the
+                                                      pair's collection is "stale"
   setMeta(guid, meta | null)
   park(guid, kind: ReservedKind | null)             null un-parks
-  remove(guid)                                       children moved up first
-  lease(pair)                   → Lease | null      a property of the target record's reserved line
+  remove(guid, pair?)           → "done" | "stale"  children moved up first; "stale": a line
+                                                      moved to another collection or into
+                                                      a log record stays
+  server(pair)                  → string | null     the address the links belong to
+  setServer(pair, url | null)
+  forgetLinks(pair)                                   stores FORGETTING as the server first,
+                                                      clears the sync meta of every line
+                                                      (restore marks `{v, restores}` stay),
+                                                      sets tombstone Vikunja IDs to 0,
+                                                      drops conflict entries, stores
+                                                      FORGOTTEN last; never clears the
+                                                      server; deletes no task line
+  lease(pair)                   → (Lease & { server: string | null }) | null
+                                                      a property of the target record's reserved line;
+                                                      server is read from the same line
   setLease(pair, lease | null)
   log(pair, kind: "conflict" | "history" | "tombstone", entry) → entryId
-  readLog(pair, kind)           → [{ id, entry, picked }]
+  readLog(pair, kind)           → [{ id, entry, picked, incomplete? }]
+                                                      incomplete: a conflict entry with a
+                                                      choice line missing
   dropLog(pair, kind, id)                            children first
   roles(pair)                   → Roles
   ensureRecords(pair, { createTarget?: string, adoptTarget?: string }?) → Roles
@@ -1085,19 +1171,23 @@ TaskRemote (src/vikunja.js; fake in test/fakes.js)
   get(id)                       → RemoteTask        throws missing on 404
   locate(projectId, id)         → "in-scope" | "elsewhere" | "gone"
   create(projectId, task, markerGuid) → id          then labels, then parent
-  update(id, changed, expect: Task, markerGuid?: string | null) → "done" | "stale"
-                                                    null removes the marker
-  park(id, kind: ReservedKind | null)
-  remove(id)
-  onRequest(hook | null)                             hook runs before every request
-                                                     attempt; its throw stops the
-                                                     request unsent
+  update(id, changed, expect: Task, markerGuid?: string | null, projectId?) → "done" | "stale"
+                                                      null removes the marker
+  park(id, kind: ReservedKind | null, projectId?)
+  remove(id, projectId?)        → "done" | "stale"  with a projectId: one extra GET.
+                                                      A task in another project is not
+                                                      the pair's: update and remove
+                                                      return "stale", park writes nothing
+  onRequest(hook | null)                              hook runs before every request
+                                                      attempt; its throw stops the
+                                                      request unsent
 
 engine.normalize(raw: Task) → Task
 engine.sync(pair, deps, opts) → Report
   deps = { store, remote, cache, instance: string, now: () => number,
            config, authBaseUrl: string,
-           sleep?: (ms) => Promise<void> }     // lease confirmation wait; default: a timer
+           sleep?: (ms) => Promise<void>,      // lease confirmation wait; default: a timer
+           cancelled?: () => boolean }         // true once the plugin unloads
   opts = { mode: "dry" | "apply", kind: "full" | "incremental",
            allowInitialMatch: boolean, confirmBreaker: boolean,
            confirmedPlan?: PlannedWrite[] }   // first run: must match the plan
@@ -1113,8 +1203,9 @@ Report      = { kind, mode, durationMs, counts: { created, updated, linked,
                 errors: (RemoteError | StoreError)[],
                 cycles: number,           // lines and tasks on a parent cycle: a warning
                 halted?: "config" | "lease" | "breaker" | "error" | "inactive" |
-                         "target-missing" | "plan-changed",
-                reason?: string,          // short text of a "config" halt
+                         "target-missing" | "plan-changed" | "server" | "cancelled" |
+                         "incomplete",
+                reason?: string,          // short text of a "config", "server" or "incomplete" halt
                 watermark?: string }       // only after a run without errors
 AuditReport = { linkedPairs, localCount, remoteCount, doubleClaims: string[],
                 unlinked: string[], parked: { local: number, remote: number },
@@ -1221,6 +1312,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
 *   **Type / Scope**: The sync core; no SDK, no `fetch`.
 *   **Proposed Changes**:
     *   Exports `normalize`, `sync`, `audit`, `configProblem`, the types and the constants.
+        Also exports the lease rules `takeLease`, `renewLease` and `releaseLease`.
         `normalize`: trims; collapses inner whitespace in titles; `\r\n` →
         `\n`; maps or removes the characters Thymer drops (see Blank
         characters); dates to `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`; labels
@@ -1241,9 +1333,10 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         planned writes, renewed when 30 s have passed (between steps and before
         each request attempt), cleared in `finally`.
     *   Parent: the nearest ancestor task line in scope; for Vikunja, the
-        `parenttask` relation with the lowest ID inside the pair; a cycle is
-        rejected and reported as a warning (`rep.cycles`), not as an error;
-        its tasks sync without the parent link. Restores run parents before
+        `parenttask` relation with the lowest ID inside the pair; the engine
+        rejects a cycle and reports it as a warning in `rep.cycles`; its tasks
+        sync without the parent link. A parent pick that would close a cycle
+        stays in the conflict log, and `rep.cycles` counts it. Restores run parents before
         children; a child whose parent cannot be restored goes to the top.
     *   End of a full run that holds the lease: tombstones beyond `TOMBSTONE_KEEP` and history
         beyond `HISTORY_KEEP` are dropped, oldest first.
@@ -1330,8 +1423,9 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     | `update` | re-read and compare with `expect` (synchronous), then `setSegments`, `setTaskStatus`, leaf note lines created, changed or deleted; parent via `move(newParent, after)` (L2620), the record as parent and its last top-level line as `after` for the top level |
     | `setMeta` | `setMetaProperty("davdittrich.vikunja-sync", json)` |
     | `park` | `setSegments` adding or removing the reserved hashtag; `setMetaProperty(key, null)` |
-    | `remove` | `move` each child task line up one level; `delete()` each leaf note line; `delete()` the line |
+    | `remove` | with a pair, re-read the collection's records; `move` each child task line up one level; `delete()` each leaf note line; `delete()` the line |
     | `lease`, `setLease` | `setMetaProperty("davdittrich.vikunja-sync.lease", json)` on the reserved first line of the target record (Q2: records take no meta) |
+    | `server`, `setServer`, `forgetLinks` | `setMetaProperty("davdittrich.vikunja-sync.server", json)` on the same line; `forgetLinks` also clears line meta, rewrites tombstone entries and deletes conflict entries |
     | `roles`, `ensureRecords` | scan of the collection's records for the role property of each reserved line; `createRecord`, then `createLineItem` for the reserved line with `davdittrich.vikunja-sync.role` |
     | `log`, `readLog`, `dropLog` | `createLineItem` and `getTaskStatus` in the log records; `delete()` children first *(unverified: Q2 for entry meta)* |
 
@@ -1364,7 +1458,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     4.  G2: a fault between the two writes of each create row; the next run
         adopts.
     5.  G2: barriers make two instances create the same task; the next full
-        run deletes the equal Vikunja copy after a tombstone.
+        run parks the Vikunja copy and deletes nothing.
     6.  G2: a copied line becomes new; the original keeps its link.
     7.  G2: lost meta is adopted; differing fields become conflicts.
     8.  G3: deletion on each side in both modes; child task lines move up;
@@ -1497,6 +1591,12 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     edit in the Vikunja UI) and checks the previous one. "Clean up" deletes
     every recorded object, confirms each with a lookup that must answer "not
     found", and lists any it could not delete.
+
+    With one device, the line `Q2 answer: skip` closes the second-device step.
+
+    It refuses to run in another
+    workspace than the one that made the objects, or with another server
+    address than the one that made the Vikunja objects.
 
     | Q | Setup | Action | Positive control | Pass | On fail |
     | --- | --- | --- | --- | --- | --- |
