@@ -18,7 +18,7 @@
  */
 
 import { FIELDS, sameTask } from "../src/engine.js";
-import { readMeta } from "../src/thymer.js";
+import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
 
@@ -57,6 +57,7 @@ class Hooks {
     /** @type {string[]} */ this.calls = [];
     this.writes = 0;
     /** @type {(() => void) | null} */ this.afterWrite = null;
+    /** @type {(() => Promise<void>) | null} */ this.before = null; // the remote's onRequest hook: one call per request (bj6.150)
   }
 
   /** @param {Fault | null} f */
@@ -87,6 +88,7 @@ class Hooks {
       for (const [n, r] of b.waiters) if (b.waiting >= n) r();
       await b.promise;
     }
+    if (this.before) await this.before();
     return this.hit(op, write);
   }
 
@@ -133,7 +135,7 @@ const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
  *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean }} Line
  * @typedef {{ guid: string, collectionGuid: string, role: string | null, title: string,
  *   lease: { instance: string, until: number } | null,
- *   entries: Array<{ id: string, kind: string, entry: any, picked: any }> }} Rec
+ *   entries: Array<{ id: string, kind: string, entry: any, picked: any }>, rebuild?: boolean }} Rec
  */
 
 export function fakeStore() {
@@ -152,6 +154,7 @@ export function fakeStore() {
     target: roleRecords(pair, "target").map((r) => r.guid),
     conflicts: roleRecords(pair, "conflicts").map((r) => r.guid),
     tombstones: roleRecords(pair, "tombstones").map((r) => r.guid),
+    rebuild: roleRecords(pair, "target")[0]?.rebuild === true,
   });
   /** @param {Line} l @param {Pair} pair */
   const inScope = (l, pair) => {
@@ -167,6 +170,7 @@ export function fakeStore() {
         .map((l) => ({
           guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: { .../** @type {Task} */ (clone(l.task)), parent: null },
           meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
+          ...restoresOf(l.meta),
         }));
     },
     async locate(pair, guid) {
@@ -193,7 +197,7 @@ export function fakeStore() {
       if (mode === "lost") throw hooks.lostError();
       return guid;
     },
-    async update(guid, changed, expect, parentGuid) {
+    async update(guid, changed, expect, parentGuid, pair) { // `pair` scopes a move in Thymer (bj6.111); the fake ignores it
       const mode = await hooks.enter("update", true);
       const l = lines.get(guid);
       if (!l || !l.isTask || !sameTask(l.task, expect, false)) return "stale";
@@ -275,10 +279,18 @@ export function fakeStore() {
         if (roles(pair)[role].length) continue;
         if (role === "target" && !opts.createTarget) continue;
         const guid = nextGuid("r");
-        records.set(guid, { guid, collectionGuid: pair.collectionGuid, role, title: role === "target" ? (opts.createTarget ?? "") : `Vikunja sync: ${role}`, lease: null, entries: [] });
+        records.set(guid, { guid, collectionGuid: pair.collectionGuid, role, title: role === "target" ? (opts.createTarget ?? "") : `Vikunja sync: ${role}`, lease: null, entries: [], rebuild: role === "target" });
         hooks.wrote();
       }
       return roles(pair);
+    },
+    async clearRebuild(pair) {
+      await hooks.enter("clearRebuild", true);
+      const r = records.get(roles(pair).target[0] ?? "");
+      if (!r) throw storeError("clearRebuild", "target record missing");
+      if (!r.rebuild) return;
+      r.rebuild = false;
+      hooks.wrote();
     },
   });
 
@@ -295,7 +307,7 @@ export function fakeStore() {
     /** @param {string} collectionGuid @param {string | null} [role] @param {string} [title] */
     addRecord(collectionGuid, role = null, title = "") {
       const guid = nextGuid("r");
-      records.set(guid, { guid, collectionGuid, role, title, lease: null, entries: [] });
+      records.set(guid, { guid, collectionGuid, role, title, lease: null, entries: [], rebuild: false });
       return guid;
     },
     /** @param {string} guid */ deleteRecord(guid) {
@@ -515,6 +527,10 @@ export function fakeRemote(opts = {}) {
       if (!rows.delete(id)) throw remoteError("missing");
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
+    },
+    /** @param {(() => Promise<void>) | null} fn */
+    onRequest(fn) {
+      hooks.before = fn;
     },
   });
 

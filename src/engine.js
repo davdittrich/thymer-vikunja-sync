@@ -8,8 +8,12 @@
  *   `parent` is the parent's Vikunja ID. The store leaves it null; the engine fills it.
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
  * @typedef {{ v: number, vikunjaId: number, base: Task }} Meta
+ * @typedef {{ v: number, restores: string }} RestoreMark
+ *   The meta of a line a restore created before its task exists: the tombstone row it restores (bj6.186). No
+ *   `vikunjaId`, so it reads as no Meta and the line stays new; the meta write of its task replaces it.
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
- *   meta: Meta | null, reserved: ReservedKind[] }} LocalTask
+ *   meta: Meta | null, reserved: ReservedKind[], restores?: string }} LocalTask
+ *   `restores` is the RestoreMark's tombstone row, an addition.
  * @typedef {{ id: number, projectId: number, updated: string, task: Task,
  *   markerGuid: string | null, reserved: ReservedKind[] }} RemoteTask
  * @typedef {{ local: Task, remote: Task }} Expect
@@ -34,14 +38,15 @@
  *   mode: "flag" | "delete" }} TombstoneEntry
  * @typedef {"conflict" | "history" | "tombstone"} LogKind
  * @typedef {{ id: string, entry: any, picked: "local" | "remote" | "both" | boolean | null }} LogRow
- * @typedef {{ target: string[], conflicts: string[], tombstones: string[] }} Roles
- *   Record GUIDs that claim each role, lowest first.
+ * @typedef {{ target: string[], conflicts: string[], tombstones: string[], rebuild?: boolean }} Roles
+ *   Record GUIDs that claim each role, lowest first. `rebuild` (an addition, bj6.99): Activate created or adopted the
+ *   target, so a marked task whose line is gone is damage to repair, not a deletion; set until a clean complete run.
  *
  * @typedef {{
  *   list(pair: Pair): Promise<LocalTask[]>,
  *   locate(pair: Pair, guid: string): Promise<"in-scope" | "elsewhere" | "gone">,
- *   create(pair: Pair, task: Task, meta: Meta | null, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
- *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid?: string | null): Promise<"done" | "stale">,
+ *   create(pair: Pair, task: Task, meta: Meta | RestoreMark | null, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
+ *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid?: string | null, pair?: Pair): Promise<"done" | "stale">,
  *   setMeta(guid: string, meta: Meta | null): Promise<void>,
  *   park(guid: string, kind: ReservedKind | null): Promise<void>,
  *   remove(guid: string): Promise<void>,
@@ -52,10 +57,13 @@
  *   dropLog(pair: Pair, kind: LogKind, id: string): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
  *   ensureRecords(pair: Pair, opts?: { createTarget?: string, adoptTarget?: string }): Promise<Roles>,
+ *   clearRebuild(pair: Pair): Promise<void>,
  * }} TaskStore
+ *   `update` takes the pair so a move into another collection's record reads as stale (bj6.111).
  *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
  *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer
- *   data, and the engine must see them to halt on a missing target or report two claims.
+ *   data, and the engine must see them to halt on a missing target or report two claims. An `ensureRecords` that
+ *   creates or adopts the target sets `Roles.rebuild`; `clearRebuild` (an addition) removes it (bj6.99).
  *
  * @typedef {{
  *   check(): Promise<{ result: "ok" | RemoteError["class"] | "insecure", version?: string, warning?: string, origin: string, fix?: string }>,
@@ -66,7 +74,10 @@
  *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null): Promise<"done" | "stale">,
  *   park(id: number, kind: ReservedKind | null): Promise<void>,
  *   remove(id: number): Promise<void>,
+ *   onRequest(hook: (() => Promise<void>) | null): void,
  * }} TaskRemote
+ *   `onRequest` is an addition: the hook runs before every request attempt, so the engine can renew its lease or stop
+ *   the run inside a slow step (bj6.150); its throw ends the request unsent. `null` removes it.
  *
  * @typedef {{ store: TaskStore, remote: TaskRemote, cache: Cache, instance: string,
  *   now: () => number, config: Config, authBaseUrl: string,
@@ -92,7 +103,9 @@ export const BREAKER = (/** @type {number} */ links) => Math.max(3, Math.ceil(0.
 export const TOMBSTONE_KEEP = 500;
 export const HISTORY_KEEP = 500;
 export const LEASE_MS = 120_000;
-export const LEASE_RENEW_MS = 60_000;
+// Renewed at most this long ago before each request: the longest gap between two checks, one request with a 60 s
+// Retry-After wait and a 20 s timeout (80 s), stays below LEASE_MS - LEASE_RENEW_MS (bj6.150).
+export const LEASE_RENEW_MS = 30_000;
 export const LEASE_CONFIRM_MS = 2_000;
 export const LEASE_FUTURE_CAP_MS = 240_000;
 export const ORPHAN_GRACE_MS = 10 * 60_000;
@@ -150,19 +163,30 @@ function normDate(d) {
   return Number.isNaN(t) ? null : new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+// What Thymer drops from a line segment (live probe of every BMP and SMP code point, bj6.191): 00-1f, 7f-a0, 1680,
+// 180e, 2000-200d, 2028, 2029, 202f, 205f, 3000, feff, fffc. A space (20) is kept.
+const LINE_BREAK = /[\x85\p{Zl}\p{Zp}]/gu;
+const BLANK = /(?! )[\t\f\v\p{Zs}]/gu;
+// The controls but tab and line feed (mapped above and kept), then 180e, 200b-200d, feff and fffc.
+const DROPPED = new RegExp(`(?![\\t\\n])[\\p{Cc}${String.fromCodePoint(0x180e, 0x200b, 0x200c, 0x200d, 0xfeff, 0xfffc)}]`, "gu");
+
+/** The text as a Thymer line can hold it: newline is its line break, a blank still parts words. @param {unknown} s */
+const storable = (s) => String(s).replace(/\r\n?/g, "\n").replace(LINE_BREAK, "\n").replace(BLANK, " ").replace(DROPPED, "");
+
 /**
- * The normal form both adapters use: every comparison runs on it.
+ * The normal form both adapters use: every comparison runs on it, so a character Thymer cannot store is never read
+ * back as an edit.
  * @param {Partial<Task> & Record<string, any>} raw
  * @returns {Task}
  */
 export function normalize(raw) {
   return {
-    title: String(raw.title ?? "").replace(/\s+/g, " ").trim(),
+    title: storable(raw.title ?? "").replace(/\s+/g, " ").trim(),
     done: Boolean(raw.done),
     due: normDate(raw.due),
     start: normDate(raw.start),
-    labels: [...new Set((raw.labels ?? []).map((/** @type {unknown} */ s) => String(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
-    description: String(raw.description ?? "").replace(/\r\n?/g, "\n").split("\n").map((s) => s.trimEnd()).join("\n").trim(), // no adapter stores a trailing blank (bj6.109)
+    labels: [...new Set((raw.labels ?? []).map((/** @type {unknown} */ s) => storable(s).trim().toLowerCase()).filter(Boolean))].sort(cmpCodePoint),
+    description: storable(raw.description ?? "").split("\n").map((s) => s.trimEnd()).join("\n").trim(), // no adapter stores a trailing blank (bj6.109)
     parent: raw.parent ?? null,
   };
 }
@@ -287,9 +311,10 @@ function mergeFields(Lv, Rv, B) {
  * @param {Pair} pair @param {Deps} deps @param {"full" | "incremental"} kind
  * @param {LocalTask[]} local @param {RemoteTask[]} remoteTasks @param {boolean} isComplete
  * @param {Set<string>} [openGuids] lines with an open conflict: their base is not what Vikunja holds
+ * @param {boolean} [rebuild] Roles.rebuild: a task whose line is gone gets a new line (bj6.99)
  * @returns {Promise<Join>}
  */
-async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = new Set()) {
+async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = new Set(), rebuild = false) {
   const { store, remote, cache } = deps;
   const localByGuid = new Map(local.map((l) => [l.guid, l]));
   const remoteById = new Map(remoteTasks.map((r) => [r.id, r]));
@@ -471,9 +496,13 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     const guid = /** @type {string} */ (r.markerGuid);
     // A task this device never linked may be a line it has not received yet: leave a young one alone
     // (a skipped orphan is judged again at the next full run; clock skew over the grace time disables this).
-    if (!cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
+    if (!rebuild && !cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
     const loc = await store.locate(pair, guid);
-    j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
+    if (rebuild && loc === "gone") {
+      // the target record was deleted and made again: damage, not a deletion; the task gets a new line (bj6.99)
+      j.newRemote.push(r);
+      j.goneKnown.push(guid);
+    } else j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
   }
   return j;
 }
@@ -560,7 +589,7 @@ async function run(pair, deps, opts, rep) {
   // 2. Join.
   const tombRows = await store.readLog(pair, "tombstone");
   const conflictRows = await store.readLog(pair, "conflict");
-  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)));
+  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true);
   counts.skipped += j.skipped;
   const { localByGuid, remoteById } = j;
   /** a task left for the next run must be listed again: the watermark stays */
@@ -570,7 +599,7 @@ async function run(pair, deps, opts, rep) {
   const parkedRemote = new Map(isComplete ? [] : cache.parkedRemote);
   for (const r of j.parkedR) parkedRemote.set(r.id, r);
   for (const r of remoteTasks) if (!r.reserved.length) parkedRemote.delete(r.id); // un-parked since cached: it joins as live (bj6.47)
-  const tagR = groupBy([...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched")), (r) => keyOf(r.task));
+  const unmatchedR = [...parkedRemote.values()].filter((r) => r.reserved.includes("unmatched"));
   const pairedL = new Set(j.pairs.map((p) => p.l.guid)); // a parked line its marker partner took in join (bj6.108)
   const tagL = groupBy(j.parkedL.filter((l) => l.reserved.includes("unmatched") && !pairedL.has(l.guid)), (l) => keyOf(l.task));
   /** @type {Array<{ l: LocalTask, kind: ReservedKind }>} */ const parkLocal = j.dupLocal.map((l) => ({ l, kind: "duplicate" }));
@@ -580,7 +609,18 @@ async function run(pair, deps, opts, rep) {
   let newRemote = j.newRemote;
   const takenL = new Set();
   const takenR = new Set();
-  for (const [k, xs] of groupBy(newLocal, (x) => keyOf(x.l.task))) {
+  // A parked task that names a new line: its marker was written, then the unpark failed (bj6.123). It links by the
+  // marker, whatever the line's title and due date are now; the key match below would miss a changed line.
+  const markedR = new Map(unmatchedR.flatMap((r) => (r.markerGuid === null ? [] : [[r.markerGuid, r]])));
+  for (const { l } of newLocal) {
+    const r = markedR.get(l.guid);
+    if (!r) continue;
+    j.pairs.push({ l, r, base: null, needMarker: false, mode: "match", unparkR: true });
+    takenL.add(l.guid);
+    takenR.add(r.id);
+  }
+  const tagR = groupBy(unmatchedR.filter((r) => !takenR.has(r.id)), (r) => keyOf(r.task));
+  for (const [k, xs] of groupBy(newLocal.filter((x) => !takenL.has(x.l.guid)), (x) => keyOf(x.l.task))) {
     const tagged = tagR.get(k);
     if (xs.length === 1 && tagged?.length === 1) {
       const [x, r] = [/** @type {{ l: LocalTask, copy: boolean }} */ (xs[0]), /** @type {RemoteTask} */ (tagged[0])];
@@ -671,8 +711,15 @@ async function run(pair, deps, opts, rep) {
   /** @type {ConflictEntry[]} */ const open = [];
   const rowsByGuid = groupBy(conflictRows, (row) => /** @type {string} */ (row.entry.guid));
 
-  /** @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {TombstoneEntry} */
-  const tomb = (entry) => ({ ...entry, at: deps.now(), mode: pair.deleteMode });
+  /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
+   * (bj6.107). A ticked one does not count: its restore may resolve it in this run. @param {Omit<TombstoneEntry, "at" | "mode">} entry */
+  const tombOnce = async (entry) => {
+    // An edit between the two tries is a new survivor: it gets its own row, or the restore would bring back the old one (bj6.192).
+    const sameLoss = (/** @type {TombstoneEntry} */ x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side
+      && sameTask(x.survivor, entry.survivor, true);
+    if (tombRows.some((row) => row.picked !== true && sameLoss(row.entry))) return;
+    await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+  };
 
   // 3. Merge each linked pair against its base.
   for (const p of j.pairs) {
@@ -753,7 +800,7 @@ async function run(pair, deps, opts, rep) {
         }
         if (has(toLocal)) {
           const parentArg = toLocalParent ? (toLocal.parent == null ? null : (idToGuid.get(toLocal.parent) ?? null)) : undefined;
-          const res = await store.update(l.guid, toLocal, l.task, parentArg);
+          const res = await store.update(l.guid, toLocal, l.task, parentArg, pair);
           if (res === "stale") {
             counts.stale++;
             retry = true;
@@ -805,6 +852,7 @@ async function run(pair, deps, opts, rep) {
   };
 
   // New tasks: creates, parents first.
+  /** Restore lines whose repair was stale: no task this run (bj6.186). @type {Set<string>} */ const waiting = new Set();
   /** @type {Map<string, number>} */ const depthL = new Map();
   /** @param {string} guid @param {number} guard @returns {number} */
   const lineDepth = (guid, guard = 0) => {
@@ -821,6 +869,7 @@ async function run(pair, deps, opts, rep) {
       stage: 10 + lineDepth(l.guid),
       writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
       async run() {
+        if (waiting.has(l.guid)) return; // its restore is not finished: the line keeps its mark for the next run
         const pg = lpar(l);
         await createTask(l.guid, { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
         counts.created++;
@@ -862,6 +911,8 @@ async function run(pair, deps, opts, rep) {
     const up = par === null ? undefined : tickedByVid.get(par);
     return up && up !== row && guard < 1000 ? 1 + restoreDepth(up, guard + 1) : 0;
   };
+  /** Lines a restore created, by the tombstone row their mark names (bj6.186). */
+  const restoring = new Map(j.liveL.flatMap((l) => (l.restores === undefined ? [] : [[l.restores, l]])));
   for (const row of ticked) {
     const e = /** @type {TombstoneEntry} */ (row.entry);
     const sv = e.survivor;
@@ -871,13 +922,11 @@ async function run(pair, deps, opts, rep) {
       return { pg, t: { ...t, parent: pg === null ? null : t.parent } };
     };
     const drop = () => store.dropLog(pair, "tombstone", row.id);
-    /** Both sides are gone: a fresh line from the survivor, then its task. The tombstone goes once the line exists, so a
-     * retry finds the line as new and creates the task by its marker, never a second pair (bj6.141).
-     * shortcut: a create that applies but throws, or a failed tombstone drop, leaves a second line and task on retry
-     * (bj6.186; visible, nothing lost). Dropping the tombstone first would lose the restore instead. Rework if seen live. */
+    /** Both sides are gone: a fresh line from the survivor, marked with this tombstone, then its task. A retry finds the
+     * marked line, so a create that applied but threw, or a failed drop, never makes a second line (bj6.141, bj6.186). */
     const recreate = async () => {
       const { pg, t } = nest(sv);
-      const guid = await store.create(pair, t, null, pg, e.recordGuid);
+      const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id }, pg, e.recordGuid);
       await drop();
       await createTask(guid, t);
       counts.restored++;
@@ -885,7 +934,30 @@ async function run(pair, deps, opts, rep) {
     /** @type {() => Promise<void>} */ let body = recreate;
     let side = /** @type {"thymer" | "vikunja"} */ ("thymer");
     let op = /** @type {PlannedWrite["op"]} */ ("restore");
-    if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
+    let stage = 30 + restoreDepth(row);
+    const marked = restoring.get(row.id);
+    if (marked) {
+      // A restore that stopped after its line: finish what the create may have left at its defaults (done, the notes),
+      // then drop the tombstone; the line is new, so the join creates its task at stage 10 (bj6.186).
+      op = "resolve";
+      stage = 5;
+      body = async () => {
+        /** @type {Partial<Task>} */ const fix = {};
+        if (!marked.task.done && sv.done) fix.done = true;
+        const d = marked.task.description; // none or only the first note lines written (bj6.193)
+        if (d !== sv.description && (d === "" || sv.description.startsWith(`${d}\n`))) fix.description = sv.description;
+        if (has(fix)) {
+          if ((await store.update(marked.guid, fix, marked.task, undefined, pair)) === "stale") {
+            counts.stale++;
+            retry = true;
+            waiting.add(marked.guid); // edited meanwhile: keep the mark and the tombstone, and look again next run
+            return;
+          }
+          Object.assign(marked.task, fix); // the create of its task reads the line as it is now
+        }
+        await drop();
+      };
+    } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
       op = "resolve"; // a restore that stopped after its line: the join adopts it (bj6.141)
       body = async () => {
         if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null); // the unpark may be what failed (bj6.188)
@@ -935,7 +1007,8 @@ async function run(pair, deps, opts, rep) {
         };
       } else side = "thymer";
     }
-    steps.push({ stage: op === "resolve" ? 80 : 30 + restoreDepth(row), writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
+    if (op === "resolve" && !marked) stage = 80;
+    steps.push({ stage, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
   }
 
   // Deletions, parks and moves; every removal writes its tombstone first.
@@ -955,7 +1028,7 @@ async function run(pair, deps, opts, rep) {
           counts.parked++;
           return;
         }
-        await store.log(pair, "tombstone", tomb({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" }));
+        await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
         if (del) {
           await remove();
           counts.deleted++;
@@ -981,7 +1054,7 @@ async function run(pair, deps, opts, rep) {
       stage: 70,
       writes: [{ op: "delete", side: "vikunja", ref: d.loser.id, title: d.loser.task.title }],
       async run() {
-        await store.log(pair, "tombstone", tomb({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null }));
+        await tombOnce({ guid: d.guid, vikunjaId: d.loser.id, side: "vikunja", recordGuid: line?.recordGuid ?? null, reason: "duplicate", survivor: d.winner.task, base: line?.meta?.base ?? null });
         await remote.remove(d.loser.id);
         counts.deleted++;
         counts.repaired++;
@@ -1029,65 +1102,9 @@ async function run(pair, deps, opts, rep) {
     return;
   }
   rep.plan = plan;
-  const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
-
-  // 5. Gate: no writes ends here; the breaker comes before the lease.
-  if (plan.length && tripped && !authorized) {
-    rep.halted = "breaker";
-    return;
-  }
-  /** @type {number} */ let lastRenew = 0;
-  let held = false;
-  const sleep = deps.sleep ?? timer;
-  try {
-    if (plan.length) {
-      const now = deps.now();
-      const cur = await store.lease(pair);
-      if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) {
-        rep.halted = "lease";
-        return;
-      }
-      await store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
-      held = true;
-      await sleep(LEASE_CONFIRM_MS);
-      if ((await store.lease(pair))?.instance !== deps.instance) {
-        rep.halted = "lease";
-        return;
-      }
-      lastRenew = deps.now();
-    }
-    // 6. Execute: creates, updates, deletions and parks; the lease is renewed in the loop.
-    for (const s of steps) {
-      if (deps.now() - lastRenew >= LEASE_RENEW_MS) {
-        if ((await store.lease(pair))?.instance !== deps.instance) {
-          held = false; // another instance owns it: leave it alone
-          rep.halted = "lease";
-          return;
-        }
-        await store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
-        lastRenew = deps.now();
-      }
-      await s.run();
-    }
-    // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no lease, skips it (bj6.135).
-    if (opts.kind === "full" && held) {
-      const tombs = await store.readLog(pair, "tombstone");
-      if (tombs.length > TOMBSTONE_KEEP) {
-        const byAge = tombs.map((row, i) => ({ row, i })).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
-        for (const { row } of byAge.slice(0, tombs.length - TOMBSTONE_KEEP)) await store.dropLog(pair, "tombstone", row.id);
-      }
-      const hist = await store.readLog(pair, "history");
-      for (const row of hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP))) await store.dropLog(pair, "history", row.id);
-    }
-  } finally {
-    if (held) {
-      try {
-        if ((await store.lease(pair))?.instance === deps.instance) await store.setLease(pair, null);
-      } catch {
-        // the original outcome matters more than the release
-      }
-    }
-  }
+  if (!(await execute(pair, deps, opts, rep, steps))) return;
+  // Only a complete listing saw every marked task: an incremental run keeps the flag (bj6.99).
+  if (roles.rebuild && isComplete) await store.clearRebuild(pair);
 
   // 7. Report. The cache and the watermark move only after a run without errors: an error throws and unwinds past here.
   for (const l of local) {
@@ -1106,6 +1123,93 @@ async function run(pair, deps, opts, rep) {
     cache.watermark = listing.maxUpdated;
     rep.watermark = listing.maxUpdated;
   }
+}
+
+/** Thrown by the lease check inside a step; caught only by `execute` (an untyped value: no step mistakes it for a RemoteError). */
+const LEASE_LOST = Symbol("lease lost");
+
+/**
+ * Steps 5 and 6 of a run: the gate, the lease, the steps in stage order and, at the end of a full run, the log trim.
+ * @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep its `plan` and `breaker` are set
+ * @param {Step[]} steps sorted by stage @returns {Promise<boolean>} true when every step ran: the report step follows
+ */
+async function execute(pair, deps, opts, rep, steps) {
+  const { store } = deps;
+  const authorized = !!opts.confirmedPlan || opts.confirmBreaker;
+  // 5. Gate: no writes ends here; the breaker comes before the lease.
+  if (steps.length && rep.breaker && !authorized) {
+    rep.halted = "breaker";
+    return false;
+  }
+  /** @type {number} */ let lastRenew = 0;
+  let held = false;
+  const sleep = deps.sleep ?? timer;
+  try {
+    if (steps.length) {
+      const now = deps.now();
+      const cur = await store.lease(pair);
+      if (cur && cur.instance !== deps.instance && cur.until > now && cur.until - now <= LEASE_FUTURE_CAP_MS) {
+        rep.halted = "lease";
+        return false;
+      }
+      await store.setLease(pair, { instance: deps.instance, until: now + LEASE_MS });
+      held = true;
+      await sleep(LEASE_CONFIRM_MS);
+      if ((await store.lease(pair))?.instance !== deps.instance) {
+        rep.halted = "lease";
+        return false;
+      }
+      lastRenew = deps.now();
+    }
+    // 6. Execute: creates, updates, deletions and parks; the lease is renewed between steps and before each request.
+    const renew = async () => {
+      if (deps.now() - lastRenew < LEASE_RENEW_MS) return;
+      if ((await store.lease(pair))?.instance !== deps.instance) throw LEASE_LOST;
+      await store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
+      lastRenew = deps.now();
+    };
+    if (held) deps.remote.onRequest(renew);
+    try {
+      for (const s of steps) {
+        await renew();
+        await s.run();
+      }
+      // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no
+      // lease, skips it (bj6.135), and each delete renews a due lease (bj6.194).
+      if (opts.kind === "full" && held) {
+        const tombs = await store.readLog(pair, "tombstone");
+        if (tombs.length > TOMBSTONE_KEEP) {
+          // A ticked row still waits for its restore: it stays (bj6.195).
+          const byAge = tombs.map((row, i) => ({ row, i })).filter((x) => x.row.picked !== true).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
+          for (const { row } of byAge.slice(0, tombs.length - TOMBSTONE_KEEP)) {
+            await renew();
+            await store.dropLog(pair, "tombstone", row.id);
+          }
+        }
+        const hist = await store.readLog(pair, "history");
+        for (const row of hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP))) {
+          await renew();
+          await store.dropLog(pair, "history", row.id);
+        }
+      }
+    } catch (e) {
+      if (e !== LEASE_LOST) throw e;
+      held = false; // another instance owns it: leave it alone
+      rep.halted = "lease";
+      return false;
+    } finally {
+      deps.remote.onRequest(null);
+    }
+  } finally {
+    if (held) {
+      try {
+        if ((await store.lease(pair))?.instance === deps.instance) await store.setLease(pair, null);
+      } catch {
+        // the original outcome matters more than the release
+      }
+    }
+  }
+  return true;
 }
 
 /** Equal in every field; `withParent` false skips `parent`. @param {Task} a @param {Task} b @param {boolean} [withParent] */

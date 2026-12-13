@@ -105,7 +105,7 @@ export function htmlToText(html) {
   let pre = false; // inside <pre>: each newline of the text ends a line, tabs stay
   let lead = false; // just after <pre>: HTML drops one newline
   /** @type {Set<number>} */ const kept = new Set(); // indices of preformatted lines: the edge trim leaves them alone
-  let first = true; // no text line yet: the raw indent of the first one is dropped, an entity (&#9;, &#32;) stays (bj6.143)
+  let first = true; // no text line yet: the raw indent of the first one is dropped (an entity stays here; normalize trims it)
   const push = () => {
     if (pre) kept.add(lines.length);
     lines.push(cur.trimEnd());
@@ -151,8 +151,9 @@ export function htmlToText(html) {
   return lines.slice(a, b).join("\n");
 }
 
-/** Plain lines to the editor's HTML: one paragraph per line; a tab and a line's first space are entities, so htmlToText keeps them (bj6.143). @param {string} text */
-export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l).replace(/\t/g, "&#9;").replace(/^ /, "&#32;")}</p>`).join(""));
+/** Plain lines to the editor's HTML: one paragraph per line. The text is in normal form: no tab, and no space opens its
+ * first line, so htmlToText reads it back unchanged with no entity (bj6.191). @param {string} text */
+export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""));
 
 /** The description HTML with its marker removed, then `guid` written as the last line. @param {string} html @param {string | null} guid */
 const withMarker = (html, guid) => html.replace(COMMENT, "").replace(TOKEN_TAIL, "") + (guid ? `<p>[thymer:${guid}]</p>` : "");
@@ -228,6 +229,8 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   let compositeOk = true;
   /** @type {Map<string, { id: number, title: string }> | null} */
   let labelIndex = null;
+  /** @type {(() => Promise<void>) | null} */
+  let hook = null;
 
   /**
    * One attempt: waits for the pace, sends, and turns the answer into a body or a RemoteError.
@@ -278,6 +281,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   function request(method, path, o = {}) {
     const run = tail.then(async () => {
       for (let n = 0; ; n++) {
+        if (hook) await hook(); // the engine's lease check (bj6.150): its throw ends the request unsent
         const r = await once(method, path, o);
         if (r.ok) return r;
         const e = r.err;
@@ -516,6 +520,10 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
 
     async remove(id) {
       await request("DELETE", `/tasks/${id}`);
+    },
+
+    onRequest(fn) {
+      hook = fn;
     },
   };
   return remote;

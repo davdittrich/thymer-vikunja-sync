@@ -34,6 +34,7 @@ async function world(o = {}) {
   const pair = { id: "p1", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true, ...o.pair };
   const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [pair, ...(o.others ?? [])] };
   await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
+  await store.clearRebuild(pair); // a pair that has synced since its Activate (bj6.99)
   const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
   const box = { t: 1_800_000_000_000 };
   /** @type {Deps} */
@@ -66,6 +67,39 @@ function link(w, over = {}, o = {}) {
   const id = w.remote.seed(pair.projectId, t, { markerGuid: guid });
   w.store.pokeMeta(guid, { v: 1, vikunjaId: id, base: t });
   return { guid, id };
+}
+
+/** The real Vikunja adapter over a minimal Vikunja that keeps tasks in memory; `writes` counts its task writes. */
+function miniVikunja() {
+  /** @type {Map<number, any>} */ const tasks = new Map();
+  const v = { tasks, writes: 0, remote: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)) };
+  const json = (/** @type {unknown} */ b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "x-pagination-total-pages": "1" } });
+  /** @type {typeof fetch} */
+  const fetchImpl = async (input, init = {}) => {
+    const u = new URL(String(input));
+    const path = u.pathname.replace(/^.*\/api\/v1/, "");
+    const method = init.method ?? "GET";
+    const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+    const one = /^\/tasks\/(\d+)$/.exec(path);
+    if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [...tasks.values()] : []);
+    if (method === "PUT" && path === "/projects/1/tasks") {
+      v.writes++;
+      const t = { ...body, id: tasks.size + 1, project_id: 1, labels: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
+      tasks.set(t.id, t);
+      return json(t, 201);
+    }
+    if (one && tasks.has(Number(one[1]))) {
+      if (method === "GET") return json(tasks.get(Number(one[1])));
+      if (method === "POST") {
+        v.writes++;
+        tasks.set(Number(one[1]), body);
+        return json(body);
+      }
+    }
+    return json({ message: "not found" }, 404);
+  };
+  v.remote = createRemote({ baseUrl: "http://localhost:3456", token: "test-token", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
+  return v;
 }
 
 /** @param {World} w @param {string} guid */
@@ -587,6 +621,28 @@ describe("engine", () => {
       eq(r.halted, undefined);
       deep({ linked: r.counts.linked, skipped: r.counts.skipped }, { linked: 1, skipped: 0 });
       deep(w.store.line(l)?.reserved, []);
+      eq(w.store.line(l)?.meta?.vikunjaId, id);
+      await settle(w);
+    });
+
+    it("bj6.123: an unpark fault after the marker write, twice; the line, changed meanwhile, links by the marker: no second task", async () => {
+      const w = await world();
+      const t = task({ title: "Same", due: "2026-03-01" });
+      const l = w.store.seed(w.target, t);
+      const id = w.remote.seed(1, t, { reserved: ["unmatched"] });
+      w.remote.fault({ op: "park", error: "server", to: 2 });
+      eq((await run(w)).halted, "error");
+      eq(w.remote.row(id)?.markerGuid, l); // the marker is written, the unpark failed
+      w.store.edit(l, { title: "Changed" }); // the title and due key no longer finds the parked task
+      const second = await run(w);
+      eq(w.remote.tasks(1).length, 1, "no second task");
+      eq(second.halted, "error"); // the unpark fails again
+      w.remote.fault(null);
+      const r = await run(w);
+      eq(r.halted, undefined);
+      eq(r.counts.created, 0);
+      eq(w.remote.tasks(1).length, 1);
+      deep(w.remote.row(id)?.reserved, []);
       eq(w.store.line(l)?.meta?.vikunjaId, id);
       await settle(w);
     });
@@ -1251,6 +1307,129 @@ describe("engine", () => {
     }
   });
 
+  it("bj6.186: a restore of a task gone on both sides survives a fault at each write twice in a row: one line, one task", async () => {
+    /** @type {Array<{ name: string, pre?: { on: "store" | "remote", f: import("./fakes.js").Fault }, on: "store" | "remote", f: import("./fakes.js").Fault }>} */
+    const cases = [
+      { name: "create applies, answer lost", on: "store", f: { op: "create", error: "lost-response", to: 2 } },
+      { name: "create leaves the line without notes", on: "store", f: { op: "create", error: "partial", to: 2 } },
+      { name: "create fails", on: "store", f: { op: "create", error: "store", to: 2 } },
+      { name: "tombstone drop fails", on: "store", f: { op: "dropLog", error: "store", to: 2 } },
+      { name: "task create applies, answer lost", on: "remote", f: { op: "create", error: "lost-response", to: 2 } },
+      { name: "task create fails", on: "remote", f: { op: "create", error: "server", to: 2 } },
+      { name: "meta write applies, answer lost", on: "store", f: { op: "setMeta", error: "lost-response", to: 2 } },
+      { name: "meta write fails", on: "store", f: { op: "setMeta", error: "store", to: 2 } },
+      { name: "the note repair fails", pre: { on: "store", f: { op: "create", error: "partial", to: 1 } }, on: "store", f: { op: "update", error: "store", to: 2 } },
+    ];
+    for (const c of cases) {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const s = link(w, { title: "S", done: true, description: "d1\nd2" });
+      await run(w);
+      w.store.deleteLine(s.guid);
+      await run(w); // delete mode: the Vikunja task goes too, after its tombstone
+      eq(w.remote.tasks(1).length, 0);
+      w.store.tick(w.pair, "tombstone", true);
+      let errors = 0;
+      if (c.pre) {
+        w[c.pre.on].fault(c.pre.f);
+        if ((await run(w)).halted === "error") errors++;
+      }
+      w[c.on].fault(c.f);
+      for (let i = 0; i < 3; i++) if ((await run(w)).halted === "error") errors++;
+      w[c.on].fault(null);
+      eq((await run(w)).halted, undefined, c.name);
+      assert.ok(errors >= 1, `${c.name}: the fault hit`);
+      eq(w.store.tasks(w.pair).length, 1, `${c.name}: one line`);
+      eq(w.remote.tasks(1).length, 1, `${c.name}: one Vikunja task`);
+      eq(w.store.entries(w.pair, "tombstone").length, 0, c.name);
+      const [line] = w.store.tasks(w.pair);
+      deep({ ...line?.task, parent: null }, task({ title: "S", done: true, description: "d1\nd2" }), c.name);
+      assertMirrored(w);
+      await settle(w);
+    }
+  });
+
+  it("bj6.107: a retried park or delete logs the tombstone of the same loss once", async () => {
+    /** @type {Array<{ name: string, mode: "flag" | "delete", lose: (w: World, s: { guid: string, id: number }) => void, on: "store" | "remote", op: string }>} */
+    const cases = [
+      { name: "line deleted, park fails", mode: "flag", lose: (w, s) => w.store.deleteLine(s.guid), on: "remote", op: "park" },
+      { name: "line deleted, delete fails", mode: "delete", lose: (w, s) => w.store.deleteLine(s.guid), on: "remote", op: "remove" },
+      { name: "task deleted, park fails", mode: "flag", lose: (w, s) => w.remote.deleteTask(s.id), on: "store", op: "park" },
+      { name: "task deleted, delete fails", mode: "delete", lose: (w, s) => w.remote.deleteTask(s.id), on: "store", op: "remove" },
+    ];
+    for (const c of cases) {
+      const w = await world({ pair: { deleteMode: c.mode } });
+      const s = link(w, { title: "S" });
+      await run(w);
+      c.lose(w, s);
+      w[c.on].fault({ op: c.op, error: c.on === "store" ? "store" : "server", to: 2 });
+      eq((await run(w)).halted, "error", c.name);
+      eq((await run(w)).halted, "error", c.name);
+      w[c.on].fault(null);
+      eq((await run(w)).halted, undefined, c.name);
+      eq(w.store.entries(w.pair, "tombstone").length, 1, `${c.name}: one tombstone`);
+      await settle(w);
+    }
+  });
+
+  it("bj6.107: a duplicate whose delete fails logs its tombstone once", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    w.remote.seed(1, task({ title: "S" }), { markerGuid: s.guid });
+    w.remote.fault({ op: "remove", error: "server", to: 2 });
+    eq((await run(w)).halted, "error");
+    eq((await run(w)).halted, "error");
+    w.remote.fault(null);
+    eq((await run(w)).halted, undefined);
+    eq(w.remote.tasks(1).length, 1);
+    eq(w.store.entries(w.pair, "tombstone").length, 1);
+    await settle(w);
+  });
+
+  it("bj6.107: a ticked tombstone does not stand for a new loss: a park retried after the tick logs a fresh one", async () => {
+    const w = await world();
+    const s = link(w, { title: "S" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    w.remote.fault({ op: "park", error: "server", to: 1 });
+    eq((await run(w)).halted, "error");
+    w.remote.fault(null);
+    w.store.tick(w.pair, "tombstone", true); // the user asks to restore before the park was retried
+    eq((await run(w)).halted, undefined);
+    const tombs = w.store.entries(w.pair, "tombstone");
+    eq(tombs.length, 1, "the parked task keeps a tombstone to restore from");
+    eq(tombs[0]?.picked, false);
+    deep(w.remote.row(s.id)?.reserved, ["deleted"]);
+  });
+
+  it("bj6.186: a restore line edited while its notes are repaired keeps its mark and tombstone; the next run finishes it", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const s = link(w, { title: "S", description: "d" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    await run(w);
+    w.store.tick(w.pair, "tombstone", true);
+    w.store.fault({ op: "create", error: "partial", to: 1 });
+    eq((await run(w)).halted, "error");
+    w.store.fault(null);
+    const [line] = w.store.tasks(w.pair);
+    const gate = w.store.barrier("update");
+    const second = run(w);
+    await gate.reached(1);
+    w.store.edit(/** @type {string} */ (line?.guid), { title: "S2" });
+    gate.resolve();
+    eq((await second).counts.stale, 1);
+    eq(w.remote.tasks(1).length, 0, "no task while the restore waits");
+    eq(w.store.entries(w.pair, "tombstone").length, 1);
+    eq(w.store.line(/** @type {string} */ (line?.guid))?.meta?.vikunjaId, undefined);
+    await run(w);
+    eq(w.store.tasks(w.pair).length, 1);
+    eq(w.remote.tasks(1).length, 1);
+    deep({ ...rt(w, /** @type {number} */ (w.remote.tasks(1)[0]?.id)), parent: null }, task({ title: "S2", description: "d" }));
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    assertMirrored(w);
+    await settle(w);
+  });
+
   it("bj6.141: a restore from a parked survivor whose marker write fails makes no second line on retry", async () => {
     const w = await world();
     const s = link(w, { title: "S" });
@@ -1316,6 +1495,78 @@ describe("engine", () => {
     deep(w.store.line(s.guid)?.reserved, []);
     await settle(w);
     assertMirrored(w);
+  });
+
+  it("bj6.192: a task edited before a retried delete gets its own tombstone with the newer survivor", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const s = link(w, { title: "S", description: "v1" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    w.remote.fault({ op: "remove", error: "server" });
+    eq((await run(w)).halted, "error");
+    w.remote.fault(null);
+    w.remote.edit(s.id, { description: "v2" });
+    await run(w);
+    eq(w.remote.tasks(1).length, 0);
+    const kept = w.store.entries(w.pair, "tombstone").map((t) => t.entry.survivor.description);
+    assert.ok(kept.includes("v2"), kept.join("|"));
+  });
+
+  it("bj6.193: a restore whose create wrote only some note lines keeps the whole description", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const s = link(w, { title: "S", description: "d1\nd2\nd3" });
+    await run(w);
+    w.store.deleteLine(s.guid);
+    await run(w);
+    w.store.tick(w.pair, "tombstone", true);
+    w.store.fault({ op: "create", error: "partial", to: 1 });
+    eq((await run(w)).halted, "error");
+    w.store.fault(null);
+    w.store.edit(/** @type {string} */ (w.store.tasks(w.pair)[0]?.guid), { description: "d1" }); // one note line was written
+    await run(w);
+    eq(w.remote.tasks(1)[0]?.task.description, "d1\nd2\nd3");
+  });
+
+  /** A world with more than 500 tombstones after its next run. */
+  async function crowded() {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    w.deps.now = () => ++w.box.t;
+    const t = [];
+    for (let i = 0; i < 502; i++) t.push(link(w, { title: `T${i}` }));
+    await run(w);
+    for (const x of t) w.remote.deleteTask(x.id);
+    return w;
+  }
+
+  it("bj6.194: the log trim renews the lease and stops when another instance took it", async () => {
+    const w = await crowded();
+    const drop = w.store.dropLog.bind(w.store);
+    let drops = 0;
+    w.store.dropLog = async (pair, kind, id) => {
+      await drop(pair, kind, id);
+      drops++;
+      w.box.t += 31_000; // slow delete: the renewal is due
+      await w.store.setLease(pair, { instance: "other", until: w.box.t + 120_000 });
+    };
+    const r = await run(w, { confirmBreaker: true });
+    eq(r.halted, "lease");
+    eq(drops, 1);
+  });
+
+  it("bj6.195: the log trim keeps a ticked tombstone", async () => {
+    const w = await crowded();
+    const read = w.store.readLog.bind(w.store);
+    /** @type {string | undefined} */ let oldest;
+    w.store.readLog = async (pair, kind) => {
+      const rows = await read(pair, kind);
+      if (kind !== "tombstone" || rows.length <= 500) return rows;
+      oldest ??= [...rows].sort((a, b) => a.entry.at - b.entry.at)[0]?.id;
+      return rows.map((row) => (row.id === oldest ? { ...row, picked: true } : row));
+    };
+    await run(w, { confirmBreaker: true });
+    const left = await read(w.pair, "tombstone");
+    eq(left.length, 500);
+    assert.ok(left.some((row) => row.id === oldest), "the ticked row stays");
   });
 
   it("G3: tombstones: 520 deletions leave the newest 500", async () => {
@@ -1565,6 +1816,38 @@ describe("engine", () => {
       eq(r.halted, "lease");
       eq(w.remote.writes, 1);
       eq((await w.store.lease(w.pair))?.instance, "B"); // not cleared by the loser
+    });
+
+    it("bj6.150: a lease lost while a step waits stops the run before its Vikunja request", async () => {
+      const w = await world();
+      w.store.seed(w.target, task({ title: "X" }));
+      const gate = w.remote.barrier("create");
+      const done = run(w);
+      await gate.reached(1);
+      w.box.t += 70_000; // a slow step: the 429 waits and timeouts of one request
+      w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+      gate.resolve();
+      const r = await done;
+      eq(r.halted, "lease");
+      eq(w.remote.writes, 0);
+      eq(w.remote.tasks(w.pair.projectId).length, 0);
+      eq((await w.store.lease(w.pair))?.instance, "B"); // not cleared by the loser
+      eq(w.remote.hooks.before, null); // the hook lives only while the steps run
+    });
+
+    it("bj6.150: a slow step renews the lease before its Vikunja request, and the hook is gone after the run", async () => {
+      const w = await world();
+      w.store.seed(w.target, task({ title: "X" }));
+      const gate = w.remote.barrier("create");
+      const done = run(w);
+      await gate.reached(1);
+      w.box.t += 100_000; // past the renew interval, inside LEASE_MS
+      gate.resolve();
+      const r = await done;
+      eq(r.halted, undefined);
+      eq(r.counts.created, 1);
+      eq(w.store.callCount("setLease"), 3); // claim, the renewal inside the step, release
+      eq(w.remote.hooks.before, null);
     });
 
     it("an expired lease is taken over; a lease more than 4 minutes in the future counts as expired", async () => {
@@ -1828,47 +2111,43 @@ describe("engine", () => {
     // The fake store returns what it holds; the Thymer adapter normalizes each line it reads, so the seed is normalized.
     const a = w.store.seed(w.target, normalize(task({ title: "A", description: "a \nb" })));
     const x = w.store.seed(w.target, normalize(task({ title: "X", description: "x\n \ny" })));
-    // The real adapter over a minimal Vikunja that keeps tasks in memory.
-    /** @type {Map<number, any>} */ const tasks = new Map();
-    let remoteWrites = 0;
-    const json = (/** @type {unknown} */ b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "x-pagination-total-pages": "1" } });
-    /** @type {typeof fetch} */
-    const fetchImpl = async (input, init = {}) => {
-      const u = new URL(String(input));
-      const path = u.pathname.replace(/^.*\/api\/v1/, "");
-      const method = init.method ?? "GET";
-      const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-      const one = /^\/tasks\/(\d+)$/.exec(path);
-      if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [...tasks.values()] : []);
-      if (method === "PUT" && path === "/projects/1/tasks") {
-        remoteWrites++;
-        const t = { ...body, id: tasks.size + 1, project_id: 1, labels: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
-        tasks.set(t.id, t);
-        return json(t, 201);
-      }
-      if (one && tasks.has(Number(one[1]))) {
-        if (method === "GET") return json(tasks.get(Number(one[1])));
-        if (method === "POST") {
-          remoteWrites++;
-          tasks.set(Number(one[1]), body);
-          return json(body);
-        }
-      }
-      return json({ message: "not found" }, 404);
-    };
-    const remote = createRemote({ baseUrl: "http://localhost:3456", token: "t", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
-    const go = () => sync(w.pair, { ...w.deps, remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    const v = miniVikunja();
+    const go = () => sync(w.pair, { ...w.deps, remote: v.remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
     let r = await go();
     eq(r.halted, undefined);
     eq(r.counts.created, 2);
     w.store.resetCounters();
-    remoteWrites = 0;
+    v.writes = 0;
     r = await go();
     eq(r.halted, undefined);
     eq(w.store.writes, 0, `store writes in run 2: ${w.store.calls.join(",")}`);
-    eq(remoteWrites, 0);
+    eq(v.writes, 0);
     eq(lt(w, a).description, "a\nb");
     eq(lt(w, x).description, "x\n\ny");
+  });
+
+  it("bj6.191: text Thymer cannot store (tab, form feed, vertical tab, control characters, no-break space) is never written back to Vikunja", async () => {
+    const w = await world();
+    // Thymer drops these from a line segment, and keeps spaces (live probe 2026-12-13); the fake store does the same here.
+    const gone = new RegExp(`(?! )[\\p{Cc}\\p{Zs}\\p{Zl}\\p{Zp}${String.fromCodePoint(0x180e, 0x200b, 0x200c, 0x200d, 0xfeff, 0xfffc)}]`, "gu");
+    /** @template {Partial<Task>} T @param {T} t @returns {T} */
+    const stored = (t) => ({ ...t, ...(t.title === undefined ? {} : { title: t.title.replace(gone, "") }), ...(t.labels === undefined ? {} : { labels: t.labels.map((s) => s.replace(gone, "")) }), ...(t.description === undefined ? {} : { description: t.description.split("\n").map((s) => s.replace(gone, "")).join("\n") }) });
+    const { create, update } = w.store;
+    w.store.create = (pair, t, meta, pg, rec) => create(pair, stored(t), meta, pg, rec);
+    w.store.update = (guid, changed, expect, pg, pair) => update(guid, stored(changed), expect, pg, pair);
+    const v = miniVikunja();
+    v.tasks.set(1, { id: 1, project_id: 1, title: "T\x01i\xa0t\x7f u", description: "<p>a&#9;b&#12;c&#11;d&nbsp;e&#1;f&#127;g  h&#8203;&#159;&#8201;i&#12288;j&#8232;k&#128512;</p><pre>\tindent</pre>", done: false, due_date: "0001-01-01T00:00:00Z", start_date: "0001-01-01T00:00:00Z", labels: [{ id: 1, title: "x​y" }], related_tasks: {}, updated: "2026-01-01T00:00:00Z" });
+    const go = () => sync(w.pair, { ...w.deps, remote: v.remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    eq((await go()).counts.created, 1);
+    for (const n of [2, 3]) {
+      w.store.resetCounters();
+      v.writes = 0;
+      eq((await go()).halted, undefined);
+      eq(v.writes, 0, `Vikunja writes in run ${n}`);
+      eq(w.store.writes, 0, `store writes in run ${n}: ${w.store.calls.join(",")}`);
+    }
+    const [line] = w.store.tasks(w.pair);
+    deep([line?.task.title, line?.task.labels, line?.task.description], ["Ti t u", [], "a b c d efg  h i j\nk\u{1f600}\n indent"]); // a blank still parts words, a line separator breaks the line
   });
 
   // ------------------------------------------------------------------ 35
@@ -1902,6 +2181,88 @@ describe("engine", () => {
       const r = await run(w);
       eq(r.halted, "target-missing");
       eq(w.store.writes + w.remote.writes, 0);
+    });
+
+    it("bj6.99: a target record Activate creates again rebuilds the lines of the marked tasks; a moved line still parks; no Vikunja write is planned", async () => {
+      const w = await world();
+      const a = link(w, { title: "A", description: "d" });
+      const b = link(w, { title: "B", done: true });
+      const away = w.store.addRecord("C9");
+      const m = link(w, { title: "M" });
+      await run(w);
+      w.store.moveLine(m.guid, away); // into another collection: moved, not gone
+      w.store.deleteRecord(w.target);
+      eq((await run(w)).halted, "target-missing");
+      await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" }); // Activate
+      const dry = await run(w, { mode: "dry", allowInitialMatch: true });
+      deep(dry.plan?.map((x) => `${x.op} ${x.side} ${x.title}`).sort(), ["create thymer A", "create thymer B", "park vikunja M"]);
+      eq((await w.store.roles(w.pair)).rebuild, true, "a dry run keeps the flag");
+      const r = await run(w, { allowInitialMatch: true, confirmedPlan: dry.plan });
+      eq(r.halted, undefined);
+      eq(r.counts.created, 2);
+      eq((await w.store.roles(w.pair)).rebuild, false, "cleared after a run without errors");
+      eq(w.remote.tasks(1).length, 3);
+      deep(w.remote.row(m.id)?.reserved, ["moved"]);
+      for (const x of [a, b]) deep(w.remote.row(x.id)?.reserved, [], "not parked");
+      deep(w.store.tasks(w.pair).map((l) => l.task.title).sort(), ["A", "B"]);
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+      deep({ ...lt(w, /** @type {string} */ (w.remote.row(a.id)?.markerGuid)), parent: null }, task({ title: "A", description: "d" }));
+      assertMirrored(w);
+      await settle(w);
+    });
+
+    it("bj6.99: a young marked task this device never linked is rebuilt too, not left for the grace time", async () => {
+      const NOW_S = 1_800_000_000;
+      const w = await world({ remote: { clock: NOW_S - 60 } });
+      const a = link(w, { title: "A" });
+      w.store.deleteRecord(w.target);
+      await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" });
+      const r = await run(w, { allowInitialMatch: true });
+      eq(r.counts.created, 1);
+      eq(w.store.tasks(w.pair).length, 1);
+      eq(w.remote.row(a.id)?.markerGuid, w.store.tasks(w.pair)[0]?.guid);
+      await settle(w);
+    });
+
+    it("bj6.99: a rebuild survives a fault at each write twice in a row: the flag stays until a clean run; no line twice, nothing parked", async () => {
+      /** @type {Array<{ on: "store" | "remote", f: import("./fakes.js").Fault }>} */
+      const cases = [
+        { on: "store", f: { op: "create", error: "lost-response", to: 2 } },
+        { on: "store", f: { op: "create", error: "store", to: 2 } },
+        { on: "remote", f: { op: "update", error: "lost-response", to: 2 } },
+        { on: "remote", f: { op: "update", error: "server", to: 2 } },
+        { on: "store", f: { op: "setMeta", error: "lost-response", to: 2 } },
+        { on: "store", f: { op: "setMeta", error: "store", to: 2 } },
+        { on: "store", f: { op: "clearRebuild", error: "store", to: 2 } },
+      ];
+      for (const c of cases) {
+        const name = `${c.on} ${c.f.op} ${c.f.error}`;
+        const w = await world();
+        link(w, { title: "A" });
+        link(w, { title: "B", description: "d" });
+        await run(w);
+        w.store.deleteRecord(w.target);
+        await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" });
+        w[c.on].fault(c.f);
+        let errors = 0;
+        for (let i = 0; i < 3; i++) {
+          const r = await run(w, { allowInitialMatch: true });
+          if (r.halted === "error") {
+            errors++;
+            eq((await w.store.roles(w.pair)).rebuild, true, `${name}: a failed run keeps the flag`);
+          }
+        }
+        w[c.on].fault(null);
+        eq((await run(w)).halted, undefined, name);
+        eq(errors, 2, `${name}: two failed runs`);
+        eq((await w.store.roles(w.pair)).rebuild, false, name);
+        deep(w.store.tasks(w.pair).map((l) => l.task.title).sort(), ["A", "B"], name);
+        eq(w.remote.tasks(1).length, 2, name);
+        assert.ok(w.remote.tasks(1).every((x) => !x.reserved.length), `${name}: nothing parked`);
+        eq(w.store.entries(w.pair, "tombstone").length, 0, name);
+        assertMirrored(w);
+        await settle(w);
+      }
     });
 
     it("a second record with the same role is reported by Audit; the lowest GUID wins", async () => {

@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 // @ts-ignore same reason
 import assert from "node:assert/strict";
 import { MIN_GAP_MS, createRemote, htmlToText, textToHtml } from "../src/vikunja.js";
-import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS } from "../src/engine.js";
+import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, normalize } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
 import { task } from "./fakes.js";
 
@@ -455,6 +455,26 @@ describe("Vikunja adapter: transport", () => {
     const id = s.seed(1, { title: "a" });
     eq((await make(s).remote.get(id)).task.title, "a");
     eq(s.log.length, 2);
+  });
+
+  it("bj6.150: the request hook runs before every attempt, retries included; its throw sends nothing; null removes it", async () => {
+    const s = fakeServer({ onRequest: (e, n) => (n === 1 ? new Response("{}", { status: 502 }) : undefined) });
+    const id = s.seed(1, { title: "a" });
+    const { remote } = make(s);
+    let calls = 0;
+    remote.onRequest(async () => void calls++);
+    await remote.get(id);
+    eq(calls, 2);
+    eq(s.log.length, 2);
+    const stop = new Error("lease lost");
+    remote.onRequest(async () => {
+      throw stop;
+    });
+    await assert.rejects(remote.get(id), (/** @type {unknown} */ e) => e === stop);
+    eq(s.log.length, 2);
+    remote.onRequest(null);
+    await remote.get(id);
+    eq(s.log.length, 3);
   });
 
   it("update and remove retry server errors", async () => {
@@ -973,8 +993,13 @@ describe("Vikunja adapter: audit fixes", () => {
     eq(htmlToText("<p>x</p><pre>a\n  b</pre>"), "x\na\n  b");
     eq(htmlToText('<pre><code class="language-js">a\n  b\n\nc</code></pre>'), "a\n  b\n\nc");
     eq(htmlToText("<pre>a\r\nb\rc</pre>"), "a\nb\nc");
-    // bj6.143: tabs and a leading space survive too (a tab in a live Thymer note is not proven; this covers the conversion).
-    for (const t of ["a", "a\nb", "a\n\nb", "- x\n  y", "a < b & c", "a\tb", "\tb", " b", "a\n\tb", "a-\v\t-", "a\fb"]) eq(htmlToText(textToHtml(t)), t);
+    // bj6.191: a text in normal form survives the round trip unchanged; Thymer drops a tab, so normal form holds a space for it.
+    for (const raw of ["a", "a\nb", "a\n\nb", "- x\n  y", "a < b & c", "a\tb", "\tb", " b", "a\n\tb", "a\n b", "a-\v\t-", "a\fb", "a b", "a\x01b\x7f", "a  b"]) {
+      const t = normalize({ description: raw }).description;
+      assert.ok(!/[\t\f\v \x00-\x08\x0e-\x1f\x7f]/.test(t), JSON.stringify(raw));
+      eq(htmlToText(textToHtml(t)), t, JSON.stringify(raw));
+    }
+    eq(textToHtml("a b\n c"), "<p>a b</p><p> c</p>", "no entity: none is needed");
   });
 
   it("bj6.98: hostile preformatted input converts in linear time", () => {
