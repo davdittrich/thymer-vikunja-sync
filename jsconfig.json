@@ -15,7 +15,6 @@
     },
     "include": [
         "types.d.ts",
-        "asset-types.d.ts",
         "plugin.js",
         "src/**/*.js",
         "test/**/*.js"

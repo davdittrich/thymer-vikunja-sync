@@ -4,12 +4,15 @@ import assert from "node:assert/strict";
 const src = fs.readFileSync(new URL("../diagnostics/plugin.js", import.meta.url), "utf8");
 let fetchCalls = 0;
 let lastInit;
-const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch",
-  src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS, aggregate, FIXTURES };")(
-  class AppPlugin {}, { userAgent: "test" }, { origin: "test" }, { getItem: () => null, setItem() {} },
-  async (_url, init) => { fetchCalls++; lastInit = init; return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; });
+const store = new Map(); // localStorage: the device id must stay the same
+const inits = [];
+const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch", "DateTime",
+  src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS, aggregate, FIXTURES, deviceId };")(
+  class AppPlugin {}, { userAgent: "test" }, { origin: "test" }, { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+  async (_url, init) => { fetchCalls++; lastInit = init; inits.push(init); return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; },
+  { dateOnly: (y, m, d) => ({ value: () => ({ d: "" + y + String(m + 1).padStart(2, "0") + String(d).padStart(2, "0") }) }) });
 const L = load();
-const plugin = (custom) => { const p = new L.Plugin(); p.getConfiguration = () => ({ custom }); p.writeLine = async () => {}; return p; };
+const plugin = (custom) => { const p = new L.Plugin(); p.getConfiguration = () => ({ custom }); p.getWorkspaceGuid = () => "ws"; p.writeLine = async () => {}; return p; };
 
 // 1. the approval gate
 assert.throws(() => L.checkBudget(100, 99), /Refused/);
@@ -203,5 +206,227 @@ assert.ok(vk.every((q) => L.BUDGET[q] > 0), "every Vikunja probe has a budget");
   const bulk = (calls) => calls.filter((c) => c === "POST /api/v1/tasks/bulk").length;
   assert.equal(bulk(await run(false)), 0);
   assert.equal(bulk(await run(true)), 1, "control: the probe reaches the bulk call when approved");
+}
+// A fake probe context. saveState snapshots the tracked ids; `unsaved` lists ids a later request would find unpersisted.
+const fakeCtx = (answer) => {
+  const st = { phase: "running", notes: {}, objects: [], results: {} };
+  let persisted = new Set();
+  const unsaved = [];
+  const lines = [];
+  const calls = [];
+  let n = 0;
+  const check = (kind) => unsaved.push(...st.objects.filter((o) => o.kind === kind && !persisted.has(o.id)).map((o) => o.id));
+  const rec = {
+    guid: "rec",
+    getLineItems: async () => [],
+    createLineItem: async (parent, _after, type, segments) => {
+      check("thymer-record");
+      const line = { guid: "line" + ++n, parent: parent && parent.guid, type, segments, setMetaProperty: async () => true };
+      lines.push(line);
+      return line;
+    },
+  };
+  const ctx = {
+    inputs: {},
+    state: () => st,
+    saveState: async () => { persisted = new Set(st.objects.map((o) => o.id)); },
+    trackQuiet: (o) => st.objects.push(o),
+    writeLine: async () => {},
+    collection: async () => ({ createRecord: () => "rec" }),
+    findRecord: async () => rec,
+    vk: async (method, path, body) => {
+      check("vikunja-label");
+      calls.push({ method, path, body });
+      const given = answer && answer(method, path, body);
+      return given || { status: 200, ok: true, json: method === "GET" ? [] : { id: ++n }, headers: new Map() };
+    },
+  };
+  return { ctx, st, unsaved, lines, calls };
+};
+// 7. every label and every test record is persisted as soon as it exists (bj6.217)
+{
+  const q7 = fakeCtx();
+  await L.PROBES.Q7.run(q7.ctx);
+  assert.equal(q7.st.objects.filter((o) => o.kind === "vikunja-label").length, 5);
+  assert.deepEqual(q7.unsaved, []);
+  const q10 = fakeCtx((method, path, body) => { if (body && body.title === "vs10-other") throw new Error("page closed"); });
+  await assert.rejects(() => L.PROBES.Q10.run(q10.ctx), /page closed/);
+  assert.deepEqual(q10.unsaved, []);
+  const q3 = fakeCtx();
+  await L.PROBES.Q3.run(q3.ctx);
+  assert.equal(q3.lines.length, 3);
+  assert.deepEqual(q3.unsaved, []);
+}
+// 8. fixtures: CUJ 1 of the design - 40 Thymer tasks, 35 Vikunja tasks, 30 match by title and due date, 45 links (bj6.230)
+{
+  const f = fakeCtx();
+  await L.FIXTURES.create(f.ctx);
+  const local = f.lines.filter((l) => l.type === "task").map((l) => {
+    const when = l.segments.find((s) => s.type === "datetime");
+    return { guid: l.guid, parent: l.parent, title: l.segments.filter((s) => s.type === "text").map((s) => s.text).join("").trim(), due: when ? when.text.d : null };
+  });
+  const puts = f.calls.filter((c) => c.method === "PUT" && /\/projects\/\d+\/tasks$/.test(c.path));
+  const remote = puts.map((c) => ({ title: c.body.title, due: c.body.due_date ? c.body.due_date.slice(0, 10).replaceAll("-", "") : null }));
+  assert.equal(local.length, 40);
+  assert.equal(remote.length, 35);
+  const key = (t) => JSON.stringify([t.title, t.due]);
+  const theirs = new Set(remote.map(key));
+  const matches = local.filter((t) => t.due && theirs.has(key(t))).length;
+  assert.equal(matches, 30);
+  assert.equal(matches + (local.length - matches) + (remote.length - matches), 45);
+  assert.equal(new Set(local.map(key)).size, 40, "no ambiguous Thymer key");
+  assert.equal(new Set(remote.map(key)).size, 35, "no ambiguous Vikunja key");
+  // the three parent-child pairs are the same on both sides, so the first sync has no hierarchy to reconcile
+  const mine = local.filter((t) => t.parent).map((t) => local.find((p) => p.guid === t.parent).title + ">" + t.title).sort();
+  const ids = new Map(f.st.objects.filter((o) => o.kind === "vikunja-task").map((o, i) => [String(o.id), puts[i].body.title]));
+  const rels = f.calls.filter((c) => c.path.endsWith("/relations")).map((c) => ids.get(c.path.split("/")[4]) + ">" + ids.get(String(c.body.other_task_id))).sort();
+  assert.equal(mine.length, 3);
+  assert.deepEqual(mine, rels);
+  assert.deepEqual(f.unsaved, []);
+}
+// 9. clean up never deletes by cached id on another server or in another workspace (bj6.197)
+{
+  const run = async (stored, command) => {
+    const p = plugin({ baseUrl: "https://b.example.org", token: "[REDACTED:API key param]", maxRequests: 500 });
+    const st = { phase: "running", step: 0, results: {}, notes: {}, objects: [{ kind: "vikunja-task", id: 1 }], ...stored };
+    p.readStateFromRecord = async () => (p._state = st);
+    p.collection = async () => ({});
+    let saved = null;
+    p.saveState = async (s) => { saved = s; };
+    p.vk = async () => ({ status: 404, ok: true, json: null });
+    let deletes = 0;
+    const orig = p.vk;
+    p.vk = async (m, path) => { if (m === "DELETE") deletes++; return orig(m, path); };
+    const create = L.FIXTURES.create;
+    L.FIXTURES.create = async (ctx) => { await ctx.saveState(ctx.state()); };
+    let error = "";
+    try { await command(p); } catch (e) { error = e.message; } finally { L.FIXTURES.create = create; }
+    return { error, saved, deletes };
+  };
+  for (const stored of [{ server: "https://a.example.org", workspace: "ws" }, { server: "https://b.example.org", workspace: "other" }]) {
+    for (const command of [(p) => p.cleanUp(), (p) => p.fixtures(), (p) => p.start()]) {
+      const r = await run(stored, command);
+      assert.match(r.error, /Refused/);
+      assert.equal(r.deletes, 0);
+      assert.equal(r.saved, null);
+    }
+  }
+  const same = await run({ server: "https://b.example.org", workspace: "ws" }, (p) => p.cleanUp());
+  assert.equal(same.deletes, 1);
+  assert.deepEqual(same.saved.objects, []);
+  // the first command that runs on a state records where its objects live
+  const fresh = await run({ objects: [] }, (p) => p.fixtures());
+  assert.equal(fresh.error, "");
+  assert.equal(p9state(fresh), "https://b.example.org ws");
+  function p9state(r) { return r.saved.server + " " + r.saved.workspace; }
+  // a Thymer-only start keeps the server of the Vikunja objects still tracked
+  const only = plugin({});
+  only.collection = async () => ({});
+  only.readStateFromRecord = async () => (only._state = { phase: "running", step: 0, results: {}, notes: {}, server: "https://a.example.org", workspace: "ws", objects: [{ kind: "vikunja-task", id: 1 }] });
+  let first;
+  only.saveState = async (s) => { first = s; throw new Error("stop after the first save"); };
+  await assert.rejects(() => only.start(), /stop after the first save/);
+  assert.equal(first.server, "https://a.example.org");
+}
+// 10. a failed persistence call is an error, not silence (bj6.218)
+{
+  const state = { segments: [{ text: 'VS-STATE {}' }], setSegments: async () => false };
+  const p = plugin({});
+  p.diagRecord = async () => ({ getLineItems: async () => [state] });
+  await assert.rejects(() => p.saveState({ objects: [] }), /setSegments/);
+  p.diagRecord = async () => ({ getLineItems: async () => [], createLineItem: async () => null });
+  await assert.rejects(() => p.saveState({ objects: [] }), /createLineItem/);
+  const said = [];
+  p.writeLine = async (t) => { said.push(t); };
+  p.data = { getPluginByGuid: async () => ({ getConfiguration: () => ({ custom: { token: "[REDACTED:API key param]" } }), saveConfiguration: async () => false }) };
+  p.getGuid = () => "g";
+  await p.blankToken();
+  assert.match(said.at(-1), /Could not blank custom\.token/);
+}
+// 11. Q7 parity compares the related tasks and their projects, not only the relation kinds (bj6.219)
+{
+  const run = async (parentOnGet) => {
+    const tasks = Array.from({ length: 58 }, (_, i) => ({ id: i + 1, title: "vs7-" + i, updated: "u", related_tasks: i ? {} : { parenttask: [{ id: 1, project_id: 7 }] } }));
+    const f = fakeCtx((method, path) => {
+      if (method !== "GET") return null;
+      const one = /^\/api\/v1\/tasks\/(\d+)$/.exec(path);
+      if (one) {
+        const t = tasks[one[1] - 1];
+        const json = one[1] === "1" ? { ...t, related_tasks: { parenttask: [parentOnGet] } } : t;
+        return { status: t ? 200 : 404, ok: !!t, json: json || null, headers: new Map() };
+      }
+      return { status: 200, ok: true, json: path.startsWith("/api/v1/tasks") && /[&?]page=1$/.test(path) ? tasks : [], headers: new Map() };
+    });
+    return (await L.PROBES.Q7.run(f.ctx)).observed;
+  };
+  assert.match(await run({ id: 1, project_id: 7 }), /parity differences: none/);
+  assert.match(await run({ id: 99, project_id: 7 }), /parity differences: \{"related_tasks":1\}/);
+  assert.match(await run({ id: 1, project_id: 8 }), /parity differences: \{"related_tasks":1\}/);
+}
+// 12. Q8 claims only what it observes: Vikunja keeps the HTML; the converter is not run (bj6.220)
+{
+  const f = fakeCtx((method) => (method === "GET" ? { status: 200, ok: true, json: { description: "<p>plain text</p>" }, headers: new Map() } : null));
+  assert.match((await L.PROBES.Q8.run(f.ctx)).observed, /^Vikunja keeps this HTML/);
+}
+// 13. every Q1 request can time out, the control included (bj6.225)
+{
+  const p = plugin({ baseUrl: "https://example.org", token: "[REDACTED:API key param]", maxRequests: 10 });
+  inits.length = 0;
+  await L.PROBES.Q1.run({ vk: (m, path) => p.vk(m, path), state: () => ({ notes: {} }) });
+  assert.equal(inits.length, 3);
+  assert.ok(inits.every((i) => i && i.signal instanceof AbortSignal), "every fetch gets an abort signal");
+}
+// 14. an untested manual check keeps the step open (bj6.226)
+{
+  const run = async (answer) => {
+    const p = plugin({});
+    const notes = { "step.Q12": 1 };
+    for (const q of L.QUESTIONS) if (q !== "Q12") notes["done." + q] = true;
+    const st = { phase: "running", step: 0, results: {}, objects: [], notes };
+    p.readStateFromRecord = async () => (p._state = st);
+    p.saveState = async () => {};
+    p.diagRecord = async () => ({ getLineItems: async () => (answer ? [{ segments: [{ text: answer }] }] : []) });
+    const said = [];
+    p.writeLine = async (t) => { said.push(t); };
+    await p.next();
+    return { st, said: said.join("\n") };
+  };
+  const open = await run(null);
+  assert.equal(open.st.notes["step.Q12"], 1);
+  assert.ok(!open.st.notes["done.Q12"]);
+  assert.match(open.said, /Q12 step 1\/1: Open the task vs12/);
+  assert.doesNotMatch(open.said, /manual steps finished/);
+  const closed = await run("Q12 answer: 15");
+  assert.equal(closed.st.notes["done.Q12"], true);
+  assert.match(closed.said, /manual steps finished/);
+}
+// 15. a single device can skip Q2's second-device step; without the answer it stays open (bj6.255)
+{
+  const run = async (answer, results = {}) => {
+    const p = plugin({});
+    const notes = { "step.Q2": L.PROBES.Q2.steps.length, Q2: { dev: null } };
+    for (const q of L.QUESTIONS) if (q !== "Q2") notes["done." + q] = true;
+    const st = { phase: "running", step: 0, results, objects: [], notes };
+    // the step-3 device is this one: take its id from the check itself
+    const { deviceId } = L;
+    notes.Q2.dev = deviceId();
+    p.readStateFromRecord = async () => (p._state = st);
+    p.saveState = async () => {};
+    p.diagRecord = async () => ({ getLineItems: async () => [].concat(answer ?? []).map((text) => ({ segments: [{ text }] })) });
+    const said = [];
+    p.writeLine = async (t) => { said.push(t); };
+    await p.next();
+    return { st, said: said.join("\n") };
+  };
+  const open = await run(null);
+  assert.ok(!open.st.notes["done.Q2"]);
+  // bj6.271: an answer written before the step's last prompt is an earlier run's and does not count
+  assert.ok(!(await run(["Q2 answer: skip", "Q2 step 4/4: prompt"])).st.notes["done.Q2"]);
+  assert.equal((await run(["Q2 step 4/4: prompt", "Q2 answer: skip"])).st.notes["done.Q2"], true);
+  assert.match(open.said, /Q2 answer: skip/);
+  const skipped = await run("Q2 answer: skip");
+  assert.equal(skipped.st.notes["done.Q2"], true);
+  assert.equal(skipped.st.results.Q2, "untested");
+  assert.equal((await run("Q2 answer: skip", { "Q2.1": "fail" })).st.results.Q2, "fail");
 }
 console.log("budget gate: all tests passed");

@@ -18,7 +18,6 @@ const buildCtx = await esbuild.context({
 	globalName  : 'plugins',        // expose the class on globalThis.plugins
 	keepNames   : true,             // keep class name "Plugin"
 	sourcemap   : once ? false : 'inline',
-	loader      : { '.css':'text', '.png':'dataurl', '.avif':'dataurl', '.svg':'dataurl', '.jpg':'dataurl', '.jpeg':'dataurl', '.gif':'dataurl' },
 	outfile     : OUT,
 	write       : true
 });
@@ -34,13 +33,14 @@ console.log('🛠  Watching for changes...');
 // Phase 1: Check if we can access Chrome debugger at all
 let tab;
 try {
-	tab = await CDP();
+	// The workspace tab (<account>.thymer.com), not whatever page Chrome lists first.
+	tab = await CDP({ target: (targets) => targets.find(t => t.type === 'page' && URL.canParse(t.url) && /^(?!www\.)[^.]+\.thymer\.com$/.test(new URL(t.url).hostname)) });
 	console.log('🪄 Connected to Chrome DevTools (9222)');
 	await tab.Runtime.evaluate({ expression: '1+1' });
 	console.log('✅ Chrome debugger connection verified');
 } catch (error) {
 	console.error('❌ Cannot connect to Chrome debugger');
-	console.error('Make sure Chrome is running with --remote-debugging-port=9222');
+	console.error('Make sure Chrome is running with --remote-debugging-port=9222 and a *.thymer.com tab is open');
 	process.exit(1);
 }
 
@@ -114,7 +114,7 @@ function push(jsCodeStr, jsonConfStr) {
 	
 	const codeWithName = jsCodeStr + '\n//# sourceURL=thymer-plugin.js';
 	const expr = `window.refreshPlugin(${JSON.stringify(codeWithName)}, ${JSON.stringify(jsonConfStr)})`;  
-	tab.Runtime.evaluate({expression: expr, awaitPromise: true})
+	return tab.Runtime.evaluate({expression: expr, awaitPromise: true})
 	.then((result) => {
 		if (result.result.type === 'object' && result.result.objectId) {
 			return tab.Runtime.getProperties({
@@ -136,15 +136,20 @@ function push(jsCodeStr, jsonConfStr) {
 	.catch(console.error);
 }
 
+// One refreshPlugin at a time. Each push reads the files when its turn comes, so the newest content lands last.
+let pushes = Promise.resolve();
+function reload() {
+	pushes = pushes
+		.then(() => push(fs.readFileSync(OUT, 'utf8'), fs.readFileSync(OUT_JSON, 'utf8')))
+		.catch(error => console.error('❌ Error reading files:', error));
+}
+
+// Build before watching, so the first push carries current output. esbuild prints its own errors.
+const built = await buildCtx.rebuild().then(() => true, () => false);
+
 // Watch both files and push when either changes
-chokidar.watch([OUT, OUT_JSON]).on('change', (filePath) => {
+const watcher = chokidar.watch([OUT, OUT_JSON]).on('change', (filePath) => {
 	console.log(`📝 File changed: ${filePath}`);
-	
-	try {
-		const jsCodeStr = fs.readFileSync(OUT, 'utf8');
-		const jsonConfStr = fs.readFileSync(OUT_JSON, 'utf8');
-		push(jsCodeStr, jsonConfStr);
-	} catch (error) {
-		console.error('❌ Error reading files:', error);
-	}
+	reload();
 });
+if (built) watcher.on('ready', reload);

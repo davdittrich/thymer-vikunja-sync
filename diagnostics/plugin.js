@@ -100,6 +100,14 @@ async function ensureProject(ctx, title) {
 	return r.json.id;
 }
 
+// Labels are global, so no project delete removes a lost one: persist each as soon as it exists (bj6.217).
+async function makeLabel(ctx, title) {
+	const r = await must(await ctx.vk("PUT", "/api/v1/labels", { title }), "create label");
+	ctx.trackQuiet({ kind: "vikunja-label", id: r.json.id });
+	await ctx.saveState(ctx.state());
+	return r.json.id;
+}
+
 async function makeTask(ctx, projectId, fields) {
 	const r = await must(await ctx.vk("PUT", "/api/v1/projects/" + projectId + "/tasks", fields), "create task");
 	ctx.trackQuiet({ kind: "vikunja-task", id: r.json.id });
@@ -118,7 +126,7 @@ PROBES.Q1 = {
 		const where = "origin " + location.origin + "; " + navigator.userAgent;
 		let control = false;
 		try {
-			control = (await fetch("https://api.github.com/zen")).ok;
+			control = (await fetch("https://api.github.com/zen", { signal: AbortSignal.timeout(20_000) })).ok;
 		} catch (_) {}
 		let info = null;
 		let infoErr = "";
@@ -235,11 +243,7 @@ PROBES.Q7 = {
 			const A = await ensureProject(ctx, "VS-Diag-A");
 			const B = await ensureProject(ctx, "VS-Diag-B");
 			const labels = [];
-			for (let i = 1; i <= 5; i++) {
-				const l = await must(await ctx.vk("PUT", "/api/v1/labels", { title: "vs7-label-" + i }), "create label");
-				ctx.trackQuiet({ kind: "vikunja-label", id: l.json.id });
-				labels.push(l.json.id);
-			}
+			for (let i = 1; i <= 5; i++) labels.push(await makeLabel(ctx, "vs7-label-" + i));
 			const ids = [];
 			for (let i = 0; i < 60; i++) ids.push((await makeTask(ctx, A, { title: "vs7-" + PAD(i) })).id);
 			await ctx.saveState(ctx.state());
@@ -290,7 +294,7 @@ PROBES.Q7 = {
 					if (JSON.stringify(t[k]) !== JSON.stringify(g[k])) fieldsDiff[k] = (fieldsDiff[k] || 0) + 1;
 				}
 				const lab = (x) => (x.labels || []).map((y) => y.id).sort().join();
-				const rel = (x) => Object.keys(x.related_tasks || {}).sort().join();
+				const rel = (x) => Object.entries(x.related_tasks || {}).map(([kind, ts]) => kind + " " + (ts || []).map((y) => y.id + "@" + y.project_id).sort().join()).sort().join(";");
 				if (lab(t) !== lab(g)) fieldsDiff.labels = (fieldsDiff.labels || 0) + 1;
 				if (rel(t) !== rel(g)) fieldsDiff.related_tasks = (fieldsDiff.related_tasks || 0) + 1;
 			}
@@ -329,7 +333,8 @@ PROBES.Q7 = {
 	},
 };
 
-// Q8: HTML round trip. The control is plain input; the editor itself is not driven here.
+// Q8: Vikunja keeps this HTML over two round trips. The control is plain input. Neither the editor nor the
+// plugin's converter runs here (this file cannot import src/): the converter's gate is its unit tests (bj6.220).
 PROBES.Q8 = {
 	auto: true,
 	async run(ctx) {
@@ -348,7 +353,7 @@ PROBES.Q8 = {
 			const stable = r1 === r2 && r2 === r3;
 			return {
 				outcome: control && stable ? "pass" : control ? "fail" : "untested",
-				observed: "plain input identical: " + control + "; sent equals first read: " + (rich === r1) + "; two round trips stable: " + stable + "; first read: " + JSON.stringify(r1).slice(0, 400),
+				observed: "Vikunja keeps this HTML (the plugin's converter is not run): plain input identical: " + control + "; sent equals first read: " + (rich === r1) + "; two round trips stable: " + stable + "; first read: " + JSON.stringify(r1).slice(0, 400),
 			};
 		} finally {
 			await ctx.saveState(ctx.state());
@@ -362,8 +367,7 @@ PROBES.Q10 = {
 	async run(ctx) {
 		const pid = await ensureProject(ctx, SMALL);
 		try {
-			const label = await must(await ctx.vk("PUT", "/api/v1/labels", { title: "vs10-label" }), "create label");
-			ctx.trackQuiet({ kind: "vikunja-label", id: label.json.id });
+			const label = await makeLabel(ctx, "vs10-label");
 			const other = await makeTask(ctx, pid, { title: "vs10-other" });
 			const t = await makeTask(ctx, pid, { title: "vs10" });
 			const u0 = (await getTask(ctx, t.id)).updated;
@@ -375,7 +379,7 @@ PROBES.Q10 = {
 				done: () => setTask(ctx, t.id, { title: "vs10b", done: true }),
 				priority: () => setTask(ctx, t.id, { title: "vs10b", priority: 4 }),
 				due_date: () => setTask(ctx, t.id, { title: "vs10b", due_date: "2026-07-16T12:00:00Z" }),
-				label: async () => must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/labels", { label_id: label.json.id }), "label"),
+				label: async () => must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/labels", { label_id: label }), "label"),
 				relation: async () => must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/relations", { other_task_id: other.id, relation_kind: "subtask" }), "relation"),
 			};
 			let last = (await getTask(ctx, t.id)).updated;
@@ -480,12 +484,14 @@ async function testRecord(ctx, name) {
 	}
 	if (!rec) throw new Error("record " + name + " not visible after creation");
 	ctx.trackQuiet({ kind: "thymer-record", id: guid });
+	await ctx.saveState(ctx.state()); // its lines go with the record, so this one save covers them (bj6.217)
 	return rec;
 }
 
-async function testLine(ctx, rec, after, text, type, props) {
-	const line = await rec.createLineItem(null, after || null, type || "text", [{ type: "text", text }], props || null);
-	if (!line) throw new Error("createLineItem returned null for " + text);
+async function testLine(ctx, rec, after, text, type, props, parent) {
+	const segments = Array.isArray(text) ? text : [{ type: "text", text }];
+	const line = await rec.createLineItem(parent || null, after || null, type || "text", segments, props || null);
+	if (!line) throw new Error("createLineItem returned null for " + segments[0].text);
 	ctx.trackQuiet({ kind: "thymer-line", id: line.guid, recordGuid: gid(rec) });
 	return line;
 }
@@ -522,7 +528,9 @@ function aggregate(ctx, q, upTo, ok, observed) {
 async function readAnswer(ctx, tag) {
 	const rec = await ctx.diagRecord();
 	const lines = (await rec.getLineItems(false)).map((l) => (l.segments || []).map((s) => s.text || "").join(""));
-	const hit = lines.reverse().find((x) => x.startsWith(tag + " answer:"));
+	// Only an answer written after the step's last prompt counts: an earlier run's answer must not close this step (bj6.271).
+	const from = lines.findLastIndex((x) => x.startsWith(tag + " step "));
+	const hit = lines.slice(from + 1).reverse().find((x) => x.startsWith(tag + " answer:"));
 	return hit ? hit.slice((tag + " answer:").length).trim() : null;
 }
 
@@ -606,10 +614,15 @@ PROBES.Q2 = {
 			},
 		},
 		{
-			say: "On a SECOND device or browser, open this workspace, wait 30 seconds, then run \"Diagnostics: continue\" there (not here).",
+			say: "On a SECOND device or browser, open this workspace, wait 30 seconds, then run \"Diagnostics: continue\" there (not here). With no second device, add a line to VS-Diag: Q2 answer: skip.",
 			async check(ctx) {
 				const n = ctx.state().notes.Q2;
-				if (n.dev === deviceId()) return { outcome: "untested", observed: "this is the same device as step 3 (device " + n.dev + "): no second device was used, so sync and delay are not measured" };
+				if (n.dev === deviceId()) {
+					const skip = (await readAnswer(ctx, "Q2")) === "skip";
+					const observed = "this is the same device as step 3 (device " + n.dev + "): no second device was used, so sync and delay are not measured";
+					// a skip closes the step, but must not hide a failed earlier step
+					return { outcome: skip && aggregate(ctx, "Q2", 4, true, "").outcome === "fail" ? "fail" : "untested", skip, observed };
+				}
 				const v = readMeta(await freshLine(ctx, n.line), META_KEY);
 				const secs = Math.round((Date.now() - n.t1) / 1000);
 				return aggregate(ctx, "Q2", 4, v.value === "v2", "second device: meta = " + v.value + " (expected v2), upper bound for sync delay " + secs + " s since it was set; read path " + n.via + (v.value === "v2" ? "" : " - meta did not arrive"));
@@ -747,11 +760,11 @@ PROBES.Q13 = {
 		{
 			say: "Look at the status bar. Add a line to VS-Diag in the form: Q13 answer: yes (a \"VS-Diag test\" item with a refresh icon is shown) or Q13 answer: no.",
 			async check(ctx) {
+				const a = await readAnswer(ctx, "Q13");
+				if (!a) return { outcome: "untested", observed: "no \"Q13 answer:\" line found" }; // the item stays: the step is still open
 				try {
 					if (ctx.plugin._q13item && ctx.plugin._q13item.remove) ctx.plugin._q13item.remove();
 				} catch (_) {}
-				const a = await readAnswer(ctx, "Q13");
-				if (!a) return { outcome: "untested", observed: "no \"Q13 answer:\" line found" };
 				return { outcome: /^yes/i.test(a) ? "pass" : "fail", observed: "icon refresh visible: " + a };
 			},
 		},
@@ -847,10 +860,11 @@ PROBES.Q15 = {
 };
 
 // ---- Fixtures (M0-4) ------------------------------------------------------
-// "Diagnostics: create VS-Test fixtures": Thymer record with 40 task lines (3
-// parent-child pairs) in the test collection; Vikunja project "VS-Test" with 35
-// tasks (30 share a title and due date, 5 carry labels, 3 parent-child pairs).
-// Every created ID is tracked, so "clean up" removes the fixtures.
+// "Diagnostics: create VS-Test fixtures": Thymer record with 40 task lines in the
+// test collection; Vikunja project "VS-Test" with 35 tasks. 30 of each share a
+// title and due date (CUJ 1: 30 matches, 45 links); 5 Vikunja tasks carry labels;
+// the same 3 parent-child pairs on both sides. Every created ID is tracked, so
+// "clean up" removes the fixtures.
 FIXTURES.create = async function (ctx) {
 	const st = ctx.state();
 	if (st.notes.fixtures) {
@@ -873,31 +887,30 @@ FIXTURES.create = async function (ctx) {
 	}
 	if (st.phase === "new") st.phase = "running";
 	try {
-		// Thymer side: 40 task lines; lines 5, 15, 25 each get one child as a parent-child pair.
+		// Thymer side: 40 task lines. 0-29 match a Vikunja task by title and due date; lines 1, 3, 5 are children of the line before.
 		const rec = await testRecord(ctx, "VS-Test tasks");
+		const due = { type: "datetime", text: DateTime.dateOnly(2026, 6, 15).value() }; // months run 0-11
 		let prev = null;
-		const parents = [];
-		for (let i = 0; i < 37; i++) {
-			prev = await testLine(ctx, rec, prev, "vst task " + i, "task");
-			if ([5, 15, 25].includes(i)) parents.push(prev);
+		for (let i = 0; i < 40; i++) {
+			const segs = i < 30 ? [{ type: "text", text: "vst match " + i + " " }, due] : "vst thymer only " + i;
+			if ([1, 3, 5].includes(i)) await testLine(ctx, rec, null, segs, "task", null, prev);
+			else prev = await testLine(ctx, rec, prev, segs, "task");
 		}
-		for (const p of parents) await rec.createLineItem(p, null, "task", [{ type: "text", text: "vst child of " + p.guid.slice(0, 4) }], null).then((c) => ctx.trackQuiet({ kind: "thymer-line", id: c.guid, recordGuid: gid(rec) }));
 		// Vikunja side: 35 tasks.
 		const pid = await ensureProject(ctx, "VS-Test");
 		const ids = [];
-		for (let i = 0; i < 30; i++) ids.push((await makeTask(ctx, pid, { title: "vst same title", due_date: "2026-07-15T12:00:00Z" })).id);
+		for (let i = 0; i < 30; i++) ids.push((await makeTask(ctx, pid, { title: "vst match " + i, due_date: "2026-07-15T12:00:00Z" })).id);
 		for (let i = 0; i < 5; i++) {
-			const l = await must(await ctx.vk("PUT", "/api/v1/labels", { title: "vst-label-" + i }), "create label");
-			ctx.trackQuiet({ kind: "vikunja-label", id: l.json.id });
+			const label = await makeLabel(ctx, "vst-label-" + i);
 			const t = await makeTask(ctx, pid, { title: "vst labeled " + i });
-			await must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/labels", { label_id: l.json.id }), "label task");
+			await must(await ctx.vk("PUT", "/api/v1/tasks/" + t.id + "/labels", { label_id: label }), "label task");
 			ids.push(t.id);
 		}
 		for (const k of [0, 2, 4]) {
 			await must(await ctx.vk("PUT", "/api/v1/tasks/" + ids[k] + "/relations", { other_task_id: ids[k + 1], relation_kind: "subtask" }), "relation");
 		}
 		st.notes.fixtures = { record: gid(rec), project: pid, tasks: ids.length };
-		await ctx.writeLine("Fixtures created: Thymer record \"VS-Test tasks\" (40 task lines, 3 child lines inside), Vikunja project VS-Test (35 tasks: 30 same title and due date, 5 labeled, 3 parent-child pairs). All IDs recorded for clean up.");
+		await ctx.writeLine("Fixtures created: Thymer record \"VS-Test tasks\" (40 task lines), Vikunja project VS-Test (35 tasks, 5 labeled); 30 match by title and due date, 3 parent-child pairs on each side. All IDs recorded for clean up.");
 	} finally {
 		await ctx.saveState(ctx.state());
 	}
@@ -1138,10 +1151,23 @@ class Plugin extends AppPlugin {
 		const items = await rec.getLineItems(false);
 		const first = items[0];
 		if (first && first.segments && first.segments.map((s) => s.text || "").join("").startsWith(STATE_PREFIX)) {
-			await first.setSegments([{ type: "text", text: json }]);
-		} else {
-			await rec.createLineItem(null, null, "text", [{ type: "text", text: json }], null);
+			if (!(await first.setSegments([{ type: "text", text: json }]))) throw new Error("state not saved: setSegments returned false");
+		} else if (!(await rec.createLineItem(null, null, "text", [{ type: "text", text: json }], null))) {
+			throw new Error("state not saved: createLineItem returned null");
 		}
+	}
+
+	// Tracked ids mean something only on the server and in the workspace that made them (bj6.197). Refuse
+	// another one; record this one. A Thymer-only run (no address) leaves the recorded server alone.
+	bindState(st) {
+		const { baseUrl } = this.inputs();
+		const workspace = this.getWorkspaceGuid();
+		const vikunja = st.objects.some((o) => o.kind.startsWith("vikunja-"));
+		if ((vikunja && baseUrl && st.server && st.server !== baseUrl) || (st.objects.length && st.workspace && st.workspace !== workspace)) {
+			throw new Error("Refused: the recorded objects were made on " + st.server + " in workspace " + st.workspace + ". Run \"Diagnostics: clean up\" with that address in that workspace first.");
+		}
+		if (baseUrl) st.server = baseUrl;
+		st.workspace = workspace;
 	}
 
 	ctx() {
@@ -1172,8 +1198,11 @@ class Plugin extends AppPlugin {
 		await this.collection();
 		// A second 'start' (one per platform) keeps the objects and projects of the first, or clean up could not delete them.
 		const prev = await this.readStateFromRecord();
+		this.bindState(prev);
 		this._state = this.emptyState();
 		this._state.objects = prev.objects || [];
+		this._state.server = prev.server;
+		this._state.workspace = prev.workspace;
 		for (const k of Object.keys(prev.notes || {})) if (k.startsWith("project.") || k === "fixtures") this._state.notes[k] = prev.notes[k];
 		this._state.phase = "running";
 		this._state.notes.thymerOnly = thymerOnly;
@@ -1215,6 +1244,11 @@ class Plugin extends AppPlugin {
 		if (i > 0) {
 			const r = await steps[i - 1].check(ctx);
 			await this.result(i === steps.length ? q : q + "." + i, r.outcome, r.observed);
+			// Nothing was tested: the step stays open (bj6.226).
+			if (r.outcome === "untested" && !r.skip) {
+				await this.writeLine(q + " step " + i + "/" + steps.length + ": " + steps[i - 1].say + " Then run \"Diagnostics: continue\".");
+				return;
+			}
 		}
 		if (i >= steps.length) {
 			st.notes["done." + q] = true;
@@ -1229,6 +1263,7 @@ class Plugin extends AppPlugin {
 
 	async cleanUp() {
 		const st = await this.readStateFromRecord();
+		this.bindState(st);
 		const ctx = this.ctx();
 		const left = [];
 		const stuck = new Set();
@@ -1271,7 +1306,7 @@ class Plugin extends AppPlugin {
 			const conf = me.getConfiguration() || {};
 			if (!(conf.custom && conf.custom.token)) return;
 			await this.writeLine("Blanking custom.token in the plugin configuration. Paste it again before the next run.");
-			await me.saveConfiguration({ ...conf, custom: { ...conf.custom, token: "" } });
+			if (!(await me.saveConfiguration({ ...conf, custom: { ...conf.custom, token: "" } }))) throw new Error("saveConfiguration returned false");
 		} catch (e) {
 			await this.writeLine("Could not blank custom.token: " + (e && e.message ? e.message : e) + ". Clear it by hand.");
 		}
@@ -1279,7 +1314,8 @@ class Plugin extends AppPlugin {
 
 	async fixtures() {
 		checkBudget(BUDGET.fixtures, this.inputs().maxRequests);
-		await this.readStateFromRecord(); // another device may have updated VS-STATE since this copy loaded
+		const st = await this.readStateFromRecord(); // another device may have updated VS-STATE since this copy loaded
+		this.bindState(st);
 		await FIXTURES.create(this.ctx());
 	}
 }

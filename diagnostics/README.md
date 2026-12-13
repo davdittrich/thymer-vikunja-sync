@@ -50,21 +50,34 @@ Open the command palette and run the commands in this order. Each name is exact.
    date in the Vikunja UI, and use a second device.
 3. `Diagnostics: create VS-Test fixtures`. It makes the live-test data: one
    Thymer record with 40 task lines and a Vikunja project `VS-Test` with 35
-   tasks. Run it once, after `start`.
+   tasks. 30 of them match by title and due date, so the first sync links 45
+   pairs. Run it once, after `start`.
 4. `Diagnostics: clean up`. It deletes every recorded object and checks each
    with a lookup that must answer "not found". It lists any object it could not
    delete. Run it last, then revoke the token. When nothing is left over it
    also blanks `custom.token` and the plugin reloads; paste the token again
    before the next run.
 
-Two steps ask you to type an answer as a new line in `VS-Diag`:
+A step that records `untested` stays open. Do it, then run `continue` again.
+The exception is the second-device step of Q2: with only one device, add the
+line `Q2 answer: skip` to `VS-Diag` and run `continue`. Q2 then closes as
+`untested`, or as `fail` if an earlier Q2 step failed.
+
+`start` records the Vikunja address and the workspace. While objects are still
+recorded, `start`, `create VS-Test fixtures` and `clean up` refuse another
+address or workspace. Run `clean up` with the old values first.
+
+Q8 only shows that Vikunja keeps the sample HTML. It does not run the plugin's
+text converter.
+
+Some steps ask you to type an answer as a new line in `VS-Diag`, for example
 `Q12 answer: <day of month shown>` and `Q13 answer: yes` (or `no`).
 
 ## Platforms
 
 Run `start` and every `continue` step on each platform: web, desktop, iOS and
 Android. Question Q1 is recorded per platform. A second device is needed for
-Q2: run `Diagnostics: continue` there when the step says so. Q15 must also run
+Q2 (or skip it, see above): run `Diagnostics: continue` there when the step says so. Q15 must also run
 on the slowest device you support.
 
 ## Where the results are
