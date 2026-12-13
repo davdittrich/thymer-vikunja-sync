@@ -2542,7 +2542,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     if (r.halted) return `${HALTS[r.halted] ?? `halted: ${r.halted}`}${r.reason ? ` (${r.reason})` : ""}`;
     const counts = Object.entries(r.counts ?? {}).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(", ");
     const warn = r.cycles ? ` (warning: ${r.cycles} in parent cycles synced without the parent link)` : "";
-    return `${r.mode === "dry" ? "Dry run" : "Synced"} ${(/* @__PURE__ */ new Date()).toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
+    return `${r.audit ? "Audit" : r.mode === "dry" ? "Dry run" : "Synced"} ${(/* @__PURE__ */ new Date()).toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
   }
   __name(describeReport, "describeReport");
   function h(tag, props = {}, ...kids) {
@@ -2614,6 +2614,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 6e4);
       const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
         this.checked = true;
+        this.redrawSettings();
         this.all({ type: "load" });
       }), LOAD_DELAY_MS);
       this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
@@ -2780,7 +2781,7 @@ ${planLines(r.breaker ?? [])}`, "Confirm")) await this.syncNow(pair, r.plan ?? [
           this.show(`Audit of project ${pair.projectId}: ${a.linkedPairs} linked, ${a.localCount} in Thymer, ${a.remoteCount} in Vikunja, ${a.doubleClaims.length} double claims, ${a.unlinked.length} unlinked, parked ${a.parked.local}/${a.parked.remote}${a.roleConflicts.length ? `, role conflicts: ${a.roleConflicts.length}` : ""}`);
           return (
             /** @type {RunReport} */
-            { kind: "full", mode: "dry", errors: [] }
+            { kind: "full", mode: "dry", audit: true, errors: [] }
           );
         } catch (e) {
           if (!isTyped(e)) throw e;
@@ -2905,10 +2906,21 @@ ${planLines(plan)}`, "Confirm")) return;
       if (!panel) return this.show("Thymer made no panel.");
       panel.navigateToCustomType(PANEL_ID);
     }
+    /** Settings panels this instance drew. @type {WeakSet<Element>} */
+    drawn = /* @__PURE__ */ new WeakSet();
+    /** Thymer keeps an open settings panel over a plugin reload but does not call the panel callback again, so it stays blank or holds the old instance's dead buttons (bj6.340). */
+    redrawSettings() {
+      const own = `-${this.getGuid()}-${PANEL_ID}`;
+      for (const panel of this.ui.getPanels()) {
+        const root = panel.getElement();
+        if (root && !this.drawn.has(root) && panel.getNavigation()?.subId?.endsWith(own)) void this.guard(() => this.renderSettings(panel));
+      }
+    }
     /** @param {PluginPanel} panel */
     async renderSettings(panel) {
       const root = panel.getElement();
       if (!root) return;
+      this.drawn.add(root);
       panel.setTitle("Vikunja Sync");
       const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
       const draft = JSON.parse(JSON.stringify(this.cfg));

@@ -13,8 +13,10 @@ passed: first sync, a Thymer task reaching Vikunja, the same field changed on
 both sides, a task deleted by mistake, a mass deletion and a server that blocks
 the plugin.
 
-The first five journeys ran again on 2026-12-13 with the released build, in the
-desktop app. A script drove the plugin and answered its pop-ups. The sixth
+The first five journeys ran again on 2026-12-13 in the desktop app. A script
+drove the plugin and answered its pop-ups. The release differs from that build
+only in the redraw of an open settings panel and in the status text after an
+audit. The sixth
 journey and the web app were last checked on 2026-12-12.
 
 **Supported platforms:** the Thymer desktop app and the Thymer web app. On both,
@@ -412,8 +414,6 @@ The build uses the Thymer plugin SDK files from commit
   marked "unverified SDK call", and of the focus and visibility events one fired
   live, which one is not recorded. See the Milestone 0 results in the
   [design](docs/designs/vikunja-sync.md).
-* **Settings panel after Save.** Thymer reloads the plugin after a save, and
-  the open settings panel can turn blank. Open it again from the status bar.
 * **Stale-write window.** Vikunja accepts an update that carries an outdated
   `updated` value (Q11 failed). An edit made on one side between the plugin's
   read and its write can be overwritten.

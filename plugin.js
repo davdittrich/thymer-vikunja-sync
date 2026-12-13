@@ -21,7 +21,7 @@ import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
  * @typedef {import("./src/schedule.js").RunKind} RunKind
  * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
  * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
- * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles">>} RunReport
+ * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles">> & { audit?: true }} RunReport
  * @typedef {{ baseUrl: string, token: string }} Auth
  * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean }} PairState
  */
@@ -142,7 +142,7 @@ function describeReport(r) {
   if (r.halted) return `${HALTS[r.halted] ?? `halted: ${r.halted}`}${r.reason ? ` (${r.reason})` : ""}`;
   const counts = Object.entries(r.counts ?? {}).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`).join(", ");
   const warn = r.cycles ? ` (warning: ${r.cycles} in parent cycles synced without the parent link)` : "";
-  return `${r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
+  return `${r.audit ? "Audit" : r.mode === "dry" ? "Dry run" : "Synced"} ${new Date().toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
 }
 
 /**
@@ -207,6 +207,7 @@ export class Plugin extends AppPlugin {
     // The check first: a rejected token halts the pairs before the load run would send it again.
     const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
       this.checked = true;
+      this.redrawSettings(); // after the check, so a rejected token is not sent again by the project list
       this.all({ type: "load" });
     }), LOAD_DELAY_MS);
     this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
@@ -396,7 +397,7 @@ export class Plugin extends AppPlugin {
       try {
         const a = await audit(pair, deps);
         this.show(`Audit of project ${pair.projectId}: ${a.linkedPairs} linked, ${a.localCount} in Thymer, ${a.remoteCount} in Vikunja, ${a.doubleClaims.length} double claims, ${a.unlinked.length} unlinked, parked ${a.parked.local}/${a.parked.remote}${a.roleConflicts.length ? `, role conflicts: ${a.roleConflicts.length}` : ""}`);
-        return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [] });
+        return /** @type {RunReport} */ ({ kind: "full", mode: "dry", audit: true, errors: [] });
       } catch (e) {
         if (!isTyped(e)) throw e;
         return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [e] });
@@ -532,10 +533,22 @@ export class Plugin extends AppPlugin {
     panel.navigateToCustomType(PANEL_ID);
   }
 
+  /** Settings panels this instance drew. @type {WeakSet<Element>} */ drawn = new WeakSet();
+
+  /** Thymer keeps an open settings panel over a plugin reload but does not call the panel callback again, so it stays blank or holds the old instance's dead buttons (bj6.340). */
+  redrawSettings() {
+    const own = `-${this.getGuid()}-${PANEL_ID}`;
+    for (const panel of this.ui.getPanels()) {
+      const root = panel.getElement();
+      if (root && !this.drawn.has(root) && panel.getNavigation()?.subId?.endsWith(own)) void this.guard(() => this.renderSettings(panel));
+    }
+  }
+
   /** @param {PluginPanel} panel */
   async renderSettings(panel) {
     const root = panel.getElement();
     if (!root) return;
+    this.drawn.add(root);
     panel.setTitle("Vikunja Sync");
     const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
     /** @type {Config} */

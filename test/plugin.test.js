@@ -722,11 +722,13 @@ describe("a rejected token stops at the first request (bj6.134)", () => {
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const p = /** @type {any} */ (new Plugin());
     p.getConfiguration = () => ({ custom: { baseUrl: "https://vikunja.example", pairs: [pr, pair("b", 8)] } });
+    p.getGuid = () => "PLUGIN";
     p.data = {};
     p.ui = {
       addToaster: () => ({ destroy() {} }),
       addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }),
       registerCustomPanelType() {},
+      getPanels: () => [],
       addCommandPaletteCommand: () => ({ remove() {} }),
     };
     p.onLoad();
@@ -976,11 +978,13 @@ describe("automatic runs wait for the first connection check (bj6.212)", () => {
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const p = /** @type {any} */ (new Plugin());
     p.getConfiguration = () => ({ custom: { baseUrl: "https://vikunja.example", pairs: [pr] } });
+    p.getGuid = () => "PLUGIN";
     p.data = {};
     p.ui = {
       addToaster: () => ({ destroy() {} }),
       addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }),
       registerCustomPanelType() {},
+      getPanels: () => [],
       addCommandPaletteCommand: () => ({ remove() {} }),
     };
     p.onLoad();
@@ -1898,4 +1902,60 @@ describe("settings panel and command UX (bj6.302, bj6.330)", () => {
       assert.deepEqual(ran, [want]);
     });
   }
+});
+
+describe("an open settings panel after a reload (bj6.340)", () => {
+  const own_ = "WS-PLUGIN-settings";
+  /** @param {string | null} subId */
+  const panel = (subId) => {
+    const root = settingsRoot();
+    return { root, getElement: () => root, setTitle() {}, getNavigation: () => (subId === null ? null : { type: "custom", subId }) };
+  };
+
+  test("only this plugin's panels that this instance has not drawn are drawn again", async () => {
+    const p = make([pair("a")]);
+    p.getGuid = () => "PLUGIN";
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    const mine = panel(own_);
+    const panels = [mine, panel("WS-OTHER-settings"), panel(null)];
+    p.ui.getPanels = () => panels;
+    let draws = 0;
+    const render = p.renderSettings.bind(p);
+    p.renderSettings = async (/** @type {any} */ x) => (draws++, render(x));
+    p.redrawSettings();
+    await flush();
+    assert.deepEqual([draws, mine.root.children.length > 0, panels[1].root.children.length], [1, true, 0]);
+    p.redrawSettings();
+    await flush();
+    assert.equal(draws, 1, "drawn once per instance");
+  });
+
+  test("the load run draws it", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    own("document", { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, createElement: g.document.createElement });
+    const p = /** @type {any} */ (new Plugin());
+    p.getConfiguration = () => ({ custom: {} });
+    p.data = {};
+    p.ui = { addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }), registerCustomPanelType() {}, addCommandPaletteCommand: () => ({ remove() {} }) };
+    let drawn = 0;
+    p.redrawSettings = () => void drawn++;
+    p.onLoad();
+    t.mock.timers.tick(3_000);
+    await flush();
+    p.onUnload();
+    assert.equal(drawn, 1);
+  });
+});
+
+describe("the status after Audit (bj6.341)", () => {
+  test("says Audit, not Dry run", async () => {
+    const p = make([pair("a")]);
+    const st = fakeStore();
+    await st.ensureRecords(pair("a"), { createTarget: "Vikunja: P" });
+    /** @type {any} */ let report;
+    p.runCommand = async (/** @type {any} */ _p, /** @type {any} */ body) => (report = await body({ store: st, remote: fakeRemote(), config: p.cfg }));
+    await p.audit(pair("a"));
+    await p.exec(pair("a"), "full", async () => report, true);
+    assert.match(p.lastText, /^Audit \d\d:\d\d/);
+  });
 });
