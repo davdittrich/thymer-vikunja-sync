@@ -1,36 +1,45 @@
-# Vikunja Sync for Thymer
+# Vikunja task sync for Thymer
 
-A [Thymer](https://thymer.com/docs/plugins) plugin that copies tasks both ways
-between a Thymer collection and a [Vikunja](https://vikunja.io/docs) project.
-It copies creations, edits, completions and deletions. Plugin ID:
-`davdittrich.vikunja-sync`. License: MIT.
+Vikunja Sync is a plugin for [Thymer](https://thymer.com) that keeps the tasks
+of a collection in step with a project in [Vikunja](https://vikunja.io), the
+open-source task manager that you can run yourself. Add, edit, complete or
+delete a task on either side, and the plugin carries the change to the other.
+
+* Syncs titles, completion, due and start dates, labels, descriptions and
+  subtasks.
+* Merges field by field. If the same field changes on both sides, you pick the
+  value, or the plugin follows the side you prefer.
+* Stops before a mass deletion, and records each deletion so you can restore
+  the task.
+* Sends your tasks only to your Vikunja server. The API token stays on your
+  device.
+
+It runs in the Thymer desktop and web apps. iOS and Android are not supported
+yet. Plugin ID: `davdittrich.vikunja-sync`. License: [MIT](LICENSE).
 
 ## Status
 
-Version 0.1.0 passed its live run against a Vikunja 2.8.0 server. The unit
-tests pass. The six user journeys of the [live-run script](docs/live-run.md)
-passed: first sync, a Thymer task reaching Vikunja, the same field changed on
-both sides, a task deleted by mistake, a mass deletion and a server that blocks
-the plugin.
+Version 0.1.0 passed its live run against a Vikunja 2.8.0 server, and the unit
+tests pass. All six journeys of the [live-run script](docs/live-run.md) passed:
+first sync, a Thymer task reaching Vikunja, the same field changed on both
+sides, a task deleted by mistake, a mass deletion and a server that blocks the
+plugin.
 
-The first five journeys ran again on 2026-12-13 in the desktop app. A script
-drove the plugin and answered its pop-ups. The release differs from that build
-only in the redraw of an open settings panel and in the status text after an
-audit. The sixth
-journey and the web app were last checked on 2026-12-12.
+The first five journeys ran again on 2026-12-13 in the desktop app, with a
+script that drove the plugin. Version 0.1.0 differs from that build only in the
+redraw of an open settings panel and in the status text after an audit. The
+sixth journey and the web app were last checked on 2026-12-12.
 
-**Supported platforms:** the Thymer desktop app and the Thymer web app. On both,
-**Test connection** said "Connection ok" (Q1). iOS and Android were not tested
-and are not supported yet.
+Not verified:
 
-Not verified: a second device reading the links (Q2), a lock shared between
-two real browser tabs, and the number of requests per hour. The plugin took
-the lock option correctly in the plugin sandbox. The "Results" tables of the
-design list the rest.
+* installing from the GitHub link;
+* a second device reading the links (Q2);
+* a lock shared between two real browser tabs (the plugin sandbox took the lock
+  option correctly);
+* the number of requests per hour.
 
-The live run found and fixed bugs that unit tests could not show: top-level
-lines, month numbering, a line restored by undo, blank task lines, and the
-token permissions. Use the permission table under "The API token".
+The "Results" tables of the [design](docs/designs/vikunja-sync.md) list the
+rest.
 
 ## Requirements
 
@@ -44,6 +53,22 @@ token permissions. Use the permission table under "The API token".
 
 ## Install
 
+A plugin runs with your own access to the workspace, so read the code before
+you install it. Only workspace admins can install plugins. See
+[Plugins in the Thymer docs](https://thymer.com/docs/plugins).
+
+### From the link
+
+1. In Thymer, open the **Plugins** panel.
+2. On the **Global Plugins** tab, open **Add plugin** and choose
+   **Install from URL**.
+3. Paste `https://github.com/davdittrich/thymer-vikunja-sync`.
+4. Click **Load Plugin**, review the details, then click **Install**.
+
+**Check for updates** in the same panel finds newer versions.
+
+### From the source
+
 1. Build the plugin: `npm install`, then `npm run build`. This writes
    `dist/plugin.js`. Node 20.19 or newer is required.
 2. In Thymer, open **Plugins** and create a global plugin.
@@ -51,8 +76,10 @@ token permissions. Use the permission table under "The API token".
 4. Paste `plugin.json` into **Configuration**.
 5. Choose **Preview**, then **Save**.
 
-The plugin adds a **Vikunja** item to the status bar and the commands below to
-the command palette. Click the status bar item to open the settings.
+Either way, the plugin adds a **Vikunja** item to the status bar and the
+commands below to the command palette. Click the status bar item to open the
+settings, make an [API token](#the-api-token), then run
+[Activate pair](#first-run-activate-pair).
 
 ## The API token
 
@@ -400,6 +427,37 @@ settings. An empty token field on **Save** keeps the stored token.
 The shared configuration holds the server address, the two intervals and the
 pairs. Device storage also holds the device ID and, per pair, the time of
 the last full run.
+
+## How it works
+
+```mermaid
+flowchart LR
+    T[(Thymer collection)] <--> S[Task store]
+    S <--> E[Sync engine]
+    E <--> C[Vikunja client]
+    C <--> V[(Vikunja project)]
+    P[Plugin: triggers, commands, settings] --> D[Scheduler]
+    D --> P
+    P --> E
+```
+
+The plugin asks the scheduler what to do with each event: a timer tick, a
+focus change, a command. For each pair that is due, the engine reads both
+sides, matches the tasks and compares every field with the value of the last
+sync. That value is stored on the Thymer line. A field that changed on one side
+is copied to the other. A field that changed on both sides is a conflict.
+The engine then plans all writes, stops if the breaker trips, takes the lease
+of the pair and writes.
+
+| Part | File | Main symbols |
+| --- | --- | --- |
+| Plugin | `plugin.js` | `Plugin` |
+| Scheduler | `src/schedule.js` | `decide` |
+| Sync engine | `src/engine.js` | `sync`, `audit`, `takeLease` |
+| Task store | `src/thymer.js` | `createTaskStore`, `readMeta` |
+| Vikunja client | `src/vikunja.js` | `createRemote`, `normalizeBaseUrl` |
+
+To work on the code, run `npm test` and `npm run check`.
 
 ## Pinned SDK commit
 
