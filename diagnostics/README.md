@@ -21,7 +21,7 @@ anything.
   token in Vikunja anyway. If the blanking fails, the plugin says so in
   `VS-Diag`: clear the field by hand.
 * The Vikunja address must start with `https://`. Plain `http://` works only
-  for `localhost`, `127.0.0.1` or `[::1]`.
+  for `localhost`, `127.x.x.x` or `[::1]`.
 
 ## Install
 

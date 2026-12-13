@@ -746,15 +746,18 @@ PROBES.Q13 = {
 	async last(ctx) {
 		const p = ctx.plugin;
 		const st = ctx.state();
+		// Before the flag: a flag left pending makes the next onLoad report a pass.
+		const me = await p.data.getPluginByGuid(p.getGuid());
+		if (!me) throw new Error("Q13.cfg not run: getPluginByGuid returned nothing");
 		st.notes.q13cfg = "pending";
 		await ctx.saveState(st);
 		await ctx.writeLine("Q13.cfg: saving the unchanged configuration now; if the plugin reloads it reports after the reload");
-		const me = await p.data.getPluginByGuid(p.getGuid());
-		const ret = await Promise.race([me.saveConfiguration(me.getConfiguration()), sleep(15000).then(() => "no answer in 15 s")]);
+		const ret = await Promise.race([me.saveConfiguration(me.getConfiguration()), sleep(15000).then(() => "no answer in 15 s")])
+			.catch((e) => "error " + (e && e.message ? e.message : e));
 		await sleep(8000);
 		st.notes.q13cfg = "done";
 		await ctx.saveState(st);
-		await ctx.writeLine("Q13.cfg pass — saveConfiguration returned " + ret + "; plugin was not reloaded within 8 s");
+		await ctx.writeLine("Q13.cfg " + (ret === true ? "pass" : "fail") + " — saveConfiguration returned " + ret + "; plugin was not reloaded within 8 s");
 	},
 	steps: [
 		{
@@ -922,8 +925,10 @@ const skipped = (p, thymerOnly) => thymerOnly && p.vikunja;
 
 class Plugin extends AppPlugin {
 	onLoad() {
+		this._commands = [];
+		this._timers = [];
 		const cmd = (label, icon, fn) =>
-			this.ui.addCommandPaletteCommand({ label, icon, onSelected: () => this.guard(fn) });
+			this._commands.push(this.ui.addCommandPaletteCommand({ label, icon, onSelected: () => this.guard(fn) }));
 		cmd("Diagnostics: start", "play", () => this.start());
 		cmd("Diagnostics: continue", "player-track-next", () => this.next());
 		cmd("Diagnostics: clean up", "trash", () => this.cleanUp());
@@ -936,13 +941,18 @@ class Plugin extends AppPlugin {
 			if (JSON.parse(localStorage.getItem(STORE_KEY) || "{}").notes.q13cfg === "pending") {
 				const st = this.loadState();
 				st.notes.q13cfg = "done";
-				setTimeout(() => this.guard(async () => { await this.saveState(st); await this.writeLine("Q13.cfg pass — saveConfiguration reloaded the plugin and it started again"); }), 3000);
+				this._timers.push(setTimeout(() => this.guard(async () => { await this.saveState(st); await this.writeLine("Q13.cfg pass — saveConfiguration reloaded the plugin and it started again"); }), 3000));
 			}
 		} catch (_) {}
 		if (run && localStorage.getItem(STORE_KEY + ".autorun") !== auto) {
 			localStorage.setItem(STORE_KEY + ".autorun", auto);
-			setTimeout(() => this.guard(run), 3000);
+			this._timers.push(setTimeout(() => this.guard(run), 3000));
 		}
+	}
+
+	onUnload() {
+		for (const t of this._timers.splice(0)) clearTimeout(t);
+		for (const c of [...this._commands.splice(0), this._q13item]) if (c && c.remove) c.remove();
 	}
 
 	// Desktop only: thymer://<host>/plugin-action?workspaceGuid=<guid>&action=vs-diag.<name>
@@ -1038,7 +1048,7 @@ class Plugin extends AppPlugin {
 			return false;
 		}
 		if (u.protocol === "https:") return true;
-		return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+		return u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "[::1]" || /^127(\.\d{1,3}){3}$/.test(u.hostname));
 	}
 
 	// ---- Thymer access --------------------------------------------------
@@ -1092,7 +1102,7 @@ class Plugin extends AppPlugin {
 			const res = await fetch(baseUrl + path, {
 				method,
 				headers: Object.assign(
-					{ Authorization: "Bearer " + token },
+					path === "/api/v1/info" ? {} : { Authorization: "Bearer " + token }, // /info needs no token
 					body === undefined ? {} : { "Content-Type": "application/json" }
 				),
 				body: body === undefined ? undefined : JSON.stringify(body),
@@ -1104,7 +1114,9 @@ class Plugin extends AppPlugin {
 				json = await res.clone().json();
 			} catch (_) {}
 			if ((res.status === 429 || res.status === 503) && attempt < 3) {
-				const wait = Math.min(60, Number(res.headers.get("retry-after")) || 2 << attempt);
+				const a = res.headers.get("retry-after"); // seconds or an HTTP date
+				const s = a === null ? NaN : /^\d+$/.test(a.trim()) ? Number(a) : (Date.parse(a) - Date.now()) / 1000;
+				const wait = Math.min(60, Number.isFinite(s) ? Math.max(0, s) : 2 << attempt);
 				await this.writeLine("retry " + (attempt + 1) + "/3: " + method + " " + path + " -> " + res.status + (json && json.message ? " " + json.message : "") + "; waiting " + wait + " s");
 				await new Promise((r) => setTimeout(r, wait * 1000));
 				continue;
@@ -1221,6 +1233,8 @@ class Plugin extends AppPlugin {
 				const r = await p.run(ctx);
 				await this.result(q, r.outcome, r.observed + (p.vikunja ? " [requests " + ((this._reqs || 0) - before) + ", budget " + BUDGET[q] + "]" : ""));
 			} catch (e) {
+				// The manual steps read notes that a failed probe did not write.
+				this.loadState().notes["done." + q] = true;
 				await this.result(q, "fail", "probe error: " + (e && e.message ? e.message : e));
 			}
 		}

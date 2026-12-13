@@ -6,11 +6,14 @@ let fetchCalls = 0;
 let lastInit;
 const store = new Map(); // localStorage: the device id must stay the same
 const inits = [];
-const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch", "DateTime",
+const waits = []; // every setTimeout delay the plugin asked for; all of them run at once (bj6.303)
+let respond = null; // a test may answer a request itself
+const load = () => new Function("AppPlugin", "navigator", "location", "localStorage", "fetch", "DateTime", "setTimeout",
   src + "\n;return { Plugin, BUDGET, plannedRequests, checkBudget, checkRequestCap, PROBES, QUESTIONS, aggregate, FIXTURES, deviceId };")(
   class AppPlugin {}, { userAgent: "test" }, { origin: "test" }, { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
-  async (_url, init) => { fetchCalls++; lastInit = init; inits.push(init); return { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; },
-  { dateOnly: (y, m, d) => ({ value: () => ({ d: "" + y + String(m + 1).padStart(2, "0") + String(d).padStart(2, "0") }) }) });
+  async (_url, init) => { fetchCalls++; lastInit = init; inits.push(init); return (respond && respond()) || { ok: true, status: 200, headers: new Map(), clone() { return { json: async () => ({}) }; } }; },
+  { dateOnly: (y, m, d) => ({ value: () => ({ d: "" + y + String(m + 1).padStart(2, "0") + String(d).padStart(2, "0") }) }) },
+  (fn, ms) => { waits.push(ms); return setTimeout(fn); });
 const L = load();
 const plugin = (custom) => { const p = new L.Plugin(); p.getConfiguration = () => ({ custom }); p.getWorkspaceGuid = () => "ws"; p.writeLine = async () => {}; return p; };
 
@@ -428,5 +431,91 @@ const fakeCtx = (answer) => {
   assert.equal(skipped.st.notes["done.Q2"], true);
   assert.equal(skipped.st.results.Q2, "untested");
   assert.equal((await run("Q2 answer: skip", { "Q2.1": "fail" })).st.results.Q2, "fail");
+}
+// 16. /api/v1/info needs no token and gets none (bj6.308 b)
+{
+  const p = plugin({ baseUrl: "https://example.org", token: "t", maxRequests: 10 });
+  await p.vk("GET", "/api/v1/info");
+  assert.equal(lastInit.headers.Authorization, undefined);
+  await p.vk("GET", "/api/v1/projects");
+  assert.equal(lastInit.headers.Authorization, "Bearer t", "control: every other path carries the token");
+}
+// 17. a failed automatic probe leaves no manual step that reads its missing notes (bj6.308 c)
+{
+  const p = plugin({});
+  const said = [];
+  p.writeLine = async (t) => { said.push(t); };
+  p.collection = async () => ({}); // no createRecord: every probe throws
+  p.data = { getPluginByGuid: async () => ({ getConfiguration: () => ({}), saveConfiguration: async () => true }) };
+  p.getGuid = () => "g";
+  p.readStateFromRecord = async () => p.loadState();
+  p.saveState = async (st) => { p._state = st; };
+  await p.start();
+  for (const q of ["Q2", "Q3", "Q13", "Q15"]) assert.equal(p._state.notes["done." + q], true, q + " is closed");
+  await p.next();
+  assert.match(said.at(-1), /No manual steps left/);
+}
+// 18. any 127.x.x.x address is loopback, as in the sync plugin (bj6.308 d)
+for (const baseUrl of ["http://127.0.0.2", "http://127.255.1.1"]) await plugin({ baseUrl, token: "t", maxRequests: 10 }).vk("GET", "/x");
+for (const baseUrl of ["http://128.0.0.1", "http://127.0.0.1.example.org"]) await assert.rejects(() => plugin({ baseUrl, token: "t", maxRequests: 10 }).vk("GET", "/x"), /Address refused/);
+// 19. Q13.cfg never passes without a saved configuration (bj6.308 e)
+{
+  const run = async (me) => {
+    const p = plugin({});
+    p.data = { getPluginByGuid: async () => me };
+    p.getGuid = () => "g";
+    const st = { phase: "running", step: 0, results: {}, objects: [], notes: {} };
+    const said = [];
+    let error = "";
+    await L.PROBES.Q13.last({ plugin: p, state: () => st, saveState: async () => {}, writeLine: async (t) => { said.push(t); } }).catch((e) => { error = e.message; });
+    return { error, said: said.join("\n"), flag: st.notes.q13cfg };
+  };
+  const conf = (save) => ({ getConfiguration: () => ({}), saveConfiguration: save });
+  const gone = await run(null);
+  assert.match(gone.error, /getPluginByGuid/);
+  assert.equal(gone.flag, undefined, "no pending flag: the next onLoad must not report a pass");
+  assert.match((await run(conf(async () => true))).said, /Q13\.cfg pass/);
+  for (const save of [async () => false, async () => { throw new Error("denied"); }]) {
+    const bad = await run(conf(save));
+    assert.match(bad.said, /Q13\.cfg fail/);
+    assert.equal(bad.flag, "done");
+  }
+}
+// 20. Retry-After: seconds (0 included) or an HTTP date; 2 s without the header (bj6.308 f)
+{
+  const run = async (retryAfter) => {
+    const p = plugin({ baseUrl: "https://example.org", token: "t", maxRequests: 10 });
+    let said = "";
+    p.writeLine = async (t) => { said += t; };
+    let n = 0;
+    respond = () => (n++ ? null : { ok: false, status: 429, headers: new Headers(retryAfter === null ? {} : { "retry-after": retryAfter }), clone() { return { json: async () => ({}) }; } });
+    await p.vk("GET", "/x");
+    respond = null;
+    return Number(/waiting ([\d.]+) s/.exec(said)[1]);
+  };
+  assert.equal(await run("0"), 0);
+  assert.equal(await run("7"), 7);
+  assert.equal(await run(null), 2);
+  assert.equal(await run("soon"), 2);
+  const date = await run(new Date(Date.now() + 5000).toUTCString()); // an HTTP date has whole seconds
+  assert.ok(date > 3.5 && date <= 5, "about 5 s, got " + date);
+}
+// 21. onUnload removes the commands and the Q13 status bar item and stops the delayed runs (bj6.308 a)
+{
+  const p = plugin({ autorun: "start#1" });
+  store.set("davdittrich.vikunja-sync.diag", JSON.stringify({ notes: { q13cfg: "pending" } }));
+  let added = 0;
+  const removed = [];
+  p.ui = { addCommandPaletteCommand: ({ label }) => { added++; return { remove: () => removed.push(label) }; } };
+  let guarded = 0;
+  p.guard = async () => { guarded++; };
+  p.onLoad();
+  p._q13item = { remove: () => removed.push("q13item") };
+  p.onUnload();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(added, 4);
+  assert.equal(removed.length, 5);
+  assert.equal(guarded, 0);
+  store.delete("davdittrich.vikunja-sync.diag");
 }
 console.log("budget gate: all tests passed");

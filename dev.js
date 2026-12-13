@@ -1,6 +1,6 @@
 /**
- * 'npm run build' bundles plugin.js into dist/plugin.js. 'npm run dev' also watches dist/plugin.js and plugin.json
- * and pushes both to Thymer over a Chrome debugger connection to use hot-reload. plugin.json is only read, never written.
+ * 'npm run build' bundles plugin.js into dist/plugin.js. 'npm run dev' also rebuilds on each source change and pushes
+ * dist/plugin.js and plugin.json to Thymer over a Chrome debugger connection to use hot-reload. plugin.json is only read, never written.
  */
 import esbuild from 'esbuild';
 import chokidar from 'chokidar';
@@ -19,7 +19,9 @@ const buildCtx = await esbuild.context({
 	keepNames   : true,             // keep class name "Plugin"
 	sourcemap   : once ? false : 'inline',
 	outfile     : OUT,
-	write       : true
+	write       : true,
+	// onEnd runs after the output is written; esbuild prints its own errors.
+	plugins     : [{ name: 'push', setup: build => build.onEnd(({ errors }) => { if (!once && !errors.length) reload(); }) }]
 });
 
 const printCode = process.argv.includes('--print-code');
@@ -27,9 +29,6 @@ const printCode = process.argv.includes('--print-code');
 if (once) { await buildCtx.rebuild(); process.exit(0); }
 
 /* -------- live dev -------- */
-await buildCtx.watch();
-console.log('🛠  Watching for changes...');
-
 // Phase 1: Check if we can access Chrome debugger at all
 let tab;
 try {
@@ -144,12 +143,7 @@ function reload() {
 		.catch(error => console.error('❌ Error reading files:', error));
 }
 
-// Build before watching, so the first push carries current output. esbuild prints its own errors.
-const built = await buildCtx.rebuild().then(() => true, () => false);
-
-// Watch both files and push when either changes
-const watcher = chokidar.watch([OUT, OUT_JSON]).on('change', (filePath) => {
-	console.log(`📝 File changed: ${filePath}`);
-	reload();
-});
-if (built) watcher.on('ready', reload);
+// The first build starts here, after the Chrome checks, so a failed check leaves dist/ untouched.
+chokidar.watch(OUT_JSON).on('change', reload);
+await buildCtx.watch();
+console.log('🛠  Watching for changes...');

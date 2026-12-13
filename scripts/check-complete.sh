@@ -32,10 +32,8 @@ done
 grep -q '`TESTED_VERSION` | v[0-9]' "$DESIGN" && ok "TESTED_VERSION set" || bad "TESTED_VERSION not set"
 
 # 3. all child tasks are closed
-line=$(bd show "$EPIC" 2>/dev/null | grep -E "[0-9]+/[0-9]+ complete" | head -1)
-done_n=$(echo "$line" | sed -E 's/.*[^0-9]([0-9]+)\/([0-9]+) complete.*/\1/')
-all_n=$(echo "$line" | sed -E 's/.*[^0-9]([0-9]+)\/([0-9]+) complete.*/\2/')
-[ -n "$line" ] && [ "$done_n" = "$all_n" ] && ok "all $all_n children of $EPIC closed" || bad "children of $EPIC: ${line:-no status line}"
+line=$(bd show "$EPIC" 2>/dev/null | grep -E "[0-9]+/[0-9]+ complete \([0-9]+%\)" | head -1)
+[[ $line =~ ([0-9]+)/([0-9]+)\ complete ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && ok "all ${BASH_REMATCH[2]} children of $EPIC closed" || bad "children of $EPIC: ${line:-no status line}"
 
 [ "$fail" = 0 ] && echo "COMPLETE" || echo "NOT COMPLETE"
 exit "$fail"
