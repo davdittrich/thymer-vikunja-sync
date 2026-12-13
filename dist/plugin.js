@@ -1415,6 +1415,8 @@ var plugins = (() => {
   __name(taskAncestor, "taskAncestor");
   var tx = /* @__PURE__ */ __name((text) => ({ type: "text", text }), "tx");
   var isBlank = /* @__PURE__ */ __name((s) => s.type === "text" && !/\S/.test(s.text), "isBlank");
+  var isBlankLine = /* @__PURE__ */ __name((l) => l.type === "text" && l.getTaskStatus() === null && /** @type {Seg[]} */
+  l.segments.every(isBlank), "isBlankLine");
   var endsWithSpace = /* @__PURE__ */ __name((segs) => segs.length === 0 || segs[segs.length - 1]?.type === "text" && /\s$/.test(segs[segs.length - 1]?.text), "endsWithSpace");
   function without(segs, drop) {
     const dead = /* @__PURE__ */ new Set();
@@ -1524,7 +1526,6 @@ var plugins = (() => {
   }, "rolesOf");
   var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...rebuild ? { rebuild } : {} }), "claimJson");
   var inScope = /* @__PURE__ */ __name((s) => !s.claim || s.claim.role === "target", "inScope");
-  var freeRecord = /* @__PURE__ */ __name((all, guid) => all.find((s) => s.rec.guid === guid && !s.claim), "freeRecord");
   var asSegs = /* @__PURE__ */ __name((s) => (
     /** @type {PluginLineItemSegment[]} */
     /** @type {unknown} */
@@ -1543,6 +1544,19 @@ var plugins = (() => {
       return all;
     }, "scanPair");
     const createLine = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "createLine");
+    const titleOf = /* @__PURE__ */ __name((line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]))?.title ?? null, "titleOf");
+    function newRecord(op, col, name) {
+      const guid = col.createRecord(name);
+      const rec = guid ? data.getRecord(guid) : null;
+      if (!rec) throw storeError(op, `the record "${name}" was not created`);
+      return rec;
+    }
+    __name(newRecord, "newRecord");
+    async function trashIfEmpty(rec) {
+      const lines = await rec.getLineItems(false);
+      if (!claimOf(lines) && lines.every(isBlankLine)) rec.trash();
+    }
+    __name(trashIfEmpty, "trashIfEmpty");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
@@ -1658,25 +1672,32 @@ var plugins = (() => {
             if (!await inCollection(pair, rec2.guid)) throw storeError("create", `parent ${parentGuid} is outside the pair's collection`);
             tail = tails.get(rec2.guid) ?? tailOf(rec2, await rec2.getLineItems(false));
             if (!tail.scoped) throw storeError("create", `parent ${parentGuid} is in a log record`);
-          } else {
-            tail = recordGuid ? void 0 : tails.get(known.get(pair.id)?.target[0] ?? "");
-            if (!tail) {
-              const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : void 0) ?? await claimed(pair, "target");
-              if (!home) throw storeError("create", "target record missing");
-              tail = tailOf(home.rec, home.lines);
-            }
+          } else if (recordGuid && await inCollection(pair, recordGuid, true)) {
+            const rec2 = data.getRecord(recordGuid);
+            const lines = rec2 ? await rec2.getLineItems(false) : [];
+            if (rec2 && !claimOf(lines)) tail = tailOf(rec2, lines);
           }
-          const { rec, last } = tail;
-          tails.set(rec.guid, tail);
+          const own = tail ? null : newRecord("create", await collection(pair), task.title);
+          const { rec, last } = tail ?? (tail = tailOf(
+            /** @type {PluginRecord} */
+            own,
+            []
+          ));
           const under = parent ? parent.guid : null;
-          const line = await createLine(rec, parent, last.get(under) ?? null, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null);
-          ok("create", [line]);
-          const made = (
-            /** @type {PluginLineItem} */
-            line
-          );
+          let made;
+          try {
+            const line = await createLine(rec, parent, last.get(under) ?? null, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null);
+            ok("create", [line]);
+            made = /** @type {PluginLineItem} */
+            line;
+            if (task.done) ok("create", [await made.setTaskStatus("done")]);
+          } catch (e) {
+            own?.trash();
+            throw e;
+          }
+          if (own) members.get(pair.collectionGuid)?.add(rec.guid);
+          tails.set(rec.guid, tail);
           last.set(under, made);
-          if (task.done) ok("create", [await made.setTaskStatus("done")]);
           let prev = null;
           for (const text of noteTexts(task.description)) {
             prev = await createLine(rec, made, prev, "text", noteSegments(text), null);
@@ -1771,11 +1792,22 @@ var plugins = (() => {
             prev = await createLine(rec, line, prev, "text", noteSegments(text), null);
             ok("update", [prev]);
           }
-          if (move) ok("update", [await line.move(move.np, move.after)]);
+          if (move) {
+            ok("update", [await line.move(move.np, move.after)]);
+            if (rec.getName() === now.title) await trashIfEmpty(rec);
+          }
           return "done";
         },
         async setMeta(guid, meta) {
           const line = await fresh("setMeta", guid);
+          const was = readMeta(line.props?.[META_KEY])?.base.title;
+          const title = meta?.base.title;
+          const rec = line.getRecord();
+          if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
+            const name = rec.prop("title");
+            ok("setMeta", [name]);
+            name?.set(title);
+          }
           ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
         },
         /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
@@ -1806,6 +1838,7 @@ var plugins = (() => {
           if (pair && !inScope({ claim: claimOf(lines) })) return "stale";
           const parents = parentSet(lines);
           const kids = lines.filter((l) => l.parent_guid === guid);
+          const title = titleOf(line);
           const above = parentOf(line);
           const up = above ? await fresh("remove", above) : rec;
           let after = line;
@@ -1817,6 +1850,7 @@ var plugins = (() => {
           ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
           ok("remove", [await line.delete()]);
+          if (rec.getName() === title) await trashIfEmpty(rec);
           return "done";
         },
         async lease(pair) {
@@ -1928,23 +1962,31 @@ ${logRole(kind)}`;
           const all = await scanPair(pair);
           const have = rolesOf(all, pair);
           for (const role of ROLES) {
-            const adopt = role === "target" ? opts.adoptTarget : void 0;
-            if (have[role].length || role === "target" && !opts.createTarget && !adopt) continue;
-            let rec;
-            if (adopt) {
-              rec = freeRecord(all, adopt)?.rec;
-              if (!rec) throw storeError("ensureRecords", `record ${adopt} is not a free record of the collection`);
-            } else {
-              const guid = col.createRecord(role === "target" ? (
-                /** @type {string} */
-                opts.createTarget
-              ) : `Vikunja sync: ${role}`);
-              rec = guid ? data.getRecord(guid) : null;
-              if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
-            }
+            if (have[role].length || role === "target" && !opts.activate) continue;
+            const rec = newRecord("ensureRecords", col, `Vikunja sync: ${role === "target" ? "state" : role}`);
             ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
           }
           return remember(pair, await scanPair(pair));
+        },
+        /** Data an older build left: each top-level task line of the old target record moves into a record of its own. */
+        async migrate(pair) {
+          tails.clear();
+          const col = await collection(pair);
+          for (const s of claims(await scanPair(pair), pair, "target")) {
+            for (const l of s.lines) {
+              if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
+              const title = titleOf(l);
+              if (title === null) continue;
+              const rec = newRecord("migrate", col, title);
+              members.delete(pair.collectionGuid);
+              try {
+                ok("migrate", [await l.move(rec, null)]);
+              } catch (e) {
+                await trashIfEmpty(rec);
+                throw e;
+              }
+            }
+          }
         },
         async clearRebuild(pair) {
           const target = await claimed(pair, "target");
@@ -1963,10 +2005,6 @@ ${logRole(kind)}`;
     );
   }
   __name(createTaskStore, "createTaskStore");
-  async function adoptable(data, pair, guid) {
-    return freeRecord(await scan(data, pair), guid)?.rec.getName() ?? null;
-  }
-  __name(adoptable, "adoptable");
 
   // src/vikunja.js
   var MIN_GAP_MS = 334;
@@ -2615,6 +2653,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
         this.checked = true;
         this.redrawSettings();
+        void this.migrate();
         this.all({ type: "load" });
       }), LOAD_DELAY_MS);
       this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
@@ -2793,15 +2832,6 @@ ${planLines(r.breaker ?? [])}`, "Confirm")) await this.syncNow(pair, r.plan ?? [
       }, true);
       return void r;
     }
-    /** The first open record the pair can adopt. The settings panel is often the active one and has no record (bj6.13), so every open panel counts. @param {Pair} pair @returns {Promise<{ guid: string, name: string } | null>} */
-    async openFreeRecord(pair) {
-      const guids = [this.ui.getActivePanel(), ...this.ui.getPanels()].map((p) => p?.getActiveRecord()?.guid);
-      for (const guid of new Set(guids)) {
-        const name = guid ? await adoptable(this.data, pair, guid) : null;
-        if (guid && name !== null) return { guid, name };
-      }
-      return null;
-    }
     /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
     async activate(pairId, ...buttons) {
       let pair;
@@ -2843,15 +2873,8 @@ ${planLines(r.breaker ?? [])}`, "Confirm")) await this.syncNow(pair, r.plan ?? [
     /** The activation of the pair activate() took. @param {Pair} pair @param {{ target: string[] }} roles */
     async activatePair(pair, roles) {
       if (!roles.target.length) {
-        const open = await this.openFreeRecord(pair);
-        if (open && await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it")) {
-          await this.store.ensureRecords(pair, { adoptTarget: open.guid });
-        } else {
-          const title = (await this.loadProjects()).find((x) => x.id === pair.projectId)?.title;
-          const name = `Vikunja: ${title ?? `project ${pair.projectId}`}`;
-          if (!await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create")) return;
-          await this.store.ensureRecords(pair, { createTarget: name });
-        }
+        if (!await this.ask("Activate pair", "Create the sync records? Each new task from Vikunja gets its own note.", "Create")) return;
+        await this.store.ensureRecords(pair, { activate: true });
       }
       const dry = /* @__PURE__ */ __name(() => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }), true), "dry");
       let r = await dry();
@@ -3150,7 +3173,23 @@ ${planLines(plan)}`, "Confirm")) return;
         for (const p of held) await releaseLease(p, this.leaseDeps());
       }
     }
-    /** The engine's lease rules for the server question (bj6.266), under its own owner ID (bj6.269). */
+    /** At load: the store moves what an older build stored, for each active pair under its lock and lease. */
+    migrate() {
+      return Promise.all(this.cfg.pairs.filter((p) => p.active).map((p) => this.serial(p, async () => {
+        if (this.unloaded || !(await this.store.roles(p)).target.length) return;
+        const deps = this.leaseDeps();
+        if (!await takeLease(p, deps)) return this.setStatus(LEASED);
+        try {
+          await this.store.migrate(p);
+        } finally {
+          await releaseLease(p, deps);
+        }
+      }).catch((e) => {
+        this.setStatus(describe(e));
+        if (describe(e) !== BUSY) this.show(describe(e));
+      })));
+    }
+    /** The engine's lease rules for plugin.js's own writes (bj6.266), under their own owner ID (bj6.269). */
     leaseDeps() {
       return { store: this.store, instance: `${this.instance}:server`, now: Date.now, sleep: this.sleep };
     }

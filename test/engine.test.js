@@ -35,7 +35,7 @@ async function world(o = {}) {
   /** @type {Pair} */
   const pair = { id: "p1", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true, ...o.pair };
   const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [pair, ...(o.others ?? [])] };
-  await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
+  await store.ensureRecords(pair, { activate: true });
   await store.clearRebuild(pair); // a pair that has synced since its Activate (bj6.99)
   if (o.server !== null) await store.setServer(pair, config.baseUrl);
   const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
@@ -669,7 +669,7 @@ describe("engine", () => {
     /** @type {Pair} */
     const pairB = { id: "p2", collectionGuid: "C2", projectId: 2, deleteMode: "flag", prefer: "none", active: true };
     const w = await world({ others: [pairB] });
-    await w.store.ensureRecords(pairB, { createTarget: "B" });
+    await w.store.ensureRecords(pairB, { activate: true });
     await w.store.setServer(pairB, w.config.baseUrl);
     const tb = /** @type {string} */ ((await w.store.roles(pairB)).target[0]);
     const a = [];
@@ -1187,7 +1187,7 @@ describe("engine", () => {
     await settle(w);
   });
 
-  it("G3: tombstones: a restored line returns to its original record, or to the target record when that is gone", async () => {
+  it("G3: tombstones: a restored line returns to its original record, or to a record of its own when that is gone", async () => {
     const w = await world({ pair: { deleteMode: "delete" } });
     const r2 = w.store.addRecord("C1");
     const a = link(w, { title: "A" }, { record: r2 });
@@ -1201,7 +1201,7 @@ describe("engine", () => {
     eq(tombs.length, 2);
     w.store.tick(w.pair, "tombstone", true, (e) => e.survivor.title === "A");
     await run(w);
-    eq(w.store.tasks(w.pair).find((l) => l.task.title === "A")?.recordGuid, w.target); // original record gone
+    assert.ok(![r2, w.target].includes(/** @type {string} */ (w.store.tasks(w.pair).find((l) => l.task.title === "A")?.recordGuid))); // original record gone
     // a restore into an original record that still exists
     const w2 = await world({ pair: { deleteMode: "delete" } });
     const rec = w2.store.addRecord("C1");
@@ -2124,7 +2124,7 @@ describe("engine", () => {
       const store = fakeStore();
       /** @type {Pair} */
       const pair = { id: "p", collectionGuid: "Cx", projectId: 5, deleteMode: "flag", prefer: "none", active: false };
-      const roles = await store.ensureRecords(pair, { createTarget: "Vikunja: X" });
+      const roles = await store.ensureRecords(pair, { activate: true });
       deep([roles.target.length, roles.conflicts.length, roles.tombstones.length], [1, 1, 1]);
       deep(await store.ensureRecords(pair), roles); // idempotent
     });
@@ -2164,7 +2164,7 @@ describe("engine", () => {
       w.store.moveLine(m.guid, away); // into another collection: moved, not gone
       w.store.deleteRecord(w.target);
       eq((await run(w)).halted, "target-missing");
-      await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" }); // Activate
+      await w.store.ensureRecords(w.pair, { activate: true }); // Activate
       const dry = await run(w, { mode: "dry", allowInitialMatch: true });
       deep(dry.plan?.map((x) => `${x.op} ${x.side} ${x.title}`).sort(), ["create thymer A", "create thymer B", "park vikunja M"]);
       eq((await w.store.roles(w.pair)).rebuild, true, "a dry run keeps the flag");
@@ -2187,7 +2187,7 @@ describe("engine", () => {
       const w = await world({ remote: { clock: NOW_S - 60 } });
       const a = link(w, { title: "A" });
       w.store.deleteRecord(w.target);
-      await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" });
+      await w.store.ensureRecords(w.pair, { activate: true });
       const r = await run(w, { allowInitialMatch: true });
       eq(r.counts.created, 1);
       eq(w.store.tasks(w.pair).length, 1);
@@ -2213,7 +2213,7 @@ describe("engine", () => {
         link(w, { title: "B", description: "d" });
         await run(w);
         w.store.deleteRecord(w.target);
-        await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" });
+        await w.store.ensureRecords(w.pair, { activate: true });
         w[c.on].fault(c.f);
         let errors = 0;
         for (let i = 0; i < 3; i++) {
@@ -2844,7 +2844,7 @@ describe("engine", () => {
     it("bj6.279: clearRebuild runs under the lease, also on an idle run, and so does the trim", async () => {
       const w = await world();
       w.store.deleteRecord(w.target);
-      await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" }); // Activate made the target again: rebuild is set
+      await w.store.ensureRecords(w.pair, { activate: true }); // Activate made the target again: rebuild is set
       await w.store.setServer(w.pair, w.config.baseUrl);
       const sv = task({ title: "S" });
       for (let i = 0; i < 501; i++) await w.store.log(w.pair, "tombstone", { guid: `g${i}`, vikunjaId: 1000 + i, side: "thymer", recordGuid: null, at: i, reason: "deleted", survivor: sv, base: null, mode: "flag" });
@@ -3077,11 +3077,10 @@ storeContract("fakeStore", async (opts = {}) => {
   const store = fakeStore();
   /** @type {Pair} */
   const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
-  await store.ensureRecords(pair, opts.noTarget ? {} : { createTarget: "t" });
+  await store.ensureRecords(pair, opts.noTarget ? {} : { activate: true });
   return {
     store, pair,
     away: async (guid, where) => store.moveLine(guid, where === "log" ? /** @type {string} */ ((await store.roles(pair)).tombstones[0]) : store.addRecord("C9")),
-    freeRecord: async () => store.addRecord(pair.collectionGuid),
   };
 });
 remoteContract("fakeRemote", async () => ({ remote: fakeRemote(), projectId: 1 }));

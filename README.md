@@ -40,6 +40,24 @@ Not verified:
 The "Results" tables of the [design](docs/designs/vikunja-sync.md) list the
 rest.
 
+## One note per task
+
+Each new task that comes from Vikunja gets its own note in the collection,
+named as the task. The task line is the first line of the note, and subtasks
+are lines under it. A task that you type in any note stays where you typed it.
+
+* The note follows the task's title. A note that you renamed keeps your name.
+  A subtask never renames the note of its parent.
+* A note that keeps only empty lines, after its task was deleted or moved
+  out, goes to the trash. So a trashed task note counts as deleted
+  tasks.
+* Lines that you type in a task note below the task line, at the same level,
+  are not synced. Indent them under the task.
+
+**Upgrade from an earlier build:** update every device before the first load.
+On load, the plugin moves each top-level task line of the old target record
+into a note of its own.
+
 ## Requirements
 
 * A Vikunja server that you reach over HTTPS. Plain HTTP works only for
@@ -182,12 +200,10 @@ These messages can appear:
 1. Add a pair in the settings and save.
 2. Choose **Activate** next to the pair in the settings. (The command
    `Vikunja Sync: Activate pair` does the same.)
-3. If the collection has no target record yet, the plugin picks the record
-   for tasks that come from Vikunja. Open a record of the collection in a
-   panel first, and the plugin offers to use it (its lines stay). Otherwise it
-   offers to create a record named `Vikunja: <project title>` (`Vikunja: project
-   <ID>` when the project list cannot load). It also creates
-   two log records: "Vikunja sync: conflicts" and "Vikunja sync: tombstones".
+3. If the pair has no target record yet, the plugin asks to create its sync
+   records: "Vikunja sync: state" (the target record; the lease and the server
+   address live there), "Vikunja sync: conflicts" and "Vikunja sync:
+   tombstones".
 4. The plugin runs a dry run and shows its plan, for example "3 create in
    Vikunja, 2 create in Thymer". Below that it lists the writes by task title
    (20 at most, then "and N more"). A line that parks a duplicate or an
@@ -195,7 +211,7 @@ These messages can appear:
    writes nothing before you choose **Confirm**.
 5. After the run succeeds, the pair becomes active.
 
-If Activate creates or adopts the target record, a marked Vikunja task whose
+If Activate creates the target record, a marked Vikunja task whose
 Thymer line is gone gets a line again. This rebuilds a lost target record. It
 also brings back a line you deleted before that Activate. The confirm list
 shows it as a create in Thymer. This stays on until one complete run finishes
@@ -319,7 +335,8 @@ Open the log with `Vikunja Sync: Open conflict log`.
 
 `Vikunja Sync: Restore deleted task` opens the tombstone record. A tombstone
 holds the surviving task and, where it applies, the last synced state. Tick a
-tombstone to restore the task. A task restored in Vikunja gets a new ID and
+tombstone to restore the task. A restored Thymer line goes back to its note,
+or gets a new note when that one is gone. A task restored in Vikunja gets a new ID and
 loses its Vikunja-only fields. The newest 500 tombstones per pair are kept.
 
 ## CORS

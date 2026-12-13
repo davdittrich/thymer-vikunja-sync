@@ -197,6 +197,8 @@ function taskAncestor(line, byGuid) {
 const tx = (text) => ({ type: "text", text });
 /** @param {Seg} s */
 const isBlank = (s) => s.type === "text" && !/\S/.test(s.text);
+/** @param {PluginLineItem} l A text line that holds nothing. */
+const isBlankLine = (l) => l.type === "text" && l.getTaskStatus() === null && /** @type {Seg[]} */ (l.segments).every(isBlank);
 /** @param {Seg[]} segs */
 const endsWithSpace = (segs) => segs.length === 0 || (segs[segs.length - 1]?.type === "text" && /\s$/.test(segs[segs.length - 1]?.text));
 
@@ -318,12 +320,10 @@ const rolesOf = (all, pair) => {
   const target = claims(all, pair, "target");
   return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
 };
-/** The JSON of a role line's claim. The target Activate creates or adopts carries `rebuild` until a clean run (bj6.99). @param {Role} role @param {Pair} pair @param {boolean} rebuild */
+/** The JSON of a role line's claim. The target Activate creates carries `rebuild` until a clean run (bj6.99). @param {Role} role @param {Pair} pair @param {boolean} rebuild */
 const claimJson = (role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...(rebuild ? { rebuild } : {}) });
 /** A log record is out of scope for tasks, whoever claims it. @param {{ claim: Claim | null }} s */
 const inScope = (s) => !s.claim || s.claim.role === "target";
-/** A record of the collection that claims no role can become the target record. @param {Scanned[]} all @param {string} guid */
-const freeRecord = (all, guid) => all.find((s) => s.rec.guid === guid && !s.claim);
 /** @param {Seg[]} s */
 const asSegs = (s) => /** @type {PluginLineItemSegment[]} */ (/** @type {unknown} */ (s));
 
@@ -346,6 +346,20 @@ export function createTaskStore(sdk) {
   };
   /** @param {PluginRecord} rec @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemType} type @param {Seg[]} segs @param {PluginLineItemProps | null} props */
   const createLine = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
+  /** The title a line stands for (`untitled`); null for a blank line with no link. @param {PluginLineItem} line */
+  const titleOf = (line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]))?.title ?? null;
+  /** @param {string} op @param {PluginCollectionAPI} col @param {string} name */
+  function newRecord(op, col, name) {
+    const guid = col.createRecord(name);
+    const rec = guid ? data.getRecord(guid) : null;
+    if (!rec) throw storeError(op, `the record "${name}" was not created`);
+    return rec;
+  }
+  /** What a task leaves behind: a record with blank lines only goes to the trash, a role record never. @param {PluginRecord} rec */
+  async function trashIfEmpty(rec) {
+    const lines = await rec.getLineItems(false);
+    if (!claimOf(lines) && lines.every(isBlankLine)) rec.trash();
+  }
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
     const line = await lineOf(data, guid);
@@ -472,6 +486,7 @@ export function createTaskStore(sdk) {
 
     async create(pair, task, meta, parentGuid, recordGuid) {
       let parent = null;
+      /** @type {{ rec: PluginRecord, last: Map<string | null, PluginLineItem>, scoped: boolean } | undefined} */
       let tail;
       if (parentGuid) {
         parent = await fresh("create", parentGuid);
@@ -480,23 +495,29 @@ export function createTaskStore(sdk) {
         if (!(await inCollection(pair, rec.guid))) throw storeError("create", `parent ${parentGuid} is outside the pair's collection`); // bj6.200
         tail = tails.get(rec.guid) ?? tailOf(rec, await rec.getLineItems(false));
         if (!tail.scoped) throw storeError("create", `parent ${parentGuid} is in a log record`);
-      } else {
-        // a restore names its record and may need a scan; every other top-level create reads only the target record, once per run
-        tail = recordGuid ? undefined : tails.get(known.get(pair.id)?.target[0] ?? "");
-        if (!tail) {
-          const home = (recordGuid ? (await scanPair(pair)).find((s) => s.rec.guid === recordGuid && inScope(s)) : undefined) ?? (await claimed(pair, "target"));
-          if (!home) throw storeError("create", "target record missing");
-          tail = tailOf(home.rec, home.lines);
-        }
+      } else if (recordGuid && (await inCollection(pair, recordGuid, true))) {
+        // a restore goes back to its record while that is in the collection and claims no role
+        const rec = data.getRecord(recordGuid);
+        const lines = rec ? await rec.getLineItems(false) : [];
+        if (rec && !claimOf(lines)) tail = tailOf(rec, lines);
       }
-      const { rec, last } = tail;
-      tails.set(rec.guid, tail);
+      // A top-level task with no record to go back to gets its own, named as the task.
+      const own = tail ? null : newRecord("create", await collection(pair), task.title);
+      const { rec, last } = tail ?? (tail = tailOf(/** @type {PluginRecord} */ (own), []));
       const under = parent ? parent.guid : null;
-      const line = await createLine(rec, parent, last.get(under) ?? null, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null); // null meta: an unlinked line
-      ok("create", [line]);
-      const made = /** @type {PluginLineItem} */ (line);
+      /** @type {PluginLineItem} */ let made;
+      try {
+        const line = await createLine(rec, parent, last.get(under) ?? null, "task", taskSegments(task, sdk.DateTime), meta ? { [META_KEY]: JSON.stringify(meta) } : null); // null meta: an unlinked line
+        ok("create", [line]);
+        made = /** @type {PluginLineItem} */ (line);
+        if (task.done) ok("create", [await made.setTaskStatus("done")]);
+      } catch (e) {
+        own?.trash(); // no half-written note stays behind
+        throw e;
+      }
+      if (own) members.get(pair.collectionGuid)?.add(rec.guid);
+      tails.set(rec.guid, tail);
       last.set(under, made);
-      if (task.done) ok("create", [await made.setTaskStatus("done")]);
       /** @type {PluginLineItem | null} */ let prev = null;
       for (const text of noteTexts(task.description)) {
         prev = await createLine(rec, made, prev, "text", noteSegments(text), null);
@@ -580,12 +601,25 @@ export function createTaskStore(sdk) {
         prev = await createLine(rec, line, prev, "text", noteSegments(text), null);
         ok("update", [prev]);
       }
-      if (move) ok("update", [await line.move(move.np, move.after)]);
+      if (move) {
+        ok("update", [await line.move(move.np, move.after)]);
+        if (rec.getName() === now.title) await trashIfEmpty(rec);
+      }
       return "done";
     },
 
     async setMeta(guid, meta) {
       const line = await fresh("setMeta", guid);
+      const was = readMeta(line.props?.[META_KEY])?.base.title;
+      const title = meta?.base.title;
+      const rec = line.getRecord();
+      // A note named as its task follows the task's title; a note the user renamed keeps its name. Renamed first: a
+      // failed meta write is retried, and the old base no longer has to match.
+      if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
+        const name = rec.prop("title");
+        ok("setMeta", [name]);
+        name?.set(title);
+      }
       ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },
 
@@ -616,6 +650,7 @@ export function createTaskStore(sdk) {
       if (pair && !inScope({ claim: claimOf(lines) })) return "stale";
       const parents = parentSet(lines);
       const kids = lines.filter((l) => l.parent_guid === guid);
+      const title = titleOf(line);
       const above = parentOf(line);
       const up = above ? await fresh("remove", above) : rec;
       // Everything but a leaf note line moves up one level; the note lines go with the task.
@@ -629,6 +664,7 @@ export function createTaskStore(sdk) {
       // Last look: delete() is refused for a line with children, and must never be tried.
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
       ok("remove", [await line.delete()]);
+      if (rec.getName() === title) await trashIfEmpty(rec);
       return "done";
     },
 
@@ -744,20 +780,32 @@ export function createTaskStore(sdk) {
       const all = await scanPair(pair);
       const have = rolesOf(all, pair);
       for (const role of ROLES) {
-        const adopt = role === "target" ? opts.adoptTarget : undefined;
-        if (have[role].length || (role === "target" && !opts.createTarget && !adopt)) continue;
-        let rec;
-        if (adopt) {
-          rec = freeRecord(all, adopt)?.rec;
-          if (!rec) throw storeError("ensureRecords", `record ${adopt} is not a free record of the collection`);
-        } else {
-          const guid = col.createRecord(role === "target" ? /** @type {string} */ (opts.createTarget) : `Vikunja sync: ${role}`);
-          rec = guid ? data.getRecord(guid) : null;
-          if (!rec) throw storeError("ensureRecords", `the ${role} record was not created`);
-        }
+        if (have[role].length || (role === "target" && !opts.activate)) continue;
+        const rec = newRecord("ensureRecords", col, `Vikunja sync: ${role === "target" ? "state" : role}`);
         ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
       }
       return remember(pair, await scanPair(pair));
+    },
+
+    /** Data an older build left: each top-level task line of the old target record moves into a record of its own. */
+    async migrate(pair) {
+      tails.clear();
+      const col = await collection(pair);
+      for (const s of claims(await scanPair(pair), pair, "target")) {
+        for (const l of s.lines) {
+          if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
+          const title = titleOf(l);
+          if (title === null) continue;
+          const rec = newRecord("migrate", col, title);
+          members.delete(pair.collectionGuid);
+          try {
+            ok("migrate", [await l.move(rec, null)]); // meta and the lines below follow
+          } catch (e) {
+            await trashIfEmpty(rec); // a line that did arrive stays
+            throw e;
+          }
+        }
+      }
     },
 
     async clearRebuild(pair) {
@@ -768,12 +816,4 @@ export function createTaskStore(sdk) {
   });
 
   return /** @type {TaskStore} */ (Object.fromEntries(Object.entries(store).map(([op, fn]) => [op, guarded(op, /** @type {any} */ (fn))])));
-}
-
-/**
- * The name of a record that can be adopted as the pair's target record, or null (for `plugin.js`).
- * @param {DataAPI} data @param {Pair} pair @param {string} guid @returns {Promise<string | null>}
- */
-export async function adoptable(data, pair, guid) {
-  return freeRecord(await scan(data, pair), guid)?.rec.getName() ?? null;
 }

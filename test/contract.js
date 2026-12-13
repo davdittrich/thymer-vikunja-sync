@@ -17,10 +17,9 @@ import { task } from "./fakes.js";
 
 /**
  * @param {string} label
- * @param {(opts?: { noTarget?: boolean }) => Promise<{ store: TaskStore, pair: Pair, away(guid: string, where: "collection" | "log"): Promise<void>, freeRecord(): Promise<string> }>} make
+ * @param {(opts?: { noTarget?: boolean }) => Promise<{ store: TaskStore, pair: Pair, away(guid: string, where: "collection" | "log"): Promise<void> }>} make
  *   a fresh store whose pair has all three records (`noTarget`: the two log records only); `away` moves a line into a
- *   record of another collection or into the pair's tombstone record; `freeRecord` adds a record of the collection that
- *   claims no role
+ *   record of another collection or into the pair's tombstone record
  */
 export function storeContract(label, make) {
   describe(`Contract TaskStore: ${label}`, () => {
@@ -161,15 +160,27 @@ export function storeContract(label, make) {
       }
     });
 
-    it("bj6.306: adoptTarget makes a free record the target and sets rebuild; a record that is not free is refused", async () => {
-      const { store, pair, freeRecord } = await make({ noTarget: true });
+    it("bj6.306: ensureRecords activate makes one state record and sets rebuild; a second call adds none", async () => {
+      const { store, pair } = await make({ noTarget: true });
       assert.deepEqual((await store.roles(pair)).target, []);
-      await assert.rejects(store.ensureRecords(pair, { adoptTarget: (await store.roles(pair)).tombstones[0] ?? "" }), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store");
-      const rec = await freeRecord();
-      const roles = await store.ensureRecords(pair, { adoptTarget: rec });
-      assert.deepEqual([roles.target, roles.rebuild], [[rec], true]);
-      const guid = await store.create(pair, task(), null, null);
-      assert.equal(await store.locate(pair, guid), "in-scope");
+      const roles = await store.ensureRecords(pair, { activate: true });
+      assert.deepEqual([roles.target.length, roles.rebuild], [1, true]);
+      assert.deepEqual(await store.ensureRecords(pair, { activate: true }), roles);
+    });
+
+    it("a top-level task gets a record of its own; migrate keeps every task and is a no-op the second time", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A" });
+      const a = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+      const b = await store.create(pair, t, { v: 1, vikunjaId: 2, base: t }, null);
+      const sub = await store.create(pair, t, { v: 1, vikunjaId: 3, base: t }, a);
+      const at = async () => new Map((await store.list(pair)).map((l) => [l.guid, l]));
+      const before = await at();
+      assert.notEqual(before.get(a)?.recordGuid, before.get(b)?.recordGuid);
+      assert.equal(before.get(sub)?.recordGuid, before.get(a)?.recordGuid);
+      await store.migrate(pair);
+      await store.migrate(pair);
+      assert.deepEqual(await at(), before);
     });
 
     it("rejects only with a typed StoreError", async () => {

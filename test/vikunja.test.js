@@ -1570,7 +1570,7 @@ describe("G10: request counts match each row of the budget table", () => {
     const store = fakeStore();
     /** @type {import("../src/engine.js").Pair} */
     const pair = { id: "p1", collectionGuid: "C1", projectId: 1, deleteMode, prefer: "none", active: true };
-    await store.ensureRecords(pair, { createTarget: "Vikunja: P" });
+    await store.ensureRecords(pair, { activate: true });
     await store.clearRebuild(pair);
     await store.setServer(pair, BASE);
     const target = /** @type {string} */ ((await store.roles(pair)).target[0]);

@@ -40,7 +40,7 @@
  * @typedef {{ id: string, entry: any, picked: "local" | "remote" | "both" | boolean | null, incomplete?: true }} LogRow
  *   `incomplete` (an addition, bj6.204): a conflict entry with a choice line missing.
  * @typedef {{ target: string[], conflicts: string[], tombstones: string[], rebuild?: boolean, server: string | null }} Roles
- *   Record GUIDs that claim each role, lowest first. `rebuild` (an addition, bj6.99): Activate created or adopted the
+ *   Record GUIDs that claim each role, lowest first. `rebuild` (an addition, bj6.99): Activate created the
  *   target, so a marked task whose line is gone is damage to repair, not a deletion; set until a clean complete run.
  *   `server` (an addition, bj6.260): what `server` returns, read with the same scan.
  *
@@ -58,7 +58,8 @@
  *   readLog(pair: Pair, kind: LogKind): Promise<LogRow[]>,
  *   dropLog(pair: Pair, kind: LogKind, ids: string[]): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
- *   ensureRecords(pair: Pair, opts?: { createTarget?: string, adoptTarget?: string }): Promise<Roles>,
+ *   ensureRecords(pair: Pair, opts?: { activate?: boolean }): Promise<Roles>,
+ *   migrate(pair: Pair): Promise<void>,
  *   clearRebuild(pair: Pair): Promise<void>,
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
@@ -76,8 +77,9 @@
  *   from the same claim line (an addition, bj6.247): a run that holds the lease halts "server" once it changes.
  *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
  *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer
- *   data, and the engine must see them to halt on a missing target or report two claims. An `ensureRecords` that
- *   creates or adopts the target sets `Roles.rebuild`; `clearRebuild` (an addition) removes it (bj6.99).
+ *   data, and the engine must see them to halt on a missing target or report two claims. `migrate` (an addition) moves
+ *   what an older build stored into the current layout; it is idempotent. An `ensureRecords` that
+ *   creates the target sets `Roles.rebuild`; `clearRebuild` (an addition) removes it (bj6.99).
  *
  * @typedef {{
  *   check(): Promise<{ result: "ok" | RemoteError["class"] | "insecure", version?: string, warning?: string, origin: string, fix?: string }>,

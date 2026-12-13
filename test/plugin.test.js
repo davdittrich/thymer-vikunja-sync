@@ -98,7 +98,7 @@ describe("auth halt (bj6.23)", () => {
   });
 });
 
-describe("Activate names the new target record (bj6.25)", () => {
+describe("Activate asks, then makes the state record (bj6.25, thymer-todo-64s)", () => {
   /** @param {any} p @param {string[]} asked @param {unknown[]} created */
   function wire(p, asked, created) {
     p.store = { roles: async () => ({ target: [] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
@@ -108,33 +108,13 @@ describe("Activate names the new target record (bj6.25)", () => {
     p.runCommand = async () => null; // the dry run after the records is not under test
   }
 
-  test("the project title names the record; one request", async () => {
-    answer = () => new Response(JSON.stringify([{ id: 7, title: "Home Lab" }]), { status: 200, headers: { "x-pagination-total-pages": "1" } });
+  test("one prompt, no open-record offer and no request", async () => {
     const p = make([{ ...pair("a"), active: false }]);
     /** @type {string[]} */ const asked = [];
     /** @type {any[]} */ const created = [];
     wire(p, asked, created);
     await p.activate("a");
-    assert.deepEqual(created, [{ createTarget: "Vikunja: Home Lab" }]);
-    assert.equal(requests.length, 1);
-  });
-
-  test("an unreadable project list falls back to the ID", async () => {
-    const p = make([{ ...pair("a"), active: false }]);
-    /** @type {any[]} */ const created = [];
-    wire(p, [], created);
-    await p.activate("a");
-    assert.deepEqual(created, [{ createTarget: "Vikunja: project 7" }]);
-  });
-
-  test("adopting the open record sends no request", async () => {
-    const p = make([{ ...pair("a"), active: false }]);
-    /** @type {any[]} */ const created = [];
-    wire(p, [], created);
-    p.openFreeRecord = async () => ({ guid: "g1", name: "Open" });
-    await p.activate("a");
-    assert.deepEqual(created, [{ adoptTarget: "g1" }]);
-    assert.equal(requests.length, 0);
+    assert.deepEqual([created, asked.length, requests.length], [[{ activate: true }], 1, 0]);
   });
 
   // bj6.94: an active pair whose target record was deleted must be recoverable
@@ -144,7 +124,7 @@ describe("Activate names the new target record (bj6.25)", () => {
       /** @type {any[]} */ const created = [];
       wire(p, [], created);
       await p.activate(arg);
-      assert.deepEqual(created, [{ createTarget: "Vikunja: project 7" }]);
+      assert.deepEqual(created, [{ activate: true }]);
       assert.deepEqual(toasts, []);
     });
 
@@ -318,7 +298,7 @@ describe("Sync now confirms the plan it showed (bj6.46)", () => {
     const store = fakeStore();
     const remote = fakeRemote();
     const pr = { ...pair("p1", 1), collectionGuid: "C1" };
-    await store.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    await store.ensureRecords(pr, { activate: true });
     await store.setServer(pr, "https://v.example");
     const target = /** @type {string} */ ((await store.roles(pr)).target[0]);
     const box = { t: 1_800_000_000_000 };
@@ -733,7 +713,7 @@ describe("a rejected token stops at the first request (bj6.134)", () => {
     };
     p.onLoad();
     p.store = fakeStore();
-    await p.store.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    await p.store.ensureRecords(pr, { activate: true });
     t.mock.timers.tick(3_000);
     // the adapter may wait on a timer between requests
     for (let i = 0; i < 20; i++) {
@@ -891,7 +871,7 @@ describe("an unload stops the run that is going (bj6.209)", () => {
   async function run(unload) {
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const st = fakeStore();
-    await st.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    await st.ensureRecords(pr, { activate: true });
     st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), task({ title: "new here" }));
     const remote = fakeRemote();
     st.resetCounters();
@@ -989,7 +969,7 @@ describe("automatic runs wait for the first connection check (bj6.212)", () => {
     };
     p.onLoad();
     p.store = fakeStore();
-    await p.store.ensureRecords(pr, { createTarget: "Vikunja: P" });
+    await p.store.ensureRecords(pr, { activate: true });
     focus();
     await flush();
     assert.equal(authed().length, 0, "nothing before the check");
@@ -1000,6 +980,47 @@ describe("automatic runs wait for the first connection check (bj6.212)", () => {
     }
     p.onUnload();
     assert.equal(authed().length, 1, authed().join(" "));
+    assert.equal(p.store.callCount("migrate"), 1, "the load migrates the active pair (thymer-todo-64s)");
+  });
+});
+
+describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
+  /** @param {boolean} active @param {string} [holder] another owner of the lease */
+  async function run(active, holder) {
+    const pr = { ...pair("a"), collectionGuid: "C1", active };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    if (holder) st.pokeLease(pr, { instance: holder, until: Date.now() + 60_000 });
+    /** @type {(string | undefined)[]} */ const held = [];
+    st.migrate = async () => void held.push((await st.lease(pr))?.instance);
+    const p = make([pr]);
+    p.store = st;
+    await p.migrate();
+    return { held, after: (await st.lease(pr))?.instance, p };
+  }
+
+  test("an active pair is migrated under the lease, which is released", async () => {
+    const r = await run(true);
+    assert.deepEqual([r.held, r.after, toasts], [["A:server"], undefined, []]);
+  });
+
+  test("an inactive pair and a pair leased elsewhere are left alone, without a toast", async () => {
+    assert.deepEqual((await run(false)).held, []);
+    const r = await run(true, "B");
+    assert.deepEqual([r.held, r.after, toasts], [[], "B", []]);
+    assert.match(r.p.lastText, /Another window or device/);
+  });
+
+  test("a failed migration is told and releases the lease", async () => {
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    st.migrate = async () => { throw new Error("move boom"); };
+    const p = make([pr]);
+    p.store = st;
+    await p.migrate();
+    assert.match(toasts[0].message, /move boom/);
+    assert.equal(await st.lease(pr), null);
   });
 });
 
@@ -1066,7 +1087,7 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const st = fakeStore();
     if (linked) {
-      await st.ensureRecords(pr, { createTarget: "Vikunja: P" });
+      await st.ensureRecords(pr, { activate: true });
       const t = task({ title: "t" });
       const guid = st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), t);
       st.pokeMeta(guid, { v: 1, vikunjaId: 5, base: t });
@@ -1279,7 +1300,7 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
     /** @type {Pair[]} */ const prs = [];
     for (const [id, stored, project] of /** @type {const} */ ([["a", engine.FORGETTING, 7], ["b", OLD, 8]])) {
       const pr = { ...pair(id, project), collectionGuid: `C-${id}` };
-      await st.ensureRecords(pr, { createTarget: `Vikunja: ${id}` });
+      await st.ensureRecords(pr, { activate: true });
       const t = task({ title: id });
       st.pokeMeta(st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), t), { v: 1, vikunjaId: 5, base: t });
       await st.setServer(pr, stored);
@@ -1409,7 +1430,7 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
       const st = fakeStore();
       const prs = [{ ...pair("a", 7), collectionGuid: "C-a" }, { ...pair("b", 8), collectionGuid: "C-b" }];
       for (const pr of prs) {
-        await st.ensureRecords(pr, { createTarget: `Vikunja: ${pr.id}` });
+        await st.ensureRecords(pr, { activate: true });
         await st.setServer(pr, OLD);
       }
       const p = make(prs);
@@ -1635,7 +1656,6 @@ describe("onUnload ends the old instance's prompts and buttons (bj6.286)", () =>
     p.ui.addToaster = (/** @type {any} */ t) => (toasts.push(t), { destroy: () => destroyed++ });
     p.ui.getActivePanel = () => null;
     p.store = { roles: async () => ({ target: [] }), ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
-    p.openFreeRecord = async () => ({ guid: "g1", name: "Open" });
     const running = p.activate("a");
     await tick();
     assert.equal(toasts.length, 1, "positive control: the prompt is open");
@@ -1951,7 +1971,7 @@ describe("the status after Audit (bj6.341)", () => {
   test("says Audit, not Dry run", async () => {
     const p = make([pair("a")]);
     const st = fakeStore();
-    await st.ensureRecords(pair("a"), { createTarget: "Vikunja: P" });
+    await st.ensureRecords(pair("a"), { activate: true });
     /** @type {any} */ let report;
     p.runCommand = async (/** @type {any} */ _p, /** @type {any} */ body) => (report = await body({ store: st, remote: fakeRemote(), config: p.cfg }));
     await p.audit(pair("a"));

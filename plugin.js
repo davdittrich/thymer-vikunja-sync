@@ -6,7 +6,7 @@
 
 import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
-import { adoptable, createTaskStore, recordCollection } from "./src/thymer.js";
+import { createTaskStore, recordCollection } from "./src/thymer.js";
 import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
 
 /**
@@ -208,6 +208,7 @@ export class Plugin extends AppPlugin {
     const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
       this.checked = true;
       this.redrawSettings(); // after the check, so a rejected token is not sent again by the project list
+      void this.migrate(); // queued first, so the load runs start from the moved data
       this.all({ type: "load" });
     }), LOAD_DELAY_MS);
     this.cleanup.push(() => clearInterval(tick), () => clearTimeout(load));
@@ -406,17 +407,6 @@ export class Plugin extends AppPlugin {
     return void r;
   }
 
-  /** The first open record the pair can adopt. The settings panel is often the active one and has no record (bj6.13), so every open panel counts. @param {Pair} pair @returns {Promise<{ guid: string, name: string } | null>} */
-  async openFreeRecord(pair) {
-    // getActivePanel().getActiveRecord() and getPanels() both ran live (preview run of Activate pair, 2026-12-12)
-    const guids = [this.ui.getActivePanel(), ...this.ui.getPanels()].map((p) => p?.getActiveRecord()?.guid);
-    for (const guid of new Set(guids)) {
-      const name = guid ? await adoptable(this.data, pair, guid) : null;
-      if (guid && name !== null) return { guid, name };
-    }
-    return null;
-  }
-
   /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
   async activate(pairId, /** @type {HTMLButtonElement[]} */ ...buttons) {
     /** @type {Pair | undefined} */ let pair;
@@ -461,16 +451,8 @@ export class Plugin extends AppPlugin {
   /** The activation of the pair activate() took. @param {Pair} pair @param {{ target: string[] }} roles */
   async activatePair(pair, roles) {
     if (!roles.target.length) {
-      // The record open in the active panel can become the target; otherwise a new one is created.
-      const open = await this.openFreeRecord(pair);
-      if (open && (await this.ask("Activate pair", `Use the open record "${open.name}" as the target for new tasks? Its lines stay. The two log records are created.`, "Use it"))) {
-        await this.store.ensureRecords(pair, { adoptTarget: open.guid });
-      } else {
-        const title = (await this.loadProjects()).find((x) => x.id === pair.projectId)?.title;
-        const name = `Vikunja: ${title ?? `project ${pair.projectId}`}`;
-        if (!(await this.ask("Activate pair", `Create the record "${name}" for new tasks, and the two log records?`, "Create"))) return;
-        await this.store.ensureRecords(pair, { createTarget: name });
-      }
+      if (!(await this.ask("Activate pair", "Create the sync records? Each new task from Vikunja gets its own note.", "Create"))) return;
+      await this.store.ensureRecords(pair, { activate: true });
     }
     const dry = () => this.runCommand(pair, (deps) => sync(pair, deps, { mode: "dry", kind: "full", allowInitialMatch: true, confirmBreaker: false }), true);
     let r = await dry();
@@ -753,7 +735,25 @@ export class Plugin extends AppPlugin {
     }
   }
 
-  /** The engine's lease rules for the server question (bj6.266), under its own owner ID (bj6.269). */
+  /** At load: the store moves what an older build stored, for each active pair under its lock and lease. */
+  migrate() {
+    return Promise.all(this.cfg.pairs.filter((p) => p.active).map((p) => this.serial(p, async () => {
+      // no state record, no lease to take: Activate pair makes one
+      if (this.unloaded || !(await this.store.roles(p)).target.length) return;
+      const deps = this.leaseDeps();
+      if (!(await takeLease(p, deps))) return this.setStatus(LEASED);
+      try {
+        await this.store.migrate(p); // shortcut: not renewed, a move of more than the 2 minute lease needs a renew hook
+      } finally {
+        await releaseLease(p, deps);
+      }
+    }).catch((e) => {
+      this.setStatus(describe(e));
+      if (describe(e) !== BUSY) this.show(describe(e));
+    })));
+  }
+
+  /** The engine's lease rules for plugin.js's own writes (bj6.266), under their own owner ID (bj6.269). */
   leaseDeps() {
     return { store: this.store, instance: `${this.instance}:server`, now: Date.now, sleep: this.sleep };
   }

@@ -162,6 +162,17 @@ export function fakeStore() {
     const r = records.get(l.recordGuid);
     return !!r && r.collectionGuid === pair.collectionGuid && r.role !== "conflicts" && r.role !== "tombstones";
   };
+  /** @param {string} collectionGuid @param {string | null} role @param {string} title */
+  const newRecord = (collectionGuid, role, title) => {
+    const guid = nextGuid("r");
+    records.set(guid, { guid, collectionGuid, role, title, lease: null, entries: [], rebuild: false });
+    return guid;
+  };
+  /** A moved line takes the lines below it along. @param {Line} l @param {string} recordGuid */
+  const moveTree = (l, recordGuid) => {
+    l.recordGuid = recordGuid;
+    for (const c of lines.values()) if (c.parentGuid === l.guid) moveTree(c, recordGuid);
+  };
 
   const api = /** @satisfies {TaskStore} */ ({
     async list(pair) {
@@ -184,9 +195,9 @@ export function fakeStore() {
       const mode = await hooks.enter("create", true);
       const parent = parentGuid ? lines.get(parentGuid) : undefined;
       if (parent && !inScope(parent, pair)) throw storeError("create", `parent ${parentGuid} is out of the pair's scope`); // bj6.200, bj6.306
-      const target = roles(pair).target[0];
-      const rec = parent ? parent.recordGuid : recordGuid && records.get(recordGuid)?.collectionGuid === pair.collectionGuid ? recordGuid : target;
-      if (!rec) throw storeError("create", "target record missing");
+      const back = recordGuid ? records.get(recordGuid) : undefined;
+      // a restore goes back to its record while that is in the collection and claims no role; else a record of its own
+      const rec = parent ? parent.recordGuid : back?.collectionGuid === pair.collectionGuid && back.role === null ? back.guid : newRecord(pair.collectionGuid, null, t.title);
       const guid = nextGuid("g");
       const partial = mode === "partial";
       lines.set(guid, {
@@ -209,6 +220,7 @@ export function fakeStore() {
       for (const f of FIELDS) if (f !== "parent" && f in changed) /** @type {any} */ (l.task)[f] = clone(/** @type {any} */ (changed)[f]);
       if (changed.labels) l.task.labels = [...changed.labels, ...kept];
       if (parentGuid !== undefined) l.parentGuid = parentGuid;
+      if (np) moveTree(l, np.recordGuid);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
       return "done";
@@ -313,20 +325,22 @@ export function fakeStore() {
     async ensureRecords(pair, opts = {}) {
       await hooks.enter("ensureRecords", true);
       for (const role of RECORD_ROLES) {
-        if (roles(pair)[role].length) continue;
-        if (role === "target" && opts.adoptTarget) {
-          const free = records.get(opts.adoptTarget);
-          if (free?.collectionGuid !== pair.collectionGuid || free.role !== null) throw storeError("ensureRecords", `record ${opts.adoptTarget} is not a free record of the collection`);
-          Object.assign(free, { role, rebuild: true }); // bj6.306
-          hooks.wrote();
-          continue;
-        }
-        if (role === "target" && !opts.createTarget) continue;
-        const guid = nextGuid("r");
-        records.set(guid, { guid, collectionGuid: pair.collectionGuid, role, title: role === "target" ? (opts.createTarget ?? "") : `Vikunja sync: ${role}`, lease: null, entries: [], rebuild: role === "target" });
+        if (roles(pair)[role].length || (role === "target" && !opts.activate)) continue;
+        const guid = newRecord(pair.collectionGuid, role, `Vikunja sync: ${role === "target" ? "state" : role}`);
+        /** @type {Rec} */ (records.get(guid)).rebuild = role === "target";
         hooks.wrote();
       }
       return roles(pair);
+    },
+    async migrate(pair) {
+      await hooks.enter("migrate", true);
+      for (const old of roleRecords(pair, "target")) {
+        for (const l of [...lines.values()]) {
+          if (l.recordGuid !== old.guid || l.parentGuid !== null || !l.isTask) continue;
+          moveTree(l, newRecord(pair.collectionGuid, null, l.task.title));
+          hooks.wrote();
+        }
+      }
     },
     async clearRebuild(pair) {
       await hooks.enter("clearRebuild", true);
@@ -350,9 +364,7 @@ export function fakeStore() {
     // ----- test helpers: the user's actions in Thymer -----
     /** @param {string} collectionGuid @param {string | null} [role] @param {string} [title] */
     addRecord(collectionGuid, role = null, title = "") {
-      const guid = nextGuid("r");
-      records.set(guid, { guid, collectionGuid, role, title, lease: null, entries: [], rebuild: false });
-      return guid;
+      return newRecord(collectionGuid, role, title);
     },
     /** @param {string} guid */ deleteRecord(guid) {
       records.delete(guid);

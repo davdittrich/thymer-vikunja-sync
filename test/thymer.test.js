@@ -6,7 +6,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { adoptable, createTaskStore, recordCollection } from "../src/thymer.js";
+import { createTaskStore, recordCollection } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
 import { FORGOTTEN, newCache, sync } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
@@ -123,9 +123,19 @@ function fakeSdk() {
       }),
       move: async (/** @type {any} */ np, /** @type {any} */ after) => write("move", raw.guid, () => {
         const parent = np === null ? raw.parent : np.type ? np.guid : null;
+        const from = raw.rec;
+        const below = flat(from, raw.guid).map((g) => /** @type {Raw} */ (lines.get(g)));
         kidsOf(raw.rec, raw.parent).splice(kidsOf(raw.rec, raw.parent).indexOf(raw.guid), 1);
         if (np) raw.rec = np.type ? /** @type {Raw} */ (lines.get(np.guid)).rec : np.guid; // a move under a line of another record changes the record
         place(raw, parent, after ? after.guid : null);
+        // the lines below go along (probed on Thymer desktop, 2026-12-14)
+        if (raw.rec !== from) {
+          for (const l of below) {
+            kidsOf(from, l.parent).splice(0);
+            l.rec = raw.rec;
+            place(l, l.parent, kidsOf(raw.rec, l.parent).at(-1) ?? null);
+          }
+        }
         const h = hooks.afterMove;
         hooks.afterMove = null;
         h?.(raw);
@@ -146,6 +156,13 @@ function fakeSdk() {
   function makeRec(guid, r) {
     return {
       guid, getName: () => r.name,
+      prop: (/** @type {string} */ name) => (name === "title" ? { set: (/** @type {string} */ v) => write("setTitle", guid, () => { r.name = v; }) } : null),
+      // A trashed record and its lines are gone to getRecord and getLineItem (probed on Thymer desktop, 2026-12-14).
+      trash: () => write("trash", guid, () => {
+        for (const [g, l] of lines) if (l.rec === guid) lines.delete(g);
+        recs.delete(guid);
+        recObjs.delete(guid);
+      }),
       getLineItems: async () => {
         reads.getLineItems++;
         const all = flat(guid);
@@ -214,6 +231,8 @@ function fakeSdk() {
       }
     },
     /** @param {string} guid */ raw: (guid) => /** @type {Raw} */ (lines.get(guid)),
+    /** @param {string} rec The record's name; undefined once it is trashed. */ name: (rec) => recs.get(rec)?.name,
+    /** @param {string} rec @param {string} name The user renames a record. */ rename(rec, name) { /** @type {any} */ (recs.get(rec)).name = name; },
     /** @param {string} rec @param {string | null} [parent] */ kids: (rec, parent = null) => [...kidsOf(rec, parent)],
     /** @param {string} rec @param {string} role @param {number} [projectId] */
     claim(rec, role, projectId = 1) { return this.addLine(rec, { type: "text", props: { [ROLE]: JSON.stringify({ role, projectId }) } }); },
@@ -228,7 +247,7 @@ async function world(o = {}) {
   const store = createTaskStore(/** @type {any} */ (t.sdk));
   /** @type {Pair} */
   const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
-  await store.ensureRecords(pair, o.noTarget ? {} : { createTarget: "Vikunja: P" });
+  await store.ensureRecords(pair, o.noTarget ? {} : { activate: true });
   const roles = await store.roles(pair);
   const target = /** @type {string} */ (roles.target[0]);
   return { t, store, pair, target, top: () => t.kids(target).slice(1), conflicts: /** @type {string} */ (roles.conflicts[0]), tombstones: /** @type {string} */ (roles.tombstones[0]) };
@@ -758,16 +777,15 @@ describe("Thymer adapter: create", () => {
     assert.deepEqual(l.task, { ...t, labels: ["a/b", "home"] });
     assert.equal(w.t.raw(guid).status, "done");
     assert.equal(l.meta.vikunjaId, 7);
-    assert.equal(l.recordGuid, w.target);
-    assert.equal(w.t.kids(w.target, guid).length, 2);
+    assert.equal(w.t.kids(l.recordGuid, guid).length, 2);
   });
 
-  it("the line goes last in the target record; under a parent it goes last under that parent in the parent's record", async () => {
+  it("a top-level task gets its own record named as the task; under a parent it goes last under that parent in the parent's record", async () => {
     const w = await world();
-    const t = task();
-    const first = w.t.addLine(w.target);
+    const t = task({ title: "Call Bob" });
     const g = await w.store.create(w.pair, t, { v: 1, vikunjaId: 1, base: t }, null);
-    assert.deepEqual(w.top(), [first, g]);
+    const own = (await row(w, g)).recordGuid;
+    assert.deepEqual([w.t.name(own), w.t.kids(own), w.top()], ["Call Bob", [g], []]);
     const otherRec = w.t.addRecord("C1");
     const p = w.t.addLine(otherRec);
     const c1 = w.t.addLine(otherRec, { parent: p });
@@ -776,29 +794,34 @@ describe("Thymer adapter: create", () => {
     assert.equal((await row(w, c2)).parentGuid, p);
   });
 
-  it("a given record is used when it belongs to the collection and is no log record; otherwise the target", async () => {
+  it("a given record is used when it belongs to the collection and claims no role; otherwise a new one", async () => {
     const w = await world();
-    const t = task();
+    const t = task({ title: "R" });
     const meta = { v: 1, vikunjaId: 1, base: t };
     const other = w.t.addRecord("C1");
     assert.equal((await row(w, await w.store.create(w.pair, t, meta, null, other))).recordGuid, other);
-    for (const bad of [w.t.addRecord("C2"), w.conflicts, w.tombstones, "nope", null]) {
-      assert.equal((await row(w, await w.store.create(w.pair, t, meta, null, bad))).recordGuid, w.target);
+    for (const bad of [w.t.addRecord("C2"), w.target, w.conflicts, w.tombstones, "nope", null]) {
+      const rec = (await row(w, await w.store.create(w.pair, t, meta, null, bad))).recordGuid;
+      assert.notEqual(rec, bad);
+      assert.equal(w.t.name(rec), "R");
     }
   });
 
-  it("no target record, a missing parent or a failed create call is a StoreError", async () => {
-    const t = task();
+  it("a missing parent or a failed create call is a StoreError; a new record whose first line or status write fails is trashed", async () => {
+    const t = task({ title: "A" });
     const meta = { v: 1, vikunjaId: 1, base: t };
-    const none = await world({ noTarget: true });
-    await assert.rejects(none.store.create(none.pair, t, meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
     const w = await world();
+    const count = async () => (await (await w.t.data.getAllCollections())[0]?.getAllRecords())?.length;
+    const before = await count();
     await assert.rejects(w.store.create(w.pair, t, meta, "missing"), (/** @type {any} */ e) => isStore(e) && e.op === "create");
     w.t.inject("createLineItem", null);
     await assert.rejects(w.store.create(w.pair, t, meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
     w.t.inject("createLineItem", undefined);
     w.t.inject("setTaskStatus", false);
     await assert.rejects(w.store.create(w.pair, task({ done: true }), meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+    assert.equal(await count(), before);
+    w.t.inject("createRecord", null);
+    await assert.rejects(w.store.create(w.pair, t, meta, null), (/** @type {any} */ e) => isStore(e) && e.op === "create");
   });
 
   it("bj6.111: create under a plain line or under a log entry is a StoreError and writes nothing", async () => {
@@ -930,25 +953,25 @@ describe("Thymer adapter: remove", () => {
 });
 
 describe("Thymer adapter: records, locate, lease", () => {
-  it("ensureRecords creates the missing log records, the target only on request, and nothing twice", async () => {
+  it("ensureRecords creates the missing log records, the state record only on activate, and nothing twice", async () => {
     const w = await world({ noTarget: true });
     assert.deepEqual((await w.store.roles(w.pair)).target, []);
     assert.equal((await w.store.roles(w.pair)).conflicts.length, 1);
     assert.equal((await w.store.roles(w.pair)).tombstones.length, 1);
-    const r = await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" });
+    const r = await w.store.ensureRecords(w.pair, { activate: true });
     assert.equal(r.target.length, 1);
-    const again = await w.store.ensureRecords(w.pair, { createTarget: "other" });
+    const again = await w.store.ensureRecords(w.pair, { activate: true });
     assert.deepEqual(again, r);
     const names = await Promise.all([r.target[0], r.conflicts[0], r.tombstones[0]].map(async (g) => w.t.data.getRecord(/** @type {string} */ (g)).getName()));
-    assert.deepEqual(names, ["Vikunja: P", "Vikunja sync: conflicts", "Vikunja sync: tombstones"]);
+    assert.deepEqual(names, ["Vikunja sync: state", "Vikunja sync: conflicts", "Vikunja sync: tombstones"]);
     const other = { ...w.pair, collectionGuid: "C2", projectId: 2 };
     assert.deepEqual((await w.store.roles(other)).target, []);
   });
 
-  it("bj6.99: a target that ensureRecords creates or adopts carries the rebuild flag; clearRebuild removes it once; the log records alone do not set it", async () => {
+  it("bj6.99: a target that ensureRecords creates carries the rebuild flag; clearRebuild removes it once; the log records alone do not set it", async () => {
     const w = await world({ noTarget: true });
     assert.equal((await w.store.roles(w.pair)).rebuild, false);
-    assert.equal((await w.store.ensureRecords(w.pair, { createTarget: "Vikunja: P" })).rebuild, true);
+    assert.equal((await w.store.ensureRecords(w.pair, { activate: true })).rebuild, true);
     assert.equal((await w.store.roles(w.pair)).rebuild, true);
     await w.store.clearRebuild(w.pair);
     const roles = await w.store.roles(w.pair);
@@ -957,8 +980,6 @@ describe("Thymer adapter: records, locate, lease", () => {
     w.t.reset();
     await w.store.clearRebuild(w.pair);
     assert.deepEqual(w.t.calls, [], "nothing to clear: no write");
-    const a = await world({ noTarget: true });
-    assert.equal((await a.store.ensureRecords(a.pair, { adoptTarget: a.t.addRecord("C1", "Inbox") })).rebuild, true);
   });
 
   it("roles lists every claim, lowest GUID first, for this project only", async () => {
@@ -978,52 +999,7 @@ describe("Thymer adapter: records, locate, lease", () => {
     await assert.rejects(w.store.list(ghost), (/** @type {any} */ e) => isStore(e));
     const none = await world({ noTarget: true });
     none.t.inject("createRecord", null);
-    await assert.rejects(none.store.ensureRecords(none.pair, { createTarget: "x" }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords");
-  });
-
-  it("adoptTarget makes an existing record of the collection the target and keeps its lines", async () => {
-    const w = await world({ noTarget: true });
-    const rec = w.t.addRecord("C1", "Inbox");
-    const mine = w.t.addLine(rec, { segments: [tx("keep me")] });
-    const count = async () => (await (await w.t.data.getAllCollections())[0]?.getAllRecords())?.length;
-    const before = await count();
-    const r = await w.store.ensureRecords(w.pair, { adoptTarget: rec });
-    assert.deepEqual(r.target, [rec]);
-    assert.equal(await count(), before, "no record is created for the target");
-    assert.equal((await row({ ...w, target: rec }, mine)).task.title, "keep me");
-    assert.deepEqual(await w.store.roles(w.pair), r);
-  });
-
-  it("adoptTarget refuses a record that is not free, and writes nothing", async () => {
-    const w = await world({ noTarget: true });
-    const other = w.t.addRecord("C2");
-    const foreign = w.t.addRecord("C1");
-    w.t.claim(foreign, "target", 99);
-    w.t.reset();
-    for (const guid of [other, foreign, w.conflicts, "no-such-record"]) {
-      await assert.rejects(w.store.ensureRecords(w.pair, { adoptTarget: guid }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords", guid);
-    }
-    assert.deepEqual(w.t.calls, []);
-    assert.deepEqual((await w.store.roles(w.pair)).target, []);
-  });
-
-  it("adoptTarget does nothing when the pair already has a target record", async () => {
-    const w = await world();
-    const rec = w.t.addRecord("C1");
-    w.t.reset();
-    const r = await w.store.ensureRecords(w.pair, { adoptTarget: rec });
-    assert.deepEqual(r.target, [w.target]);
-    assert.deepEqual(w.t.calls, []);
-  });
-
-  it("adoptable names a free record of the pair's collection, and nothing else", async () => {
-    const w = await world();
-    const data = /** @type {any} */ (w.t.data);
-    const free = w.t.addRecord("C1", "Inbox");
-    assert.equal(await adoptable(data, w.pair, free), "Inbox");
-    assert.equal(await adoptable(data, w.pair, w.conflicts), null);
-    assert.equal(await adoptable(data, w.pair, w.t.addRecord("C2")), null);
-    assert.equal(await adoptable(data, w.pair, "no-such-record"), null);
+    await assert.rejects(none.store.ensureRecords(none.pair, { activate: true }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords");
   });
 
   it("locate: in-scope, elsewhere (other collection, log record) and gone", async () => {
@@ -1217,28 +1193,30 @@ describe("Thymer adapter under the engine", () => {
     assert.ok(a.calls <= 20, `getLineItems calls ${a.calls}`);
   });
 
-  it("bj6.95: creates of one run keep order: top-level lines and children append after their earlier siblings", async () => {
+  it("bj6.95: creates of one run keep order: note lines and children append after their earlier siblings", async () => {
     const w = await world();
-    const first = await w.store.create(w.pair, task({ title: "1", description: "n" }), { v: 1, vikunjaId: 1, base: task() }, null);
-    const second = await w.store.create(w.pair, task({ title: "2" }), { v: 1, vikunjaId: 2, base: task() }, null);
-    const c1 = await w.store.create(w.pair, task({ title: "c1" }), { v: 1, vikunjaId: 3, base: task() }, first);
-    const c2 = await w.store.create(w.pair, task({ title: "c2" }), { v: 1, vikunjaId: 4, base: task() }, first);
-    const third = await w.store.create(w.pair, task({ title: "3" }), { v: 1, vikunjaId: 5, base: task() }, null);
-    assert.deepEqual(w.t.kids(w.target).slice(1), [first, second, third]);
-    const under = w.t.kids(w.target, first);
+    const p = w.t.addLine(w.target);
+    const c1 = await w.store.create(w.pair, task({ title: "c1", description: "n" }), { v: 1, vikunjaId: 1, base: task() }, p);
+    const c2 = await w.store.create(w.pair, task({ title: "c2" }), { v: 1, vikunjaId: 2, base: task() }, p);
+    const d1 = await w.store.create(w.pair, task({ title: "d1" }), { v: 1, vikunjaId: 3, base: task() }, c1);
+    const d2 = await w.store.create(w.pair, task({ title: "d2" }), { v: 1, vikunjaId: 4, base: task() }, c1);
+    const c3 = await w.store.create(w.pair, task({ title: "c3" }), { v: 1, vikunjaId: 5, base: task() }, p);
+    assert.deepEqual(w.t.kids(w.target, p), [c1, c2, c3]);
+    const under = w.t.kids(w.target, c1);
     assert.deepEqual(under.map((g) => w.t.raw(g).type), ["text", "task", "task"]); // the note line stays first
-    assert.deepEqual(under.slice(1), [c1, c2]);
+    assert.deepEqual(under.slice(1), [d1, d2]);
   });
 
   it("bj6.95: a remove or a move between creates drops the cached tail, so the next create follows the lines that are left", async () => {
     const w = await world();
+    const p = w.t.addLine(w.target);
     const m = () => ({ v: 1, vikunjaId: 1, base: task() });
-    const a = await w.store.create(w.pair, task({ title: "A" }), m(), null);
-    const b = await w.store.create(w.pair, task({ title: "B" }), m(), null);
+    const a = await w.store.create(w.pair, task({ title: "A" }), m(), p);
+    const b = await w.store.create(w.pair, task({ title: "B" }), m(), p);
     await w.store.remove(b);
-    const c = await w.store.create(w.pair, task({ title: "C" }), m(), null);
-    assert.deepEqual(w.t.kids(w.target).slice(1), [a, c]);
-    const d = await w.store.create(w.pair, task({ title: "D" }), m(), null);
+    const c = await w.store.create(w.pair, task({ title: "C" }), m(), p);
+    assert.deepEqual(w.t.kids(w.target, p), [a, c]);
+    const d = await w.store.create(w.pair, task({ title: "D" }), m(), p);
     assert.equal(await w.store.update(d, {}, task({ title: "D" }), a, w.pair), "done");
     const e = await w.store.create(w.pair, task({ title: "E" }), m(), a);
     assert.deepEqual(w.t.kids(w.target, a), [d, e]);
@@ -1246,12 +1224,13 @@ describe("Thymer adapter under the engine", () => {
 
   it("bj6.95: a new run reads the record again, so a line added between runs is the sibling the next create follows", async () => {
     const w = await world();
-    await w.store.create(w.pair, task({ title: "1" }), { v: 1, vikunjaId: 1, base: task() }, null);
-    const outside = w.t.addLine(w.target);
+    const p = w.t.addLine(w.target);
+    await w.store.create(w.pair, task({ title: "1" }), { v: 1, vikunjaId: 1, base: task() }, p);
+    const outside = w.t.addLine(w.target, { parent: p });
     await w.store.list(w.pair);
-    const next = await w.store.create(w.pair, task({ title: "2" }), { v: 1, vikunjaId: 2, base: task() }, null);
-    assert.equal(w.t.kids(w.target).at(-1), next);
-    assert.equal(w.t.kids(w.target).at(-2), outside);
+    const next = await w.store.create(w.pair, task({ title: "2" }), { v: 1, vikunjaId: 2, base: task() }, p);
+    assert.equal(w.t.kids(w.target, p).at(-1), next);
+    assert.equal(w.t.kids(w.target, p).at(-2), outside);
   });
 
   it("bj6.37: a line with a #vs-init-<id> hashtag stays unlinked; the task of that id keeps its title", async () => {
@@ -1434,12 +1413,13 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
     /** @param {number} n */
     const run = async (n) => {
       const w = await world();
+      const p = w.t.addLine(w.target);
       await w.store.list(w.pair);
       /** @type {string[]} */ const made = [];
       w.t.reads.parentGuid = 0;
-      for (let i = 0; i < n; i++) made.push(await w.store.create(w.pair, task({ title: `T${i}` }), { v: 1, vikunjaId: i + 1, base: task() }, null));
+      for (let i = 0; i < n; i++) made.push(await w.store.create(w.pair, task({ title: `T${i}` }), { v: 1, vikunjaId: i + 1, base: task() }, p));
       const visits = w.t.reads.parentGuid;
-      assert.deepEqual(w.t.kids(w.target).slice(1), made);
+      assert.deepEqual(w.t.kids(w.target, p), made);
       return visits;
     };
     const a = await run(250);
@@ -1692,11 +1672,117 @@ describe("Thymer adapter: round G", () => {
   });
 });
 
+describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
+  const m = (/** @type {Partial<Task>} */ over) => ({ v: 1, vikunjaId: 1, base: task(over) });
+  /** A task the store created in its own note. @param {World} w @param {string} title */
+  const own = async (w, title) => {
+    const guid = await w.store.create(w.pair, task({ title }), m({ title }), null);
+    return { guid, rec: /** @type {string} */ ((await row(w, guid)).recordGuid) };
+  };
+
+  it("the note follows the task's title; a note the user renamed keeps its name", async () => {
+    const w = await world();
+    const a = await own(w, "A");
+    await w.store.setMeta(a.guid, m({ title: "B" }));
+    assert.equal(w.t.name(a.rec), "B");
+    w.t.rename(a.rec, "Mine");
+    await w.store.setMeta(a.guid, m({ title: "C" }));
+    assert.equal(w.t.name(a.rec), "Mine");
+  });
+
+  it("a sub-task, or a later top-level task of the note, never renames the note", async () => {
+    const w = await world();
+    const a = await own(w, "A");
+    const sub = await w.store.create(w.pair, task({ title: "A" }), m({ title: "A" }), a.guid);
+    const second = w.t.addLine(a.rec, { props: { [META]: JSON.stringify(m({ title: "A" })) } });
+    for (const g of [sub, second]) await w.store.setMeta(g, m({ title: "B" }));
+    assert.equal(w.t.name(a.rec), "A");
+  });
+
+  it("remove trashes a note left with blank lines only and named as the task; any other note stays", async () => {
+    const w = await world();
+    const gone = await own(w, "A");
+    w.t.addLine(gone.rec, { type: "text", segments: [tx("  ")] });
+    const renamed = await own(w, "B");
+    w.t.rename(renamed.rec, "Mine");
+    const noted = await own(w, "C");
+    w.t.addLine(noted.rec, { type: "text", segments: [tx("keep")] });
+    const role = await own(w, "D");
+    w.t.claim(role.rec, "other");
+    for (const x of [gone, renamed, noted]) await w.store.remove(x.guid, w.pair);
+    assert.deepEqual([gone, renamed, noted].map((x) => w.t.name(x.rec)), [undefined, "Mine", "C"]);
+    w.t.raw(/** @type {string} */ (w.t.kids(role.rec)[1])).props[ROLE] = JSON.stringify({ role: "conflicts", projectId: 1 });
+    await w.store.remove(role.guid);
+    assert.equal(w.t.name(role.rec), "D", "a record with a role claim stays");
+  });
+
+  it("a move under a task of another note trashes the emptied note; an unparented line stays in its note", async () => {
+    const w = await world();
+    const p = await own(w, "P");
+    const c = await own(w, "C");
+    assert.equal(await w.store.update(c.guid, {}, task({ title: "C" }), p.guid, w.pair), "done");
+    assert.equal(w.t.name(c.rec), undefined);
+    assert.equal((await row(w, c.guid)).parentGuid, p.guid);
+    assert.equal(await w.store.update(c.guid, {}, task({ title: "C" }), null, w.pair), "done");
+    assert.deepEqual([(await row(w, c.guid)).recordGuid, (await row(w, c.guid)).parentGuid], [p.rec, null]);
+  });
+
+  it("a trashed note reads as gone", async () => {
+    const w = await world();
+    const a = await own(w, "A");
+    w.t.data.getRecord(a.rec).trash();
+    assert.equal(await w.store.locate(w.pair, a.guid), "gone");
+    assert.equal((await w.store.list(w.pair)).length, 0);
+  });
+
+  /** Two linked top-level tasks, one with a note and a sub-task, in the old target record of a synced pair. */
+  async function old() {
+    const w = await world();
+    const e = engine(w);
+    const a = w.t.addLine(w.target, { segments: [tx("Alpha")] });
+    w.t.addLine(w.target, { type: "text", parent: a, segments: [tx("note")] });
+    const sub = w.t.addLine(w.target, { parent: a, segments: [tx("Sub")] });
+    const b = w.t.addLine(w.target, { segments: [tx("Beta")] });
+    const mine = w.t.addLine(w.target, { type: "text", segments: [tx("my note")] });
+    assert.equal((await e.go({ allowInitialMatch: true })).halted, undefined);
+    return { w, e, a, sub, b, mine };
+  }
+
+  it("migrate moves each top-level task line with its meta and children into its own note, once", async () => {
+    const { w, e, a, sub, b, mine } = await old();
+    const meta = w.t.raw(a).props[META];
+    await w.store.migrate(w.pair);
+    const [ra, rb] = [w.t.raw(a).rec, w.t.raw(b).rec];
+    assert.deepEqual([w.t.name(ra), w.t.name(rb)], ["Alpha", "Beta"]);
+    assert.deepEqual([w.t.kids(ra), w.t.kids(rb)], [[a], [b]]);
+    assert.equal(w.t.raw(a).props[META], meta);
+    assert.equal(w.t.raw(sub).rec, ra);
+    assert.equal(w.t.kids(ra, a).length, 2);
+    assert.deepEqual(w.top(), [mine], "the claim line and the user's own lines stay");
+    w.t.reset();
+    await w.store.migrate(w.pair);
+    assert.deepEqual(w.t.calls, [], "the second time writes nothing");
+    e.remote.resetCounters();
+    const r = await e.go();
+    assert.equal(r.halted, undefined);
+    assert.deepEqual([w.t.calls, e.remote.writes, e.remote.tasks(1).length], [[], 0, 3]);
+  });
+
+  it("migrate that cannot move a line leaves it and no empty note", async () => {
+    const { w, a } = await old();
+    const count = async () => (await (await w.t.data.getAllCollections())[0]?.getAllRecords())?.length;
+    const before = await count();
+    w.t.inject("move", null);
+    await assert.rejects(w.store.migrate(w.pair), (/** @type {any} */ e) => isStore(e) && e.op === "migrate");
+    assert.equal(w.t.raw(a).rec, w.target);
+    assert.equal(await count(), before);
+  });
+});
+
 storeContract("Thymer adapter over the SDK stand-in", async (opts) => {
   const w = await world(opts);
   return {
     store: w.store, pair: w.pair,
     away: async (guid, where) => w.t.moveLine(guid, where === "log" ? w.tombstones : w.t.addRecord("C2")),
-    freeRecord: async () => w.t.addRecord("C1"),
   };
 });

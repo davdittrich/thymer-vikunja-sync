@@ -53,8 +53,9 @@ holds *records* (pages); a record holds *line items* (lines), which can nest.
 A *task* is a line with a task status. *(verified: Thymer SDK `types.d.ts`;
 Thymer docs `all.md`)* This design adds two terms: a pair's *scope* is every
 record of the paired collection except the plugin's two *log records*
-(conflicts and tombstones), and its *target record* is the in-scope record
-that receives tasks created from Vikunja.
+(conflicts and tombstones). The *target record* (the "state record") holds the
+pair's lease and server address and receives no tasks: a task created from
+Vikunja gets a page of its own, named as the task.
 
 Four facts make the sync hard:
 
@@ -571,8 +572,8 @@ delete adds no second one.
 Restoring first checks whether the survivor has meanwhile gained a new link.
 If so, the tombstone is only marked as resolved. Otherwise a flag-mode restore
 recreates the deleted side and un-parks the survivor. A Thymer line goes back
-to the record it was deleted from, or to the target record if that record is
-gone. A delete-mode restore recreates every missing side.
+to the record it was deleted from, or to a record of its own if that record
+is gone. A delete-mode restore recreates every missing side.
 
 When both sides are gone, the restore creates the Thymer line first, drops the
 tombstone, then creates the Vikunja task with the marker. The new line carries
@@ -594,6 +595,22 @@ newest 500 per pair are removed, and history lines the same way, in chunks of
 50 with a lease renewal before each. A run with no planned writes holds no
 lease and removes nothing, unless it must clear `rebuild` or store the server
 address.
+
+### One record per task
+
+*   A top-level task from Vikunja gets a record of its own, named as the task,
+    with the task line first. Subtasks and the description go under it. If the
+    line or its status cannot be written, that record goes to the trash.
+*   The record follows the task's title: when the synced title changes, the
+    record is renamed if it still has the old title and the line is its first
+    top-level task. A record that the user renamed keeps its name.
+*   After a removal or a move, a source record that holds only empty lines and
+    is named as the task goes to the trash. A record with a role never does.
+    An unparented line stays at the top level of its record.
+*   A trashed record reads as "gone": Thymer returns neither it nor its lines.
+*   On load, `migrate` moves each top-level task line of an old target record
+    into a record of its own, under the pair's lock and lease. It is
+    idempotent.
 
 ### Conflicts
 
@@ -618,11 +635,10 @@ conflict log" opens the record.
 ### First run
 
 A new pair is inactive: automatic triggers skip it. "Activate pair" first
-asks for the target record: an existing record of the collection, or a new
-one named "Vikunja: <project title>". It creates the two log records
-("Vikunja sync: conflicts" and "Vikunja sync: tombstones") and stores each
-record's role. A created or adopted target also gets `rebuild` (see
-[Task states](#task-states)).
+asks to create the sync records: the target record ("Vikunja sync: state") and
+the two log records ("Vikunja sync: conflicts" and "Vikunja sync:
+tombstones"), and stores each record's role. A created target also gets
+`rebuild` (see [Task states](#task-states)).
 
 Then it shows a dry run. Confirming authorizes exactly that
 plan, breaker included. The confirmation lists the writes by task title, 20 at
@@ -632,8 +648,8 @@ Only after the apply succeeds is the pair marked active in the shared
 configuration.
 
 At every later run, a missing log record is recreated empty; a missing
-target record halts the pair ("target record missing") until the user picks
-another; two records claiming one role resolve to the lowest GUID, and
+target record halts the pair ("target record missing") until the user runs
+Activate again; two records claiming one role resolve to the lowest GUID, and
 "Audit" reports the other. Ambiguous
 matches are parked `unmatched` on both sides (see
 [Task states](#task-states) for how they are resolved).
@@ -1181,9 +1197,11 @@ TaskStore (src/thymer.js; fake in test/fakes.js)
   dropLog(pair, kind, ids: string[])                 children first; one read of the
                                                       log record per call
   roles(pair)                   → Roles
-  ensureRecords(pair, { createTarget?: string, adoptTarget?: string }?) → Roles
-                                creates a missing log record; creates or adopts the target
-                                record only when asked, and then sets rebuild
+  ensureRecords(pair, { activate?: boolean }?) → Roles
+                                creates a missing log record; creates the target
+                                record only on activate, and then sets rebuild
+  migrate(pair)                                      moves an older build's task lines into
+                                                      records of their own; idempotent
   clearRebuild(pair)                                 removes rebuild
 
 TaskRemote (src/vikunja.js; fake in test/fakes.js)
@@ -1458,7 +1476,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     | --- | --- |
     | `list` | `collection.getAllRecords()`, each record's line items; log records skipped by role |
     | `locate` | `data.getLineItem(guid)`, then `getRecord()` and its collection |
-    | `create` | `parentLine.getRecord()` or the target record; `createLineItem(parent, after, "task", segments, properties)` with the meta in `properties` (Q4); `setTaskStatus` if Q4 cannot set it; then one `createLineItem` per note line |
+    | `create` | `parentLine.getRecord()`, or `createRecord` for a top-level task (a restore reuses its record); `createLineItem(parent, after, "task", segments, properties)` with the meta in `properties` (Q4); `setTaskStatus` if Q4 cannot set it; then one `createLineItem` per note line |
     | `update` | re-read and compare with `expect` (synchronous), then `setSegments`, `setTaskStatus`, leaf note lines created, changed or deleted; parent via `move(newParent, after)` (L2620), the record as parent and its last top-level line as `after` for the top level |
     | `setMeta` | `setMetaProperty("davdittrich.vikunja-sync", json)` |
     | `park` | scope check, then a fresh read; `setSegments` adding or removing the reserved hashtag; `setMetaProperty(key, null)` |
@@ -1542,7 +1560,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         parked again.
     25. G3: tombstones: contents per side; a restore whose survivor gained a
         new link only resolves; a restored line returns to its original
-        record, or to the target record when that is gone; 520 deletions
+        record, or to a record of its own when that is gone; 520 deletions
         leave the newest 500.
     26. G4: conflicts: an edit made before a pick is applied reopens the
         entry; a double tick is no pick; entries converged by hand are
@@ -1563,7 +1581,7 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     33. G2, G4: a fault between creating a line and its note lines leaves the
         Vikunja description intact.
     34. (Removed: Q4 passed, so the Thymer create has no fallback tag.)
-    35. Records: activation creates the target and both log records with
+    35. Records: activation creates the state record and both log records with
         their roles; a deleted log record is recreated empty; a deleted
         target record returns `target-missing`; a second record with the
         same role is reported by "Audit".
