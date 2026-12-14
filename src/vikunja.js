@@ -107,10 +107,11 @@ const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace
  * The editor's HTML to plain lines: a linear scan over tags. A paragraph is a line (an
  * empty one stays a blank line), `br` ends a line, a list item is a "- " line, inline
  * marks, links and code keep their text, entities are decoded. A text with no tag is
- * plain text and stays as it is. @param {string} html
+ * plain text: it keeps its line breaks, and its entities are decoded too. @param {string} html
  */
 export function htmlToText(html) {
-  if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
+  // trimmed first: as with tags, an encoded indent stays (thymer-todo-mc5)
+  if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return decode(html.replace(/\r\n?/g, "\n").trim());
   /** @type {string[]} */ const lines = [];
   let cur = "";
   let bullet = false;

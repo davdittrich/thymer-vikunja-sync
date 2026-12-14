@@ -1680,6 +1680,12 @@ describe("Vikunja adapter: round G", () => {
     eq(htmlToText("see <https://x.org/x>,\n\tnow"), "see <https://x.org/x>,\n\tnow", "no tag: plain text");
   });
 
+  it("mc5: a text with no tag decodes its entities, as one with tags does", () => {
+    eq(htmlToText("Tom &amp; Jerry"), "Tom & Jerry");
+    eq(htmlToText("<p>Tom &amp; Jerry</p>"), "Tom & Jerry");
+    eq(htmlToText("a &lt; b\r\n&#169; c"), "a < b\n© c");
+  });
+
   it("bj6.298: table cells stay apart", () => {
     eq(htmlToText("<table><tr><th>a</th><td>b</td></tr></table>"), "a\nb");
   });

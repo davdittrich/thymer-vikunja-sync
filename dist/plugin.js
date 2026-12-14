@@ -3055,7 +3055,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   var UNMARKED = `[${String.fromCodePoint(8203)}thymer:`;
   var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, UNMARKED), "escapeHtml");
   function htmlToText(html) {
-    if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return html.replace(/\r\n?/g, "\n").trim();
+    if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return decode(html.replace(/\r\n?/g, "\n").trim());
     const lines = [];
     let cur = "";
     let bullet = false;
