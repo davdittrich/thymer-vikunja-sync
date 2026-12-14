@@ -724,7 +724,9 @@ var plugins = (() => {
       const rp = rp0 === null ? null : idToGuid.has(rp0) || newRemoteIds.has(rp0) ? rp0 : null;
       const Rv = { ...r.task, parent: rp };
       const Lv = { ...l.task, parent: lp === void 0 ? rp : lp };
-      return { Lv, Rv, m: mergeFields(Lv, Rv, p.base), unlinked: lp === void 0 };
+      const bp = p.base?.parent ?? null;
+      const B = p.base && bp !== null && !idToGuid.has(bp) && !newRemoteIds.has(bp) ? { ...p.base, parent: null } : p.base;
+      return { Lv, Rv, m: mergeFields(Lv, Rv, B), unlinked: lp === void 0 };
     }, "mergeOf");
     const merged = new Map(j.pairs.map((p) => [p, mergeOf(p)]));
     const rowsOf = new Map([...groupBy(conflictRows, (row) => (

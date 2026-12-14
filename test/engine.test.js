@@ -1218,6 +1218,21 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("G3: n4g: delete mode, a deleted middle task leaves its child under the grandparent with no conflict", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const p = link(w, { title: "P" });
+    const m = link(w, { title: "M" }, { parentGuid: p.guid, parentId: p.id });
+    const g = link(w, { title: "G" }, { parentGuid: m.guid, parentId: m.id });
+    await run(w);
+    w.remote.deleteTask(m.id);
+    w.remote.edit(g.id, { parent: null }); // Vikunja drops the relation with the task
+    await run(w);
+    eq(w.store.line(g.guid)?.parentGuid, p.guid); // Thymer moves the child up
+    eq((await run(w)).counts.conflicts, 0);
+    eq(rt(w, g.id).parent, p.id);
+    await settle(w);
+  });
+
   it("G3: tombstones: a restore whose survivor gained a new link only resolves", async () => {
     const w = await world();
     const s = link(w, { title: "S" });
