@@ -116,22 +116,28 @@ const foreign = (name) => RESERVED_KINDS.some((k) => name.toLowerCase() === `thy
 const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
 /**
  * A date stays a date; a time is read as local time and becomes a UTC date-time (`normalize` owns the 12:00 UTC rule).
- * @param {DateTime} dt @returns {string | null}
+ * Wall-clock parts cannot name the second pass of the hour repeated when daylight saving time ends, and Date takes the
+ * first: where the link's instant `base` shows these parts, it is that instant (thymer-todo-2hs).
+ * @param {DateTime} dt @param {string | null} [base] @returns {string | null}
  */
-function dateOf(dt) {
+function dateOf(dt, base) {
   const p = dt.getParts();
   // The SDK counts months from 0 (January is 0, which is falsy): bj6.15.
   if (!p.year || p.month === undefined || !p.day) return null;
   if (p.hours === undefined) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
   const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  if (Number.isNaN(d.getTime())) return null;
+  const b = base?.includes("T") ? new Date(base) : null;
+  const shows = b && [b.getFullYear(), b.getMonth(), b.getDate(), b.getHours(), b.getMinutes(), b.getSeconds()].every((v, i) => v === [p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0][i]);
+  return shows ? b.toISOString() : d.toISOString();
 }
 
 /** The index of the first datetime segment that holds a date; a time alone is no date (bj6.296). @param {Seg[]} segs @param {Sdk["DateTime"]} DT */
 const dateAt = (segs, DT) => segs.findIndex((s) => s.type === "datetime" && new DT(s.text).getParts().year);
 
-/** @param {Sdk} sdk @param {PluginLineItem} line @param {PluginLineItem[]} notes the line's leaf note lines */
-function readLine(sdk, line, notes) {
+/** @param {Sdk} sdk @param {PluginLineItem} line @param {PluginLineItem[]} notes the line's leaf note lines
+ * @param {Task | undefined} [base] the link whose instants name the repeated hour (thymer-todo-2hs): the line's own by default */
+function readLine(sdk, line, notes, base = readMeta(line.props?.[META_KEY])?.base) {
   const segments = /** @type {Seg[]} */ (line.segments);
   /** @type {string[]} */ const labels = [];
   /** @type {ReservedKind[]} */ const reserved = [];
@@ -148,8 +154,8 @@ function readLine(sdk, line, notes) {
   if (when) {
     const dt = new sdk.DateTime(when.text);
     const end = dt.getRangeEnd();
-    if (end) start = dateOf(dt);
-    due = dateOf(end ?? dt);
+    if (end) start = dateOf(dt, base?.start);
+    due = dateOf(end ?? dt, base?.due);
   }
   const status = line.getTaskStatus();
   const task = normalize({
@@ -447,8 +453,9 @@ const priorityOf = (v) => (typeof v === "string" && /^[0-5]$/.test(v) ? Number(v
 /** A status choice the user added: it is no edit, stands in the stamp as open, and stays while the line is open (thymer-todo-b38). @param {unknown} status */
 const userStatus = (status) => typeof status === "string" && status !== "open" && status !== "done";
 
-/** @param {PluginRecord} rec @param {Sdk["DateTime"]} DT @returns {Record<string, any>} the plugin's fields by key; a field the record lacks has no entry */
-function readFields(rec, DT) {
+/** @param {PluginRecord} rec @param {Sdk["DateTime"]} DT @param {Task} [base] the main line's link: its instants name the repeated hour (thymer-todo-2hs)
+ * @returns {Record<string, any>} the plugin's fields by key; a field the record lacks has no entry */
+function readFields(rec, DT, base) {
   const props = new Map(rec.getAllProperties().map((p) => [p.guid, p]));
   /** @type {Record<string, any>} */ const out = {};
   for (const k of FIELD_KEYS) {
@@ -459,7 +466,7 @@ function readFields(rec, DT) {
     else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
     else {
       const dt = p.datetime();
-      out[k] = dt ? normalize({ due: dateOf(dt) }).due : null;
+      out[k] = dt ? normalize({ due: dateOf(dt, base?.[/** @type {"due" | "start"} */ (k)]) }).due : null;
     }
   }
   return out;
@@ -514,7 +521,7 @@ function combine(task, fields, mark, own) {
  * @param {Task} task @param {PluginLineItem} line @param {PluginRecord} rec @param {Sdk["DateTime"]} DT
  */
 const combined = (task, line, rec, DT) => {
-  const fields = readFields(rec, DT);
+  const fields = readFields(rec, DT, readMeta(line.props?.[META_KEY])?.base);
   const own = ownFields(line, rec);
   const t = combine(task, fields, markOf(line, rec), own);
   return own && task.assignees !== undefined && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
@@ -732,10 +739,11 @@ export function createTaskStore(sdk) {
     const line = mainOf(lines);
     if (!line || (guid !== undefined && line.guid !== guid)) return;
     // From here: compare and start every setter in one synchronous run, as `update`.
-    const read = readLine(sdk, line, []).task;
     const now = meta ?? readMeta(line.props?.[META_KEY]);
+    const base = now?.base; // the link the line is about to get names the repeated hour (thymer-todo-2hs)
+    const read = readLine(sdk, line, [], base).task;
     const mark = anew ? null : markOf(line, rec);
-    const fields = readFields(rec, sdk.DateTime);
+    const fields = readFields(rec, sdk.DateTime, base);
     if (!Object.keys(fields).length) return;
     const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
     const own = !anew && ownFields(line, rec);
@@ -762,13 +770,13 @@ export function createTaskStore(sdk) {
     if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
     ok("setMeta", await Promise.all(jobs));
     // The stamp last: a failed line write leaves the field edit to be seen again.
-    const held = /** @type {Record<string, any>} */ (readFields(rec, sdk.DateTime));
+    const held = /** @type {Record<string, any>} */ (readFields(rec, sdk.DateTime, base));
     // A write that did not take: the stamp holds the value meant, and beside it what the field still holds, so that one
     // is no edit, another one is, and the next `setMeta`, under the lease, tries again (thymer-todo-2wn).
     const failed = tried.filter((k) => !same(held[k], to[k]));
     // The stamp's dates are what the line reads as: a start the line cannot state, or drop, stays an edit in its field.
     // So is the priority: the link's, and absent while the link has none.
-    const after = readLine(sdk, /** @type {PluginLineItem} */ (/** @type {unknown} */ ({ segments, getTaskStatus: () => null })), []).task;
+    const after = readLine(sdk, /** @type {PluginLineItem} */ (/** @type {unknown} */ ({ segments, getTaskStatus: () => null })), [], base).task;
     const shown = asFields(/** @type {Task} */ (untitled(after, now, line.props?.[META_KEY]) ?? after));
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),

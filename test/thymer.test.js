@@ -1265,6 +1265,28 @@ describe("Thymer adapter under the engine", () => {
     assert.ok(w.t.reads.getLineItems <= 250, `getLineItems ${w.t.reads.getLineItems}`);
   });
 
+  it("2hs: a due time in the hour repeated when daylight saving time ends reads back as its link's instant", async () => {
+    const tz = process.env.TZ;
+    process.env.TZ = "Europe/Berlin"; // 2026-10-25: 03:00 CEST goes back to 02:00 CET
+    try {
+      const w = await world();
+      const at = (/** @type {string} */ due) => {
+        const meta = JSON.stringify({ v: 2, vikunjaId: 1, base: task({ title: "T", due }) });
+        // both passes of the hour show 02:30 on the wall clock
+        const g = w.t.addLine(w.target, { segments: [tx("T "), seg("datetime", FakeDateTime.dateAndTime(2026, 9, 25, 2, 30, 0).value())], props: { [META]: meta } });
+        return async () => (await w.store.list(w.pair)).find((l) => l.guid === g)?.task.due;
+      };
+      const second = at("2026-10-25T01:30:00Z");
+      const first = at("2026-10-25T00:30:00Z");
+      assert.deepEqual([await second(), await first()], ["2026-10-25T01:30:00Z", "2026-10-25T00:30:00Z"]);
+      const other = at("2026-10-24T12:00:00Z"); // a base of another time: the line's own reading, the first pass
+      assert.equal(await other(), "2026-10-25T00:30:00Z");
+    } finally {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    }
+  });
+
   it("6oa: an idle sync run scans the pair once: roles and lines come from one read", async () => {
     const w = await world();
     const e = engine(w);
@@ -3386,6 +3408,23 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.w.store.remove(a.guid, s.w.pair);
     assert.equal((await cur(s.w, child)).priority, undefined);
     assert.equal(s.w.t.values(a.rec).vs_priority, null);
+  });
+
+  it("2hs: a main task's due time in the repeated hour stays, in its line and its field, and the next run writes nothing", async () => {
+    const tz = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    try {
+      const s = await synced([{ title: "S", due: "2026-10-25T01:30:00Z" }]); // 02:30 CET, the second pass
+      const [a] = s.at;
+      assert.equal((await cur(s.w, a.guid)).due, "2026-10-25T01:30:00Z");
+      // the field reads as the same instant: its write took, so the stamp holds no pending value
+      assert.equal(JSON.parse(s.w.t.raw(a.guid).props["davdittrich.vikunja-sync.fields"]).pending, undefined);
+      await s.quiet();
+      assert.equal(s.remote(a.id).due, "2026-10-25T01:30:00Z");
+    } finally {
+      if (tz === undefined) delete process.env.TZ;
+      else process.env.TZ = tz;
+    }
   });
 
   it("n19: a main task with priority, assignees and fields, as listed, is still deleted; an edit in a field keeps it", async () => {

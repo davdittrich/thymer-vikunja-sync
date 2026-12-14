@@ -1722,16 +1722,19 @@ var plugins = (() => {
   var reservedKind = /* @__PURE__ */ __name((name) => RESERVED_KINDS.find((k) => name === `vikunja-${k}`) ?? null, "reservedKind");
   var foreign = /* @__PURE__ */ __name((name) => RESERVED_KINDS.some((k) => name.toLowerCase() === `thymer-${k}`), "foreign");
   var pad = /* @__PURE__ */ __name((n) => String(n).padStart(2, "0"), "pad");
-  function dateOf(dt) {
+  function dateOf(dt, base) {
     const p = dt.getParts();
     if (!p.year || p.month === void 0 || !p.day) return null;
     if (p.hours === void 0) return `${String(p.year).padStart(4, "0")}-${pad(p.month + 1)}-${pad(p.day)}`;
     const d = new Date(p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0);
-    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    if (Number.isNaN(d.getTime())) return null;
+    const b = base?.includes("T") ? new Date(base) : null;
+    const shows = b && [b.getFullYear(), b.getMonth(), b.getDate(), b.getHours(), b.getMinutes(), b.getSeconds()].every((v, i) => v === [p.year, p.month, p.day, p.hours, p.minutes ?? 0, p.seconds ?? 0][i]);
+    return shows ? b.toISOString() : d.toISOString();
   }
   __name(dateOf, "dateOf");
   var dateAt = /* @__PURE__ */ __name((segs, DT) => segs.findIndex((s) => s.type === "datetime" && new DT(s.text).getParts().year), "dateAt");
-  function readLine(sdk, line, notes) {
+  function readLine(sdk, line, notes, base = readMeta(line.props?.[META_KEY])?.base) {
     const segments = (
       /** @type {Seg[]} */
       line.segments
@@ -1751,8 +1754,8 @@ var plugins = (() => {
     if (when) {
       const dt = new sdk.DateTime(when.text);
       const end = dt.getRangeEnd();
-      if (end) start = dateOf(dt);
-      due = dateOf(end ?? dt);
+      if (end) start = dateOf(dt, base?.start);
+      due = dateOf(end ?? dt, base?.due);
     }
     const status = line.getTaskStatus();
     const task = normalize({
@@ -1987,7 +1990,7 @@ var plugins = (() => {
   var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === void 0 ? void 0 : String(t.priority), assignees: t.assignees }), "asFields");
   var priorityOf = /* @__PURE__ */ __name((v) => typeof v === "string" && /^[0-5]$/.test(v) ? Number(v) : void 0, "priorityOf");
   var userStatus = /* @__PURE__ */ __name((status) => typeof status === "string" && status !== "open" && status !== "done", "userStatus");
-  function readFields(rec, DT) {
+  function readFields(rec, DT, base) {
     const props = new Map(rec.getAllProperties().map((p) => [p.guid, p]));
     const out = {};
     for (const k of FIELD_KEYS) {
@@ -1998,7 +2001,10 @@ var plugins = (() => {
       else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
       else {
         const dt = p.datetime();
-        out[k] = dt ? normalize({ due: dateOf(dt) }).due : null;
+        out[k] = dt ? normalize({ due: dateOf(dt, base?.[
+          /** @type {"due" | "start"} */
+          k
+        ]) }).due : null;
       }
     }
     return out;
@@ -2040,7 +2046,7 @@ var plugins = (() => {
   }
   __name(combine, "combine");
   var combined = /* @__PURE__ */ __name((task, line, rec, DT) => {
-    const fields = readFields(rec, DT);
+    const fields = readFields(rec, DT, readMeta(line.props?.[META_KEY])?.base);
     const own = ownFields(line, rec);
     const t = combine(task, fields, markOf(line, rec), own);
     return own && task.assignees !== void 0 && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
@@ -2232,10 +2238,11 @@ var plugins = (() => {
       const lines = await rec.getLineItems(false);
       const line = mainOf(lines);
       if (!line || guid !== void 0 && line.guid !== guid) return;
-      const read = readLine(sdk, line, []).task;
       const now = meta ?? readMeta(line.props?.[META_KEY]);
+      const base = now?.base;
+      const read = readLine(sdk, line, [], base).task;
       const mark = anew ? null : markOf(line, rec);
-      const fields = readFields(rec, sdk.DateTime);
+      const fields = readFields(rec, sdk.DateTime, base);
       if (!Object.keys(fields).length) return;
       const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
       const own = !anew && ownFields(line, rec);
@@ -2270,7 +2277,7 @@ var plugins = (() => {
       ok("setMeta", await Promise.all(jobs));
       const held = (
         /** @type {Record<string, any>} */
-        readFields(rec, sdk.DateTime)
+        readFields(rec, sdk.DateTime, base)
       );
       const failed = tried.filter((k) => !same(held[k], to[k]));
       const after = readLine(
@@ -2278,7 +2285,8 @@ var plugins = (() => {
         /** @type {PluginLineItem} */
         /** @type {unknown} */
         { segments, getTaskStatus: /* @__PURE__ */ __name(() => null, "getTaskStatus") },
-        []
+        [],
+        base
       ).task;
       const shown2 = asFields(
         /** @type {Task} */
