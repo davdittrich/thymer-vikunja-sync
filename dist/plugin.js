@@ -481,6 +481,7 @@ var plugins = (() => {
       const loc = await store.locate(pair, guid);
       const since = loc === "gone" && settling && !rebuild ? cache.missing.get(guid) ?? deps.now() : null;
       if (since !== null) cache.missing.set(guid, since);
+      else cache.missing.delete(guid);
       if (loc === "in-scope" || since !== null && deps.now() - since < ORPHAN_GRACE_MS) j.skipped++;
       else if (rebuild && loc === "gone") {
         j.newRemote.push(r);
@@ -634,6 +635,7 @@ var plugins = (() => {
       if (server === null) await store.setServer(pair, deps.config.baseUrl);
     }, "setup");
     const local = await store.list(pair);
+    for (const l of local) cache.missing.delete(l.guid);
     if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
       rep.halted = "config";
       rep.reason = "meta version is newer than this plugin";
@@ -1371,7 +1373,7 @@ var plugins = (() => {
     for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
     for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g);
-    for (const g of [...localByGuid.keys(), ...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g);
+    for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g);
     const linked = new Set(cache.knownLinks.values());
     for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
     for (const k of cache.oversize) if (k.startsWith("v:") && !linked.has(Number(k.split(":")[1]))) cache.oversize.delete(k);

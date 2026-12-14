@@ -682,6 +682,7 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     // settles, a line counts as gone once this load has found it missing for the grace time (thymer-todo-d9e).
     const since = loc === "gone" && settling && !rebuild ? (cache.missing.get(guid) ?? deps.now()) : null;
     if (since !== null) cache.missing.set(guid, since);
+    else cache.missing.delete(guid); // seen by `locate`: a later miss waits anew
     if (loc === "in-scope" || (since !== null && deps.now() - since < ORPHAN_GRACE_MS)) j.skipped++;
     else if (rebuild && loc === "gone") {
       // the target record was deleted and made again: damage, not a deletion; the task gets a new line (bj6.99)
@@ -844,6 +845,8 @@ async function run(pair, deps, opts, rep) {
 
   // 1. List both sides. A failed read ends the run: no decision rests on partial data.
   const local = await store.list(pair);
+  // a line seen again is not missing, whether or not this run gets further (thymer-todo-d9e)
+  for (const l of local) cache.missing.delete(l.guid);
   if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
     rep.halted = "config";
     rep.reason = "meta version is newer than this plugin";
@@ -1606,7 +1609,7 @@ async function run(pair, deps, opts, rep) {
   for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
   for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
   for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g); // a record only for a link (bj6.223)
-  for (const g of [...localByGuid.keys(), ...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g); // found again, or judged
+  for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g); // judged
   // so are the attachments seen or found too big of a task (thymer-todo-5ce): `vid:id` and `v:vid:id`
   const linked = new Set(cache.knownLinks.values());
   for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
