@@ -946,8 +946,9 @@ async function run(pair, deps, opts, rep) {
    * @param {string} guid @param {keyof Task} f @param {Task} Lv @param {Task} Rv @returns {"local" | "remote" | null} */
   const sideOf = (guid, f, Lv, Rv) => {
     if (pair.prefer !== "none") return pair.prefer === "thymer" ? "local" : "remote";
-    const row = rowsOf.get(guid)?.get(f);
-    return row && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote") ? row.picked : null;
+    // any current row's pick: another device's unpicked row of the field may be read later (thymer-todo-ued)
+    for (const row of conflictRows) if (row.entry.guid === guid && row.entry.field === f && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
+    return null;
   };
   // The merge can join Thymer's parent edit of one task with Vikunja's of another into a cycle that neither side
   // held (bj6.48), and so can a resolved parent conflict (bj6.202): check the parents each side holds after this run
@@ -1191,7 +1192,9 @@ async function run(pair, deps, opts, rep) {
   }
 
   // Restores: ticked tombstones, parents first.
-  const ticked = tombRows.filter((row) => row.picked === true);
+  /** Two devices can each have logged one loss: one restore, and it drops every row of it (thymer-todo-zpe). @param {LogRow} row */
+  const loss = (row) => `${row.entry.guid}:${/** @type {TombstoneEntry} */ (row.entry).vikunjaId}`;
+  const ticked = [...new Map(tombRows.filter((row) => row.picked === true).map((row) => [loss(row), row])).values()];
   const tickedByVid = new Map(ticked.map((row) => [/** @type {TombstoneEntry} */ (row.entry).vikunjaId, row]));
   const tickedByGuid = new Map(ticked.map((row) => [/** @type {TombstoneEntry} */ (row.entry).guid, row]));
   /** A restore follows the restore of its parent: by the line's parent when the line survives (Vikunja side), else by
@@ -1219,7 +1222,7 @@ async function run(pair, deps, opts, rep) {
       const pg = t.parent === null ? null : (idToGuid.get(t.parent) ?? restoredAs.get(t.parent) ?? null);
       return { pg, t: { ...t, parent: pg === null ? null : (guidToId.get(pg) ?? null) } };
     };
-    const drop = () => store.dropLog(pair, "tombstone", [row.id]);
+    const drop = () => store.dropLog(pair, "tombstone", tombRows.filter((x) => loss(x) === loss(row)).map((x) => x.id));
     /** Both sides are gone: a fresh line from the survivor, marked with this tombstone, then its task. A retry finds the
      * marked line, so a create that applied but threw, or a failed drop, never makes a second line (bj6.141, bj6.186). */
     const recreate = async () => {

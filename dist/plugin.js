@@ -735,8 +735,8 @@ var plugins = (() => {
     const current = /* @__PURE__ */ __name((row, f, Lv, Rv) => same(logged(f, row.entry.local), Lv[f]) && same(logged(f, row.entry.remote), Rv[f]), "current");
     const sideOf = /* @__PURE__ */ __name((guid, f, Lv, Rv) => {
       if (pair.prefer !== "none") return pair.prefer === "thymer" ? "local" : "remote";
-      const row = rowsOf.get(guid)?.get(f);
-      return row && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote") ? row.picked : null;
+      for (const row of conflictRows) if (row.entry.guid === guid && row.entry.field === f && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
+      return null;
     }, "sideOf");
     const localAfter = new Map(newRemote.map((r) => [r.id, rpar(r)]));
     const remoteAfter = new Map(localAfter);
@@ -960,7 +960,9 @@ var plugins = (() => {
         }
       });
     }
-    const ticked = tombRows.filter((row) => row.picked === true);
+    const loss = /* @__PURE__ */ __name((row) => `${row.entry.guid}:${/** @type {TombstoneEntry} */
+    row.entry.vikunjaId}`, "loss");
+    const ticked = [...new Map(tombRows.filter((row) => row.picked === true).map((row) => [loss(row), row])).values()];
     const tickedByVid = new Map(ticked.map((row) => [
       /** @type {TombstoneEntry} */
       row.entry.vikunjaId,
@@ -994,7 +996,7 @@ var plugins = (() => {
         const pg = t.parent === null ? null : idToGuid.get(t.parent) ?? restoredAs.get(t.parent) ?? null;
         return { pg, t: { ...t, parent: pg === null ? null : guidToId.get(pg) ?? null } };
       }, "nest");
-      const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", [row.id]), "drop");
+      const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", tombRows.filter((x) => loss(x) === loss(row)).map((x) => x.id)), "drop");
       const recreate = /* @__PURE__ */ __name(async () => {
         const { pg, t } = nest(sv);
         const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id, ...t.start === null ? {} : { start: t.start }, ...t.priority === void 0 ? {} : { priority: t.priority } }, pg, e.recordGuid);

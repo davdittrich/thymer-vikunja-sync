@@ -401,6 +401,36 @@ describe("engine", () => {
     });
   }
 
+  it("thymer-todo-zpe: two devices' tombstones of one task restore it once", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const p = link(w, { title: "P" });
+    await run(w);
+    w.remote.deleteTask(p.id);
+    await run(w);
+    const [row] = await w.store.readLog(w.pair, "tombstone");
+    assert.ok(row);
+    await w.store.log(w.pair, "tombstone", row.entry); // the other device's record
+    w.store.tick(w.pair, "tombstone", true);
+    eq((await run(w)).counts.restored, 1);
+    await settle(w);
+    deep([w.store.tasks(w.pair).filter((l) => l.task.title === "P").length, (await w.store.readLog(w.pair, "tombstone")).length], [1, 0]);
+  });
+
+  it("thymer-todo-ued: a picked conflict row wins over another device's unpicked one", async () => {
+    const w = await world();
+    const a = link(w, { title: "T" });
+    await run(w);
+    w.store.edit(a.guid, { title: "Mine" });
+    w.remote.edit(a.id, { title: "Theirs" });
+    await run(w);
+    const [row] = await w.store.readLog(w.pair, "conflict");
+    assert.ok(row);
+    w.store.tick(w.pair, "conflict", "local");
+    await w.store.log(w.pair, "conflict", row.entry); // the other device's record, unpicked, read after
+    await run(w);
+    eq(w.remote.row(a.id)?.task.title, "Mine");
+  });
+
   it("G3: child task lines move up; a restored parent does not take them back", async () => {
     const w = await world({ pair: { deleteMode: "delete" } });
     const p = link(w, { title: "P" });
