@@ -859,6 +859,216 @@ export async function sync(pair, deps, opts) {
   return rep;
 }
 
+/**
+ * The attachment steps of a run, after every task write (design: Attachments; moved out of run, thymer-todo-l9n).
+ * @param {{ pair: Pair, deps: Deps, rep: Report, j: Join, newLocal: Array<{ l: LocalTask, copy: boolean }>, newRemote: RemoteTask[],
+ *   guidToId: Map<string, number>, idToGuid: Map<number, string> }} o @returns {Promise<Step[]>}
+ */
+async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid }) {
+  const { store, remote, cache } = deps;
+  const counts = rep.counts;
+  /** @type {Step[]} */ const steps = [];
+  let refused = false; // a token without attachment rights: no more attachment calls this run
+  /** @param {string} key @param {string} text */
+  const warn = (key, text) => {
+    if (cache.told.has(key)) return;
+    cache.told.add(key);
+    (rep.warnings ??= []).push(text);
+  };
+  /** @param {string} name */
+  const tooBig = (name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`);
+  /** One attachment call: a refused token, a file or task that is gone and a body the server finds too large skip
+   * it; any other failure ends the run like every remote error. @template T @param {() => Promise<T>} call */
+  const transfer = async (call) => {
+    if (refused) return SKIPPED;
+    try {
+      return await call();
+    } catch (e) {
+      if (!isTyped(e)) throw e;
+      if (e.class === "auth") {
+        refused = true;
+        warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
+      } else if (/** @type {RemoteError} */ (e).status === 413) warn("413", "Attachments: the server or a proxy refused a file as too large.");
+      else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
+      else if (e.class !== "missing") throw e;
+      return SKIPPED;
+    }
+  };
+  /**
+   * @param {string} title @param {LocalTask | undefined} l the line as listed @param {number | undefined} listed its task's ID, undefined for a new one
+   * @param {Attachment[]} attachments @param {() => { guid: string | undefined, vid: number | undefined }} at the line and task when the step runs
+   */
+  const files = async (title, l, listed, attachments, at) => {
+    const known = knownOf(l, listed);
+    /** Each file and attachment is read once for the task, whatever the number of same-named candidates (thymer-todo-hrm). @type {Map<string, Promise<string | null>>} */
+    const sums = new Map();
+    /** @param {string} k @param {() => Promise<ArrayBuffer | null | undefined>} read */
+    const sum = (k, read) => sums.get(k) ?? sums.set(k, read().then((b) => (b instanceof ArrayBuffer ? digest(b) : null))).get(k);
+    /** The line holds the attachment's bytes. @param {number} vid @param {LocalFile} f @param {Attachment} a */
+    const alike = async (vid, f, a) => {
+      const mine = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
+      if (mine === null) return false;
+      return mine === (await sum(`v:${vid}:${a.id}`, async () => {
+        const b = await transfer(() => remote.download(vid, a.id));
+        return b instanceof ArrayBuffer ? b : null;
+      }));
+    };
+    const match = (/** @type {LocalFile} */ f, /** @type {Attachment} */ a) => alike(/** @type {number} */ (listed), f, a);
+    const key = (/** @type {number | undefined} */ vid, /** @type {number} */ id) => `${vid}:${id}`;
+    const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
+    const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
+    for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
+    // a file found too big when it was moved counts as big, whatever size is stated (thymer-todo-dow)
+    const over = (/** @type {string} */ k) => cache.oversize.has(k);
+    const mine = (l?.files ?? []).map((f) => (over(`t:${f.blob}`) ? { ...f, size: Infinity } : f));
+    const theirs = attachments.map((a) => (over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a));
+    const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
+    p.big.forEach(tooBig);
+    /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
+    const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
+    const writes = [
+      ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
+      ...p.upload.map((f) => write("create", "vikunja", f.guid, f.name)),
+      ...p.add.map((a) => write("create", "thymer", a.id, a.name)),
+      ...p.detach.map((a) => write("delete", "vikunja", a.id, a.name)),
+      ...p.drop.map((f) => write("delete", "thymer", f.guid, f.name)),
+    ];
+    const sorted = (/** @type {Set<number>} */ ids) => [...ids].sort((a, b) => a - b);
+    if (!writes.length) {
+      if (same(sorted(known), sorted(p.keep))) return;
+      writes.push({ op: "link", side: "thymer", ref: l?.guid ?? "", title });
+    }
+    steps.push({
+      stage: 90,
+      writes,
+      async run(renew) {
+        const { guid, vid } = at();
+        if (guid === undefined || vid === undefined) return; // no task or no line this run
+        // Read again under the lease: another device may have moved these files since this run read them (thymer-todo-zr8).
+        const read = await store.files(pair, guid);
+        if (!read) {
+          counts.stale++;
+          return;
+        }
+        const lines = new Map(read.files.map((f) => [f.guid, f]));
+        const ids = new Set(read.files.map((f) => f.id));
+        const stored = knownOf(read, vid);
+        /** false counts a write left out: what it was planned on changed. @param {boolean} ok */
+        const still = (ok) => {
+          if (!ok) counts.stale++;
+          return ok;
+        };
+        /** The line holds the file and stamp the plan read. @param {LocalFile} f */
+        const asRead = (f) => lines.get(f.guid)?.id === f.id && lines.get(f.guid)?.blob === f.blob;
+        // an attachment a file replaced stays until that file is up (thymer-todo-5w8)
+        const waits = new Set(p.upload.flatMap((f) => (f.was === undefined ? [] : [f.was])));
+        /** @type {unknown} */ let lost = null;
+        const held = async () => {
+          try {
+            await renew();
+            return true;
+          } catch (e) {
+            lost = e; // the store turns a throw into a StoreError: the step rethrows it after the call
+            return false;
+          }
+        };
+        // the plan's changes laid over the set stored now: IDs another device added since stay (thymer-todo-57b)
+        const next = new Set([...[...stored].filter((id) => p.keep.has(id) || !known.has(id)), ...[...p.keep].filter((id) => !known.has(id))]);
+        /** A line holds attachment `id` now. @param {number} id */
+        const saw = (id) => {
+          next.add(id);
+          cache.seen.add(key(vid, id));
+        };
+        /** @param {"done" | "stale"} res */
+        const done = (res) => {
+          if (res === "stale") counts.stale++;
+          return res === "done";
+        };
+        /** A stamp asks the lease first: the upload before it may have outlasted it (thymer-todo-wie). @param {LocalFile} f @param {number} id */
+        const stamp = async (f, id) => {
+          await renew();
+          return done(await store.stampFile(pair, f.guid, id, /** @type {string} */ (f.blob)));
+        };
+        for (const c of p.claim) if (still(asRead(c.file)) && (await stamp(c.file, c.id))) saw(c.id);
+        // Attachments that came since the plan: one may be a line's file, uploaded by a device that lost the lease before
+        // its stamp. Claimed, not uploaded again (thymer-todo-wie).
+        const planned = new Set(attachments.map((a) => a.id));
+        const came = p.upload.length ? await transfer(() => remote.get(vid)) : SKIPPED;
+        const late = came === SKIPPED ? [] : (came.attachments ?? []).filter((a) => !planned.has(a.id));
+        for (const f of p.upload) {
+          if (!still(asRead(f))) continue;
+          let claimed = null;
+          for (const a of late) {
+            if (ids.has(a.id) || a.name !== f.name || a.size !== f.size || !(await alike(vid, f, a))) continue;
+            claimed = a.id;
+            break;
+          }
+          if (claimed !== null) {
+            ids.add(claimed);
+            if (f.was !== undefined) waits.delete(f.was);
+            if (await stamp(f, claimed)) saw(claimed);
+            continue;
+          }
+          const data = refused ? null : await store.readFile(f.guid);
+          if (!data) continue;
+          if (data.data.byteLength > MAX_FILE_BYTES) {
+            tooBig(data.name); // the size Thymer states is a client's hint
+            cache.oversize.add(`t:${data.blob}`);
+            continue;
+          }
+          const id = await transfer(() => remote.attach(vid, data, pair.projectId));
+          if (id === "stale") counts.stale++;
+          if (id === SKIPPED || id === "stale") continue;
+          if (id === null) {
+            warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
+            continue;
+          }
+          counts.attached++;
+          if (f.was !== undefined) waits.delete(f.was);
+          if (await stamp({ ...f, blob: data.blob }, id)) saw(id);
+        }
+        for (const a of p.add) {
+          if (!still(!ids.has(a.id))) continue; // a line holds it now
+          const data = await transfer(() => remote.download(vid, a.id, pair.projectId));
+          if (data === "stale") counts.stale++; // moved to another project since the plan
+          if (data === SKIPPED || data === "stale") continue;
+          if (data === null) {
+            tooBig(a.name); // the size the task row states is no limit on the body
+            cache.oversize.add(`v:${vid}:${a.id}`);
+            continue;
+          }
+          const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held);
+          if (lost) throw lost;
+          if (!done(res)) continue;
+          saw(a.id);
+          counts.attached++;
+        }
+        for (const a of p.detach) {
+          if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
+          const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
+          if (res === SKIPPED || !done(res)) continue;
+          next.delete(a.id);
+          counts.detached++;
+        }
+        /** @type {Set<number | null>} */ const left = new Set();
+        for (const f of p.drop) {
+          await renew(); // the call before may have outlasted the lease (thymer-todo-hlx)
+          if (done(await store.removeFile(pair, f.guid, /** @type {number} */ (f.id), guid))) counts.detached++;
+          else left.add(f.id);
+        }
+        for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));
+        if (same(sorted(stored), sorted(next))) return;
+        await renew();
+        await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
+      },
+    });
+  };
+  for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+  for (const { l } of newLocal) if (l.files) await files(l.task.title, l, undefined, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
+  for (const r of newRemote) await files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+  return steps;
+}
+
 /** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
 async function run(pair, deps, opts, rep) {
   const { store, remote, cache } = deps;
@@ -1449,204 +1659,7 @@ async function run(pair, deps, opts, rep) {
   }
 
   // Attachments, after every task write (design: Attachments).
-  let refused = false; // a token without attachment rights: no more attachment calls this run
-  /** @param {string} key @param {string} text */
-  const warn = (key, text) => {
-    if (cache.told.has(key)) return;
-    cache.told.add(key);
-    (rep.warnings ??= []).push(text);
-  };
-  /** @param {string} name */
-  const tooBig = (name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`);
-  /** One attachment call: a refused token, a file or task that is gone and a body the server finds too large skip
-   * it; any other failure ends the run like every remote error. @template T @param {() => Promise<T>} call */
-  const transfer = async (call) => {
-    if (refused) return SKIPPED;
-    try {
-      return await call();
-    } catch (e) {
-      if (!isTyped(e)) throw e;
-      if (e.class === "auth") {
-        refused = true;
-        warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
-      } else if (/** @type {RemoteError} */ (e).status === 413) warn("413", "Attachments: the server or a proxy refused a file as too large.");
-      else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
-      else if (e.class !== "missing") throw e;
-      return SKIPPED;
-    }
-  };
-  /**
-   * @param {string} title @param {LocalTask | undefined} l the line as listed @param {number | undefined} listed its task's ID, undefined for a new one
-   * @param {Attachment[]} attachments @param {() => { guid: string | undefined, vid: number | undefined }} at the line and task when the step runs
-   */
-  const files = async (title, l, listed, attachments, at) => {
-    const known = knownOf(l, listed);
-    /** Each file and attachment is read once for the task, whatever the number of same-named candidates (thymer-todo-hrm). @type {Map<string, Promise<string | null>>} */
-    const sums = new Map();
-    /** @param {string} k @param {() => Promise<ArrayBuffer | null | undefined>} read */
-    const sum = (k, read) => sums.get(k) ?? sums.set(k, read().then((b) => (b instanceof ArrayBuffer ? digest(b) : null))).get(k);
-    /** The line holds the attachment's bytes. @param {number} vid @param {LocalFile} f @param {Attachment} a */
-    const alike = async (vid, f, a) => {
-      const mine = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
-      if (mine === null) return false;
-      return mine === (await sum(`v:${vid}:${a.id}`, async () => {
-        const b = await transfer(() => remote.download(vid, a.id));
-        return b instanceof ArrayBuffer ? b : null;
-      }));
-    };
-    const match = (/** @type {LocalFile} */ f, /** @type {Attachment} */ a) => alike(/** @type {number} */ (listed), f, a);
-    const key = (/** @type {number | undefined} */ vid, /** @type {number} */ id) => `${vid}:${id}`;
-    const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
-    const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
-    for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
-    // a file found too big when it was moved counts as big, whatever size is stated (thymer-todo-dow)
-    const over = (/** @type {string} */ k) => cache.oversize.has(k);
-    const mine = (l?.files ?? []).map((f) => (over(`t:${f.blob}`) ? { ...f, size: Infinity } : f));
-    const theirs = attachments.map((a) => (over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a));
-    const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
-    p.big.forEach(tooBig);
-    /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
-    const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
-    const writes = [
-      ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
-      ...p.upload.map((f) => write("create", "vikunja", f.guid, f.name)),
-      ...p.add.map((a) => write("create", "thymer", a.id, a.name)),
-      ...p.detach.map((a) => write("delete", "vikunja", a.id, a.name)),
-      ...p.drop.map((f) => write("delete", "thymer", f.guid, f.name)),
-    ];
-    const sorted = (/** @type {Set<number>} */ ids) => [...ids].sort((a, b) => a - b);
-    if (!writes.length) {
-      if (same(sorted(known), sorted(p.keep))) return;
-      writes.push({ op: "link", side: "thymer", ref: l?.guid ?? "", title });
-    }
-    steps.push({
-      stage: 90,
-      writes,
-      async run(renew) {
-        const { guid, vid } = at();
-        if (guid === undefined || vid === undefined) return; // no task or no line this run
-        // Read again under the lease: another device may have moved these files since this run read them (thymer-todo-zr8).
-        const read = await store.files(pair, guid);
-        if (!read) {
-          counts.stale++;
-          return;
-        }
-        const lines = new Map(read.files.map((f) => [f.guid, f]));
-        const ids = new Set(read.files.map((f) => f.id));
-        const stored = knownOf(read, vid);
-        /** false counts a write left out: what it was planned on changed. @param {boolean} ok */
-        const still = (ok) => {
-          if (!ok) counts.stale++;
-          return ok;
-        };
-        /** The line holds the file and stamp the plan read. @param {LocalFile} f */
-        const asRead = (f) => lines.get(f.guid)?.id === f.id && lines.get(f.guid)?.blob === f.blob;
-        // an attachment a file replaced stays until that file is up (thymer-todo-5w8)
-        const waits = new Set(p.upload.flatMap((f) => (f.was === undefined ? [] : [f.was])));
-        /** @type {unknown} */ let lost = null;
-        const held = async () => {
-          try {
-            await renew();
-            return true;
-          } catch (e) {
-            lost = e; // the store turns a throw into a StoreError: the step rethrows it after the call
-            return false;
-          }
-        };
-        // the plan's changes laid over the set stored now: IDs another device added since stay (thymer-todo-57b)
-        const next = new Set([...[...stored].filter((id) => p.keep.has(id) || !known.has(id)), ...[...p.keep].filter((id) => !known.has(id))]);
-        /** A line holds attachment `id` now. @param {number} id */
-        const saw = (id) => {
-          next.add(id);
-          cache.seen.add(key(vid, id));
-        };
-        /** @param {"done" | "stale"} res */
-        const done = (res) => {
-          if (res === "stale") counts.stale++;
-          return res === "done";
-        };
-        /** A stamp asks the lease first: the upload before it may have outlasted it (thymer-todo-wie). @param {LocalFile} f @param {number} id */
-        const stamp = async (f, id) => {
-          await renew();
-          return done(await store.stampFile(pair, f.guid, id, /** @type {string} */ (f.blob)));
-        };
-        for (const c of p.claim) if (still(asRead(c.file)) && (await stamp(c.file, c.id))) saw(c.id);
-        // Attachments that came since the plan: one may be a line's file, uploaded by a device that lost the lease before
-        // its stamp. Claimed, not uploaded again (thymer-todo-wie).
-        const planned = new Set(attachments.map((a) => a.id));
-        const came = p.upload.length ? await transfer(() => remote.get(vid)) : SKIPPED;
-        const late = came === SKIPPED ? [] : (came.attachments ?? []).filter((a) => !planned.has(a.id));
-        for (const f of p.upload) {
-          if (!still(asRead(f))) continue;
-          let claimed = null;
-          for (const a of late) {
-            if (ids.has(a.id) || a.name !== f.name || a.size !== f.size || !(await alike(vid, f, a))) continue;
-            claimed = a.id;
-            break;
-          }
-          if (claimed !== null) {
-            ids.add(claimed);
-            if (f.was !== undefined) waits.delete(f.was);
-            if (await stamp(f, claimed)) saw(claimed);
-            continue;
-          }
-          const data = refused ? null : await store.readFile(f.guid);
-          if (!data) continue;
-          if (data.data.byteLength > MAX_FILE_BYTES) {
-            tooBig(data.name); // the size Thymer states is a client's hint
-            cache.oversize.add(`t:${data.blob}`);
-            continue;
-          }
-          const id = await transfer(() => remote.attach(vid, data, pair.projectId));
-          if (id === "stale") counts.stale++;
-          if (id === SKIPPED || id === "stale") continue;
-          if (id === null) {
-            warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
-            continue;
-          }
-          counts.attached++;
-          if (f.was !== undefined) waits.delete(f.was);
-          if (await stamp({ ...f, blob: data.blob }, id)) saw(id);
-        }
-        for (const a of p.add) {
-          if (!still(!ids.has(a.id))) continue; // a line holds it now
-          const data = await transfer(() => remote.download(vid, a.id, pair.projectId));
-          if (data === "stale") counts.stale++; // moved to another project since the plan
-          if (data === SKIPPED || data === "stale") continue;
-          if (data === null) {
-            tooBig(a.name); // the size the task row states is no limit on the body
-            cache.oversize.add(`v:${vid}:${a.id}`);
-            continue;
-          }
-          const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held);
-          if (lost) throw lost;
-          if (!done(res)) continue;
-          saw(a.id);
-          counts.attached++;
-        }
-        for (const a of p.detach) {
-          if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
-          const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
-          if (res === SKIPPED || !done(res)) continue;
-          next.delete(a.id);
-          counts.detached++;
-        }
-        /** @type {Set<number | null>} */ const left = new Set();
-        for (const f of p.drop) {
-          await renew(); // the call before may have outlasted the lease (thymer-todo-hlx)
-          if (done(await store.removeFile(pair, f.guid, /** @type {number} */ (f.id), guid))) counts.detached++;
-          else left.add(f.id);
-        }
-        for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));
-        if (same(sorted(stored), sorted(next))) return;
-        await renew();
-        await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
-      },
-    });
-  };
-  for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
-  for (const { l } of newLocal) if (l.files) await files(l.task.title, l, undefined, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
-  for (const r of newRemote) await files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+  steps.push(...(await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid })));
 
   steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
   const plan = steps.flatMap((s) => s.writes);

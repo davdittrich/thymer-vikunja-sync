@@ -641,6 +641,211 @@ var plugins = (() => {
     return rep;
   }
   __name(sync, "sync");
+  async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid }) {
+    const { store, remote, cache } = deps;
+    const counts = rep.counts;
+    const steps = [];
+    let refused = false;
+    const warn = /* @__PURE__ */ __name((key, text) => {
+      if (cache.told.has(key)) return;
+      cache.told.add(key);
+      (rep.warnings ??= []).push(text);
+    }, "warn");
+    const tooBig = /* @__PURE__ */ __name((name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`), "tooBig");
+    const transfer = /* @__PURE__ */ __name(async (call) => {
+      if (refused) return SKIPPED;
+      try {
+        return await call();
+      } catch (e) {
+        if (!isTyped(e)) throw e;
+        if (e.class === "auth") {
+          refused = true;
+          warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
+        } else if (
+          /** @type {RemoteError} */
+          e.status === 413
+        ) warn("413", "Attachments: the server or a proxy refused a file as too large.");
+        else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
+        else if (e.class !== "missing") throw e;
+        return SKIPPED;
+      }
+    }, "transfer");
+    const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
+      const known = knownOf(l, listed);
+      const sums = /* @__PURE__ */ new Map();
+      const sum = /* @__PURE__ */ __name((k, read) => sums.get(k) ?? sums.set(k, read().then((b) => b instanceof ArrayBuffer ? digest(b) : null)).get(k), "sum");
+      const alike = /* @__PURE__ */ __name(async (vid, f, a) => {
+        const mine2 = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
+        if (mine2 === null) return false;
+        return mine2 === await sum(`v:${vid}:${a.id}`, async () => {
+          const b = await transfer(() => remote.download(vid, a.id));
+          return b instanceof ArrayBuffer ? b : null;
+        });
+      }, "alike");
+      const match = /* @__PURE__ */ __name((f, a) => alike(
+        /** @type {number} */
+        listed,
+        f,
+        a
+      ), "match");
+      const key = /* @__PURE__ */ __name((vid, id) => `${vid}:${id}`, "key");
+      const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
+      const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
+      for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
+      const over = /* @__PURE__ */ __name((k) => cache.oversize.has(k), "over");
+      const mine = (l?.files ?? []).map((f) => over(`t:${f.blob}`) ? { ...f, size: Infinity } : f);
+      const theirs = attachments.map((a) => over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a);
+      const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
+      p.big.forEach(tooBig);
+      const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
+      const writes = [
+        ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
+        ...p.upload.map((f) => write("create", "vikunja", f.guid, f.name)),
+        ...p.add.map((a) => write("create", "thymer", a.id, a.name)),
+        ...p.detach.map((a) => write("delete", "vikunja", a.id, a.name)),
+        ...p.drop.map((f) => write("delete", "thymer", f.guid, f.name))
+      ];
+      const sorted = /* @__PURE__ */ __name((ids) => [...ids].sort((a, b) => a - b), "sorted");
+      if (!writes.length) {
+        if (same(sorted(known), sorted(p.keep))) return;
+        writes.push({ op: "link", side: "thymer", ref: l?.guid ?? "", title });
+      }
+      steps.push({
+        stage: 90,
+        writes,
+        async run(renew) {
+          const { guid, vid } = at();
+          if (guid === void 0 || vid === void 0) return;
+          const read = await store.files(pair, guid);
+          if (!read) {
+            counts.stale++;
+            return;
+          }
+          const lines = new Map(read.files.map((f) => [f.guid, f]));
+          const ids = new Set(read.files.map((f) => f.id));
+          const stored = knownOf(read, vid);
+          const still = /* @__PURE__ */ __name((ok2) => {
+            if (!ok2) counts.stale++;
+            return ok2;
+          }, "still");
+          const asRead = /* @__PURE__ */ __name((f) => lines.get(f.guid)?.id === f.id && lines.get(f.guid)?.blob === f.blob, "asRead");
+          const waits = new Set(p.upload.flatMap((f) => f.was === void 0 ? [] : [f.was]));
+          let lost = null;
+          const held = /* @__PURE__ */ __name(async () => {
+            try {
+              await renew();
+              return true;
+            } catch (e) {
+              lost = e;
+              return false;
+            }
+          }, "held");
+          const next = /* @__PURE__ */ new Set([...[...stored].filter((id) => p.keep.has(id) || !known.has(id)), ...[...p.keep].filter((id) => !known.has(id))]);
+          const saw = /* @__PURE__ */ __name((id) => {
+            next.add(id);
+            cache.seen.add(key(vid, id));
+          }, "saw");
+          const done = /* @__PURE__ */ __name((res) => {
+            if (res === "stale") counts.stale++;
+            return res === "done";
+          }, "done");
+          const stamp2 = /* @__PURE__ */ __name(async (f, id) => {
+            await renew();
+            return done(await store.stampFile(
+              pair,
+              f.guid,
+              id,
+              /** @type {string} */
+              f.blob
+            ));
+          }, "stamp");
+          for (const c of p.claim) if (still(asRead(c.file)) && await stamp2(c.file, c.id)) saw(c.id);
+          const planned = new Set(attachments.map((a) => a.id));
+          const came = p.upload.length ? await transfer(() => remote.get(vid)) : SKIPPED;
+          const late = came === SKIPPED ? [] : (came.attachments ?? []).filter((a) => !planned.has(a.id));
+          for (const f of p.upload) {
+            if (!still(asRead(f))) continue;
+            let claimed = null;
+            for (const a of late) {
+              if (ids.has(a.id) || a.name !== f.name || a.size !== f.size || !await alike(vid, f, a)) continue;
+              claimed = a.id;
+              break;
+            }
+            if (claimed !== null) {
+              ids.add(claimed);
+              if (f.was !== void 0) waits.delete(f.was);
+              if (await stamp2(f, claimed)) saw(claimed);
+              continue;
+            }
+            const data = refused ? null : await store.readFile(f.guid);
+            if (!data) continue;
+            if (data.data.byteLength > MAX_FILE_BYTES) {
+              tooBig(data.name);
+              cache.oversize.add(`t:${data.blob}`);
+              continue;
+            }
+            const id = await transfer(() => remote.attach(vid, data, pair.projectId));
+            if (id === "stale") counts.stale++;
+            if (id === SKIPPED || id === "stale") continue;
+            if (id === null) {
+              warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
+              continue;
+            }
+            counts.attached++;
+            if (f.was !== void 0) waits.delete(f.was);
+            if (await stamp2({ ...f, blob: data.blob }, id)) saw(id);
+          }
+          for (const a of p.add) {
+            if (!still(!ids.has(a.id))) continue;
+            const data = await transfer(() => remote.download(vid, a.id, pair.projectId));
+            if (data === "stale") counts.stale++;
+            if (data === SKIPPED || data === "stale") continue;
+            if (data === null) {
+              tooBig(a.name);
+              cache.oversize.add(`v:${vid}:${a.id}`);
+              continue;
+            }
+            const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held);
+            if (lost) throw lost;
+            if (!done(res)) continue;
+            saw(a.id);
+            counts.attached++;
+          }
+          for (const a of p.detach) {
+            if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
+            const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
+            if (res === SKIPPED || !done(res)) continue;
+            next.delete(a.id);
+            counts.detached++;
+          }
+          const left = /* @__PURE__ */ new Set();
+          for (const f of p.drop) {
+            await renew();
+            if (done(await store.removeFile(
+              pair,
+              f.guid,
+              /** @type {number} */
+              f.id,
+              guid
+            ))) counts.detached++;
+            else left.add(f.id);
+          }
+          for (const f of p.drop) if (!left.has(f.id)) next.delete(
+            /** @type {number} */
+            f.id
+          );
+          if (same(sorted(stored), sorted(next))) return;
+          await renew();
+          await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
+        }
+      });
+    }, "files");
+    for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+    for (const { l } of newLocal) if (l.files) await files(l.task.title, l, void 0, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
+    for (const r of newRemote) await files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+    return steps;
+  }
+  __name(attachmentSteps, "attachmentSteps");
   async function run(pair, deps, opts, rep) {
     const { store, remote, cache } = deps;
     const counts = rep.counts;
@@ -1202,204 +1407,7 @@ var plugins = (() => {
         }
       });
     }
-    let refused = false;
-    const warn = /* @__PURE__ */ __name((key, text) => {
-      if (cache.told.has(key)) return;
-      cache.told.add(key);
-      (rep.warnings ??= []).push(text);
-    }, "warn");
-    const tooBig = /* @__PURE__ */ __name((name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`), "tooBig");
-    const transfer = /* @__PURE__ */ __name(async (call) => {
-      if (refused) return SKIPPED;
-      try {
-        return await call();
-      } catch (e) {
-        if (!isTyped(e)) throw e;
-        if (e.class === "auth") {
-          refused = true;
-          warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
-        } else if (
-          /** @type {RemoteError} */
-          e.status === 413
-        ) warn("413", "Attachments: the server or a proxy refused a file as too large.");
-        else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
-        else if (e.class !== "missing") throw e;
-        return SKIPPED;
-      }
-    }, "transfer");
-    const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
-      const known = knownOf(l, listed);
-      const sums = /* @__PURE__ */ new Map();
-      const sum = /* @__PURE__ */ __name((k, read) => sums.get(k) ?? sums.set(k, read().then((b) => b instanceof ArrayBuffer ? digest(b) : null)).get(k), "sum");
-      const alike = /* @__PURE__ */ __name(async (vid, f, a) => {
-        const mine2 = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
-        if (mine2 === null) return false;
-        return mine2 === await sum(`v:${vid}:${a.id}`, async () => {
-          const b = await transfer(() => remote.download(vid, a.id));
-          return b instanceof ArrayBuffer ? b : null;
-        });
-      }, "alike");
-      const match = /* @__PURE__ */ __name((f, a) => alike(
-        /** @type {number} */
-        listed,
-        f,
-        a
-      ), "match");
-      const key = /* @__PURE__ */ __name((vid, id) => `${vid}:${id}`, "key");
-      const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
-      const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
-      for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
-      const over = /* @__PURE__ */ __name((k) => cache.oversize.has(k), "over");
-      const mine = (l?.files ?? []).map((f) => over(`t:${f.blob}`) ? { ...f, size: Infinity } : f);
-      const theirs = attachments.map((a) => over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a);
-      const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
-      p.big.forEach(tooBig);
-      const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
-      const writes = [
-        ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
-        ...p.upload.map((f) => write("create", "vikunja", f.guid, f.name)),
-        ...p.add.map((a) => write("create", "thymer", a.id, a.name)),
-        ...p.detach.map((a) => write("delete", "vikunja", a.id, a.name)),
-        ...p.drop.map((f) => write("delete", "thymer", f.guid, f.name))
-      ];
-      const sorted = /* @__PURE__ */ __name((ids) => [...ids].sort((a, b) => a - b), "sorted");
-      if (!writes.length) {
-        if (same(sorted(known), sorted(p.keep))) return;
-        writes.push({ op: "link", side: "thymer", ref: l?.guid ?? "", title });
-      }
-      steps.push({
-        stage: 90,
-        writes,
-        async run(renew) {
-          const { guid, vid } = at();
-          if (guid === void 0 || vid === void 0) return;
-          const read = await store.files(pair, guid);
-          if (!read) {
-            counts.stale++;
-            return;
-          }
-          const lines = new Map(read.files.map((f) => [f.guid, f]));
-          const ids = new Set(read.files.map((f) => f.id));
-          const stored = knownOf(read, vid);
-          const still = /* @__PURE__ */ __name((ok2) => {
-            if (!ok2) counts.stale++;
-            return ok2;
-          }, "still");
-          const asRead = /* @__PURE__ */ __name((f) => lines.get(f.guid)?.id === f.id && lines.get(f.guid)?.blob === f.blob, "asRead");
-          const waits = new Set(p.upload.flatMap((f) => f.was === void 0 ? [] : [f.was]));
-          let lost = null;
-          const held2 = /* @__PURE__ */ __name(async () => {
-            try {
-              await renew();
-              return true;
-            } catch (e) {
-              lost = e;
-              return false;
-            }
-          }, "held");
-          const next = /* @__PURE__ */ new Set([...[...stored].filter((id) => p.keep.has(id) || !known.has(id)), ...[...p.keep].filter((id) => !known.has(id))]);
-          const saw = /* @__PURE__ */ __name((id) => {
-            next.add(id);
-            cache.seen.add(key(vid, id));
-          }, "saw");
-          const done = /* @__PURE__ */ __name((res) => {
-            if (res === "stale") counts.stale++;
-            return res === "done";
-          }, "done");
-          const stamp2 = /* @__PURE__ */ __name(async (f, id) => {
-            await renew();
-            return done(await store.stampFile(
-              pair,
-              f.guid,
-              id,
-              /** @type {string} */
-              f.blob
-            ));
-          }, "stamp");
-          for (const c of p.claim) if (still(asRead(c.file)) && await stamp2(c.file, c.id)) saw(c.id);
-          const planned = new Set(attachments.map((a) => a.id));
-          const came = p.upload.length ? await transfer(() => remote.get(vid)) : SKIPPED;
-          const late = came === SKIPPED ? [] : (came.attachments ?? []).filter((a) => !planned.has(a.id));
-          for (const f of p.upload) {
-            if (!still(asRead(f))) continue;
-            let claimed = null;
-            for (const a of late) {
-              if (ids.has(a.id) || a.name !== f.name || a.size !== f.size || !await alike(vid, f, a)) continue;
-              claimed = a.id;
-              break;
-            }
-            if (claimed !== null) {
-              ids.add(claimed);
-              if (f.was !== void 0) waits.delete(f.was);
-              if (await stamp2(f, claimed)) saw(claimed);
-              continue;
-            }
-            const data = refused ? null : await store.readFile(f.guid);
-            if (!data) continue;
-            if (data.data.byteLength > MAX_FILE_BYTES) {
-              tooBig(data.name);
-              cache.oversize.add(`t:${data.blob}`);
-              continue;
-            }
-            const id = await transfer(() => remote.attach(vid, data, pair.projectId));
-            if (id === "stale") counts.stale++;
-            if (id === SKIPPED || id === "stale") continue;
-            if (id === null) {
-              warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
-              continue;
-            }
-            counts.attached++;
-            if (f.was !== void 0) waits.delete(f.was);
-            if (await stamp2({ ...f, blob: data.blob }, id)) saw(id);
-          }
-          for (const a of p.add) {
-            if (!still(!ids.has(a.id))) continue;
-            const data = await transfer(() => remote.download(vid, a.id, pair.projectId));
-            if (data === "stale") counts.stale++;
-            if (data === SKIPPED || data === "stale") continue;
-            if (data === null) {
-              tooBig(a.name);
-              cache.oversize.add(`v:${vid}:${a.id}`);
-              continue;
-            }
-            const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held2);
-            if (lost) throw lost;
-            if (!done(res)) continue;
-            saw(a.id);
-            counts.attached++;
-          }
-          for (const a of p.detach) {
-            if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
-            const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
-            if (res === SKIPPED || !done(res)) continue;
-            next.delete(a.id);
-            counts.detached++;
-          }
-          const left = /* @__PURE__ */ new Set();
-          for (const f of p.drop) {
-            await renew();
-            if (done(await store.removeFile(
-              pair,
-              f.guid,
-              /** @type {number} */
-              f.id,
-              guid
-            ))) counts.detached++;
-            else left.add(f.id);
-          }
-          for (const f of p.drop) if (!left.has(f.id)) next.delete(
-            /** @type {number} */
-            f.id
-          );
-          if (same(sorted(stored), sorted(next))) return;
-          await renew();
-          await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
-        }
-      });
-    }, "files");
-    for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
-    for (const { l } of newLocal) if (l.files) await files(l.task.title, l, void 0, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
-    for (const r of newRemote) await files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+    steps.push(...await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid }));
     steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
     const plan = steps.flatMap((s) => s.writes);
     const links = Math.max(j.pairs.length + j.lostRemote.length + j.lostLocal.length, cache.knownLinks.size);
