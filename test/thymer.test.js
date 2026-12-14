@@ -2111,6 +2111,59 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     }
   });
 
+  for (const deleteMode of /** @type {const} */ (["flag", "delete"])) {
+    it(`thymer-todo-s41: a migration on another device during this one's listing deletes nothing (${deleteMode})`, async () => {
+      const { w, e, a, b, sub } = await old(); // a line of the user's own keeps the old record
+      let armed = false;
+      // the second device: its list takes the old record list, then the first device migrates before it reads the lines
+      const stale = {
+        ...w.t.data,
+        getAllCollections: async () => (await w.t.data.getAllCollections()).map((c) => (c.getGuid() !== "C1" ? c : {
+          ...c,
+          getAllRecords: async () => {
+            const records = await c.getAllRecords();
+            if (armed) {
+              armed = false;
+              await w.store.migrate(w.pair);
+            }
+            return records;
+          },
+        })),
+      };
+      const store = createTaskStore(/** @type {any} */ ({ ...w.t.sdk, data: stale }));
+      const list = store.list;
+      store.list = (pair) => ((armed = true), list(pair));
+      w.pair.deleteMode = deleteMode;
+      const box = { t: 1_800_000_000_000 };
+      const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [w.pair] };
+      const r = await sync(w.pair, { store, remote: e.remote, cache: newCache(), instance: "B", now: () => box.t, config, authBaseUrl: config.baseUrl, sleep: async (ms) => void (box.t += ms) }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+      assert.deepEqual([r.halted, r.errors], [undefined, []]);
+      assert.notEqual(w.t.raw(a).rec, w.target, "the migration ran");
+      assert.deepEqual(e.remote.tasks(1).map((t) => t.reserved), [[], [], []]);
+      assert.deepEqual([a, b, sub].map((g) => !!w.t.raw(g)), [true, true, true]);
+    });
+  }
+
+  it("thymer-todo-s41: a task that is back by the time the lease is held is not parked", async () => {
+    for (const how of /** @type {const} */ (["elsewhere", "gone"])) {
+      const { w, e, b, claim } = await old(false); // b has no sub-task
+      await w.store.migrate(w.pair);
+      const rec = w.t.raw(b).rec;
+      if (how === "elsewhere") w.t.moveLine(b, w.t.addRecord("C2"));
+      else Object.assign(w.t.raw(b), { type: "text", status: null });
+      w.t.inject("setMetaProperty", (/** @type {string} */ guid) => {
+        if (guid !== claim) return; // the lease, on the claim line
+        w.t.inject("setMetaProperty", undefined);
+        if (how === "elsewhere") w.t.moveLine(b, rec);
+        else Object.assign(w.t.raw(b), { type: "task", status: "none" });
+      });
+      const r = await e.go();
+      assert.deepEqual([r.halted, r.errors, r.counts.parked, r.counts.stale], [undefined, [], 0, 1], how);
+      assert.deepEqual(e.remote.tasks(1).map((t) => t.reserved), [[], [], []], how);
+      assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), [], how);
+    }
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

@@ -191,7 +191,7 @@ export function fakeStore() {
       await hooks.enter("locate", false);
       const l = lines.get(guid);
       if (!l) return "gone";
-      return inScope(l, pair) ? "in-scope" : "elsewhere";
+      return !inScope(l, pair) ? "elsewhere" : l.isTask ? "in-scope" : "gone";
     },
     async create(pair, t, meta, parentGuid, recordGuid) {
       const mode = await hooks.enter("create", true);

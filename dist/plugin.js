@@ -407,7 +407,8 @@ var plugins = (() => {
       );
       if (!rebuild && !cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
       const loc = await store.locate(pair, guid);
-      if (rebuild && loc === "gone") {
+      if (loc === "in-scope") j.skipped++;
+      else if (rebuild && loc === "gone") {
         j.newRemote.push(r);
         j.goneKnown.push(guid);
       } else j.lostLocal.push({ r, guid, kind: loc === "elsewhere" ? "moved" : "gone" });
@@ -980,12 +981,17 @@ var plugins = (() => {
       if (op === "resolve" && !marked) stage = 80;
       steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
-    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove) => {
+    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, back) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
       steps.push({
         stage: 70,
         writes: [{ ...write, op: del ? "delete" : "park" }],
         async run() {
+          if (await back?.()) {
+            counts.stale++;
+            retry = true;
+            return;
+          }
           if (kind === "moved") {
             if (await park("moved") === "stale") counts.stale++;
             else counts.parked++;
@@ -1014,7 +1020,7 @@ var plugins = (() => {
         /** @type {const} */
         "thymer"
       ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId));
+      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId), async () => await store.locate(pair, guid) === "in-scope");
     }
     for (const { l, kind } of parkLocal) {
       steps.push({
@@ -1925,7 +1931,8 @@ var plugins = (() => {
           if (!line) return "gone";
           const rec = line.getRecord();
           if (!await inCollection(pair, rec.guid)) return "elsewhere";
-          return taskRole(claimOf(await rec.getLineItems(false))) ? "in-scope" : "elsewhere";
+          if (!taskRole(claimOf(await rec.getLineItems(false)))) return "elsewhere";
+          return line.getTaskStatus() === null ? "gone" : "in-scope";
         },
         async create(pair, task, meta, parentGuid, recordGuid) {
           let parent = null;
@@ -2132,6 +2139,8 @@ var plugins = (() => {
           return l && typeof l.instance === "string" && typeof l.until === "number" ? { instance: l.instance, until: l.until, server: serverOn(target?.claim) } : null;
         },
         async setLease(pair, lease) {
+          workspace = null;
+          members.clear();
           const target = await claimed(pair, "target");
           if (!target?.claim) throw storeError("setLease", "target record missing");
           ok("setLease", [await target.claim.line.setMetaProperty(LEASE_KEY, lease ? JSON.stringify(lease) : null)]);

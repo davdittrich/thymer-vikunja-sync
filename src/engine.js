@@ -550,7 +550,10 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     // (a skipped orphan is judged again at the next full run; clock skew over the grace time disables this).
     if (!rebuild && !cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
     const loc = await store.locate(pair, guid);
-    if (rebuild && loc === "gone") {
+    // A task still here is not gone, only missing from the listing: another device moved it while this one listed
+    // (thymer-todo-s41). It is judged again at the next run.
+    if (loc === "in-scope") j.skipped++;
+    else if (rebuild && loc === "gone") {
       // the target record was deleted and made again: damage, not a deletion; the task gets a new line (bj6.99)
       j.newRemote.push(r);
       j.goneKnown.push(guid);
@@ -1153,13 +1156,20 @@ async function run(pair, deps, opts, rep) {
    * @param {"gone" | "moved"} kind @param {Omit<PlannedWrite, "op">} write the side that parks or deletes, with ref and title
    * @param {Omit<TombstoneEntry, "at" | "mode" | "reason">} lost @param {(k: ReservedKind) => Promise<"done" | "stale">} park "stale": the same, nothing parked (bj6.280, bj6.281)
    * @param {() => Promise<"done" | "stale" | void>} remove "stale": the task moved to another project, or the line out of the collection, meanwhile (bj6.239, bj6.241)
+   * @param {() => Promise<boolean>} [back] true: the lost task is here after all
    */
-  const lose = (kind, write, lost, park, remove) => {
+  const lose = (kind, write, lost, park, remove, back) => {
     const del = kind === "gone" && pair.deleteMode === "delete";
     steps.push({
       stage: 70,
       writes: [{ ...write, op: del ? "delete" : "park" }],
       async run() {
+        // Looked at again under the lease: another device may have been writing while this run read (thymer-todo-s41).
+        if (await back?.()) {
+          counts.stale++;
+          retry = true;
+          return;
+        }
         if (kind === "moved") {
           if ((await park("moved")) === "stale") counts.stale++;
           else counts.parked++;
@@ -1184,7 +1194,7 @@ async function run(pair, deps, opts, rep) {
   }
   for (const { r, guid, kind } of j.lostLocal) {
     const lost = { guid, vikunjaId: r.id, side: /** @type {const} */ ("thymer"), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId));
+    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId), async () => (await store.locate(pair, guid)) === "in-scope");
   }
   for (const { l, kind } of parkLocal) {
     steps.push({

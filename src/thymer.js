@@ -790,7 +790,9 @@ export function createTaskStore(sdk) {
       if (!line) return "gone";
       const rec = line.getRecord();
       if (!(await inCollection(pair, rec.guid))) return "elsewhere";
-      return taskRole(claimOf(await rec.getLineItems(false))) ? "in-scope" : "elsewhere";
+      if (!taskRole(claimOf(await rec.getLineItems(false)))) return "elsewhere";
+      // a line that is no task any more is a task that is gone (bj6.148); a task here is not (thymer-todo-s41)
+      return line.getTaskStatus() === null ? "gone" : "in-scope";
     },
 
     async create(pair, task, meta, parentGuid, recordGuid) {
@@ -996,6 +998,9 @@ export function createTaskStore(sdk) {
     },
 
     async setLease(pair, lease) {
+      // what was looked up before the lease was held may be another device's half-done write (thymer-todo-s41)
+      workspace = null;
+      members.clear();
       const target = await claimed(pair, "target");
       if (!target?.claim) throw storeError("setLease", "target record missing");
       ok("setLease", [await target.claim.line.setMetaProperty(LEASE_KEY, lease ? JSON.stringify(lease) : null)]);

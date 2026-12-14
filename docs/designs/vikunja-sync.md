@@ -571,6 +571,12 @@ surviving side's current task and, when Thymer survives, the base. A deleted
 line gets one tombstone while that tombstone is unticked. A retried park or
 delete adds no second one.
 
+A Thymer task counts as deleted only when its line is gone or is no task any
+more. A task line that the listing missed but `locate` finds in scope is left
+for the next run, since another device may have moved it during the listing.
+The same look is taken again under the lease, before anything is parked or
+deleted.
+
 Restoring first checks whether the survivor has meanwhile gained a new link.
 If so, the tombstone is only marked as resolved. Otherwise a flag-mode restore
 recreates the deleted side and un-parks the survivor. A Thymer line goes back
@@ -1239,6 +1245,8 @@ Roles      = { target: string[], conflicts: string[], tombstones: string[],
 TaskStore (src/thymer.js; fake in test/fakes.js)
   list(pair)                    → LocalTask[]       scope minus log records
   locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
+                                                     in-scope: a task line here;
+                                                     gone: no line, or no task any more
   create(pair, task, meta | RestoreMark | null, parentGuid | null, recordGuid?: string | null) → guid
                                                      restores pass the original record
   update(guid, changed: Partial<Task>, expect: Task, parentGuid | undefined, pair)
