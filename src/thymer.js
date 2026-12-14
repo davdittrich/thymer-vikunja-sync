@@ -211,14 +211,15 @@ function taskAncestor(line, byGuid) {
 const entryOf = (l) => (parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null);
 
 /**
- * Old entry lines whose copy already claims the entry, as a crash in the rewrite leaves them (thymer-todo-9z8), each as
- * [the old line, the copy]. The copy names the line it was written from: two entries that are merely equal stay two.
+ * Old lines still there although their copy claims the entry, as a crash in the rewrite leaves them (thymer-todo-9z8),
+ * each as [the old line, the copy]. The copy names the line it was written from: two entries that are merely equal stay two.
  * @param {PluginLineItem[]} lines
  */
 function twins(lines) {
   const copies = new Map(lines.filter(entryOf).map((l) => [json(l.props?.[WAS_KEY]), l]));
+  // The old line may have given up the entry already, a task with nothing that marks it (thymer-todo-mkt).
   return lines.flatMap(/** @returns {Array<[PluginLineItem, PluginLineItem]>} */ (l) => {
-    const copy = entryOf(l) && copies.get(l.guid);
+    const copy = copies.get(l.guid);
     return copy ? [[l, copy]] : [];
   });
 }

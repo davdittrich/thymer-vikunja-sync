@@ -2181,6 +2181,23 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     }
   });
 
+  it("thymer-todo-mkt: a crash after the old line gave up its entry leaves no orphaned task line", async () => {
+    const { w } = await old(false);
+    const id = await w.store.log(w.pair, "conflict", { ...conflict, guid: "g3" });
+    const rec = w.t.raw(id).rec;
+    Object.assign(w.t.raw(id), { type: "task", status: "none" });
+    w.t.inject("delete", (/** @type {string} */ guid) => { if (guid === id) throw new Error("crash"); });
+    await assert.rejects(w.store.migrate(w.pair));
+    assert.equal(w.t.raw(id).props[`${META}.entry`], undefined, "the entry is released, the line is not deleted");
+    w.t.inject("delete", undefined);
+    await createTaskStore(/** @type {any} */ (w.t.sdk)).migrate(w.pair);
+    assert.equal(w.t.raw(id), undefined);
+    assert.deepEqual(w.t.kids(rec).filter((g) => w.t.raw(g).type === "task"), []);
+    w.t.reset();
+    await w.store.migrate(w.pair);
+    assert.deepEqual(w.t.calls, []);
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

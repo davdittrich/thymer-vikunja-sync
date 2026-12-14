@@ -1432,7 +1432,7 @@ var plugins = (() => {
     return lines.flatMap(
       /** @returns {Array<[PluginLineItem, PluginLineItem]>} */
       (l) => {
-        const copy = entryOf(l) && copies.get(l.guid);
+        const copy = copies.get(l.guid);
         return copy ? [[l, copy]] : [];
       }
     );
