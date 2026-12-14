@@ -1311,7 +1311,7 @@ says otherwise:
 | `TIMEOUT_MS` | 20 000 | ms | every request |
 | `RETRY_MAX_MS` | 1 000, 4 000, 16 000 | ms | backoff ceilings |
 | `RETRY_AFTER_CAP_MS` | 60 000 | ms | `Retry-After` |
-| `META_VERSION` | 1 | — | meta validation |
+| `META_VERSION` | 2 | — | meta validation |
 | `TESTED_VERSION` | v2.8.0 (`/api/v1/info` on the author's server, 2026-12-12) | Vikunja version | version warning |
 
 ### Storage keys
@@ -1335,158 +1335,16 @@ first line of the target record holds the server address the links belong to.
 
 ### Port interfaces (JSDoc in `src/engine.js`)
 
-```text
-Task       = { title: string, done: boolean, due: string | null,
-               start: string | null, labels: string[], description: string,
-               parent: number | null }               // parent's Vikunja ID
-ReservedKind = "deleted" | "moved" | "duplicate" | "unmatched"
-LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
-               meta: Meta | null, reserved: ReservedKind[],
-                restores?: string,       // tombstone entry ID of a RestoreMark
-                files?: LocalFile[], known?: { vid, ids } }
-LocalFile  = { guid, name: string | null, size, id: number | null }  // id: stamp
-RemoteTask = { id, projectId, updated: string, task: Task,
-                markerGuid: string | null, reserved: ReservedKind[],
-                attachments?: { id, name, mime, size }[] }  // absent: not read
-Meta       = { v: 2, vikunjaId: number, base: Task,
-               moving?: string }                      // v: see Dates on a line
-RestoreMark= { v: 2, restores: string, start?: string }  // reads as no Meta
-Expect     = { local: Task, remote: Task }
-Cache      = { knownLinks: Map<string, number>,
-               knownRecords: Map<string, string>,   // guid → record GUID
-               watermark: string | null,
-               onePage: boolean, parkedRemote: Map<number, RemoteTask> }
-RemoteError= { class: "network" | "auth" | "rate" | "server" | "missing",
-               status?: number, message: string }
-StoreError = { class: "store", op: string, message: string }
-PlannedWrite = { op: "create" | "update" | "park" | "delete" |
-                 "link" | "restore" | "resolve", side: "thymer" | "vikunja",
-                 ref: string | number, changed?: Partial<Task>, expect?: Expect,
-                 title: string, why?: ReservedKind }  // prompts name the task; why: a duplicate or unmatched park
-Lease      = { instance: string, until: number }
-Roles      = { target: string[], conflicts: string[], tombstones: string[],
-               rebuild?: boolean,      // record GUIDs per role, lowest first
-               server: string | null } // from the same scan; run() uses it, not server()
+JSDoc typedefs in `src/engine.js` define the port interfaces: `TaskStore`,
+`TaskRemote`, `Deps` and the types they use. `src/vikunja.js` defines
+`VikunjaRemote`. The typedefs lack the rules below.
 
-TaskStore (src/thymer.js; fake in test/fakes.js)
-  list(pair)                    → LocalTask[]       scope minus log records
-  locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
-                                                     in-scope: a task line here;
-                                                     gone: no line, or no task any more
-  create(pair, task, meta | RestoreMark | null, parentGuid | null, recordGuid?: string | null) → guid
-                                                     restores pass the original record
-  update(guid, changed: Partial<Task>, expect: Task, parentGuid | undefined, pair)
-                                → "done" | "stale"  a line or new parent outside the
-                                                      pair's collection or in a log
-                                                      record is "stale"
-  setMeta(guid, meta | null)
-  park(guid, kind: ReservedKind | null, pair?)      null un-parks
-                                → "done" | "stale"  "stale": a line in a log record or,
-                                                      with a pair, outside its
-                                                      collection; nothing is written
-  remove(guid, pair?)           → "done" | "stale"  children moved up first; "stale": a line
-                                                      moved to another collection or into
-                                                      a log record stays
-  server(pair)                  → string | null     the address the links belong to
-  setServer(pair, url | null)
-  forgetLinks(pair)                                   stores FORGETTING as the server first,
-                                                      clears the sync meta of every line
-                                                      (restore marks `{v, restores}` stay),
-                                                      sets tombstone Vikunja IDs to 0,
-                                                      drops conflict entries, stores
-                                                      FORGOTTEN last; never clears the
-                                                      server; deletes no task line
-  lease(pair)                   → (Lease & { server: string | null }) | null
-                                                      a property of the target record's reserved line;
-                                                      server is read from the same line
-  setLease(pair, lease | null)
-  log(pair, kind: "conflict" | "history" | "tombstone", entry) → entryId
-  readLog(pair, kind)           → [{ id, entry, picked, incomplete? }]
-                                                      incomplete: a conflict entry with a
-                                                      choice line missing
-  dropLog(pair, kind, ids: string[])                 children first; one read of the
-                                                      log record per call
-  pick(pair, "conflict" | "tombstone", id, side?)    the user's choice on a log entry
-                                                      (setMeta and a conflict's log also mirror
-                                                      a main task's fields)
-  roles(pair)                   → Roles
-  ensureRecords(pair, { activate?: boolean }?) → Roles
-                                creates a missing log record; creates the target
-                                record only on activate, and then sets rebuild
-  migrate(pair)                                      moves an older build's task lines into
-                                                      records of their own; idempotent
-  clearRebuild(pair)                                 removes rebuild
-  readFile(guid)                → { name, mime, data } | null
-  addFile(pair, taskGuid, { id, name, mime, data }) → "done" | "stale"
-                                                      uploads, then makes the line
-  stampFile(pair, guid, id)     → "done" | "stale"
-  removeFile(pair, guid, id)    → "done" | "stale"  "stale": another stamp, or
-                                                      lines below it
-  setKnown(taskGuid, { vid, ids })
-
-TaskRemote (src/vikunja.js; fake in test/fakes.js)
-  check()                       → { result: "ok" | RemoteError["class"] | "insecure",
-                                    version?: string, warning?: string,
-                                    origin: string, fix?: string }
-  list(projectId, { since?: string }) → { tasks: RemoteTask[],
-                                    maxUpdated: string | null,
-                                    onePage: boolean, needsFull: boolean }
-  get(id)                       → RemoteTask        throws missing on 404
-  create(projectId, task, markerGuid) → id          then labels, then parent
-  update(id, changed, expect: Task, markerGuid?: string | null, projectId?) → "done" | "stale"
-                                                      null removes the marker
-  park(id, kind: ReservedKind | null, projectId?) → "done" | "stale"
-  remove(id, projectId?)        → "done" | "stale"  with a projectId: one extra GET.
-                                                      A task in another project is not
-                                                      the pair's: update, park and remove
-                                                      return "stale" with no write. With
-                                                      a projectId, park and remove answer
-                                                      "done" for a task that is gone
-  onRequest(hook | null)                              hook runs before every request
-                                                      attempt; its throw stops the
-                                                      request unsent. It runs again
-                                                      after the answer; that throw
-                                                      drops the answer
-  download(id, fileId, projectId?) → ArrayBuffer | null | "stale"
-  attach(id, { name, mime, data }) → fileId | null   null: the server did not take it
-  detach(id, fileId)
-
-engine.normalize(raw: Task) → Task
-engine.sync(pair, deps, opts) → Report
-  deps = { store, remote, cache, instance: string, now: () => number,
-           config, authBaseUrl: string,
-           sleep?: (ms) => Promise<void>,      // lease confirmation wait; default: a timer
-           cancelled?: () => boolean }         // true once the plugin unloads
-  opts = { mode: "dry" | "apply", kind: "full" | "incremental",
-           allowInitialMatch: boolean, confirmBreaker: boolean,
-           confirmedPlan?: PlannedWrite[] }   // first run: must match the plan
-engine.audit(pair, deps) → AuditReport               list and join only
-engine.configProblem(config, authBaseUrl) → string | null
-                                    the validation rules below; the settings dialog
-                                    calls it too
-
-Report      = { kind, mode, durationMs, counts: { created, updated, linked,
-                adopted, parked, deleted, restored, repaired, conflicts,
-                skipped, stale }, plan?: PlannedWrite[],
-                breaker?: PlannedWrite[], conflicts: ConflictEntry[],
-                errors: (RemoteError | StoreError)[],
-                cycles: number,           // lines and tasks on a parent cycle: a warning
-                halted?: "config" | "lease" | "breaker" | "error" | "inactive" |
-                         "target-missing" | "plan-changed" | "server" | "cancelled" |
-                         "incomplete",
-                reason?: string,          // short text of a "config", "server" or "incomplete" halt
-                watermark?: string }       // only after a run without errors
-AuditReport = { linkedPairs, localCount, remoteCount, doubleClaims: string[],
-                unlinked: string[], parked: { local: number, remote: number },
-                roleConflicts: string[] }
-ConflictEntry  = { guid, vikunjaId, field, local, remote }  // values as logged
-TombstoneEntry = { guid, vikunjaId, side: "thymer" | "vikunja",
-                   recordGuid: string | null,   // original Thymer record
-                   at: number /* epoch ms */,
-                   reason: "deleted" | "delete-mode",
-                   survivor: Task, base: Task | null, mode: "flag" | "delete" }
-picked: "local" | "remote" | "both" | null for conflicts; boolean for tombstones
-```
+*   `locate` answers `"in-scope"` for a task line in the pair and `"gone"` for
+    no line, or a line that is no task any more.
+*   `removeFile` answers `"stale"` also for a line that has lines below it.
+*   `setMeta` and the log of a conflict also mirror a main task's fields.
+*   A log entry's `picked` is `"local"`, `"remote"`, `"both"` or `null` for a
+    conflict, and a boolean for a tombstone.
 
 Every port method is `async`: it returns a `Promise`, resolves with the value
 shown (including `"stale"`), and rejects only with a `StoreError` or a
@@ -1596,7 +1454,7 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
     *   Validation before any request (`configProblem(config, authBaseUrl)`;
         a failure sets `halted: "config"` and `reason`): unique `collectionGuid` and
         `projectId`; values in range; `config.baseUrl` equal to
-        `authBaseUrl`; any `Meta.v` above 1 → `halted: "config"`. Unparsable
+        `authBaseUrl`; any `Meta.v` above `META_VERSION` (2) → `halted: "config"`. Unparsable
         meta counts as lost. An inactive pair without `allowInitialMatch` →
         `halted: "inactive"`.
     *   Steps 1–7 of [One sync run](#one-sync-run); task states and their
@@ -1798,7 +1656,7 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
     28. G8: idle runs make zero lease writes; a dry run never writes the
         lease.
     29. Config: repeated IDs, a changed address, a plain-HTTP address that is
-        not loopback, or meta version 2 → halted, zero requests.
+        not loopback, or meta version 3 → halted, zero requests.
     30. G10: one-page pair: an incremental run lists the project in one
         request and notices a Vikunja deletion; a full page continues paging.
     31. G2: a failed label call leaves the base unwritten; the next run
