@@ -3320,6 +3320,17 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     assert.ok(s.w.t.raw(s.file));
   });
 
+  it("thymer-todo-7dl: a file moved while removeFile is still reading is left", async () => {
+    const s = await setup();
+    const raw = s.w.t.raw(s.file);
+    const blob = raw.blob;
+    assert.equal(await s.w.store.stampFile(s.w.pair, s.file, 4, blob.guid), "done");
+    let moved = false;
+    Object.defineProperty(raw, "blob", { get: () => (moved || ((moved = true), s.w.t.moveLine(s.file, s.w.target)), blob) });
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4, s.main), "stale");
+    assert.ok(s.w.t.raw(s.file));
+  });
+
   it("rule 8: remove takes the file lines with the task, as it takes the notes", async () => {
     const s = await setup();
     await s.w.store.remove(s.main, s.w.pair);

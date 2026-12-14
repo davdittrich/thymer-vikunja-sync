@@ -1474,7 +1474,10 @@ export function createTaskStore(sdk) {
       const lines = await rec.getLineItems(false);
       // delete() is refused for a line with children, and must never be tried. A line moved to another task since
       // the plan is that task's file now (thymer-todo-7dl).
-      if (lines.some((l) => l.parent_guid === guid) || taskAncestor(line, new Map(lines.map((l) => [l.guid, l]))) !== taskGuid) return "stale";
+      // the parent as just read: `line` was taken before the reads above
+      const byGuid = new Map(lines.map((l) => [l.guid, l]));
+      const now = byGuid.get(guid);
+      if (!now || lines.some((l) => l.parent_guid === guid) || taskAncestor(now, byGuid) !== taskGuid) return "stale";
       tails.clear();
       ok("removeFile", [await line.delete()]);
       return "done";
