@@ -2734,9 +2734,9 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
 
   const dated = (/** @type {Raw} */ l) => l.segments.filter((x) => x.type === "datetime").length;
   const made = (/** @type {any} */ s) => s.e.remote.tasks(1).map((/** @type {any} */ r) => [r.task.start, r.task.due]);
-  /** A synced task with a start and no due, deleted in Vikunja: its line is parked, and its tombstone is ticked. */
+  /** A synced task with a start and no due, and a priority, deleted in Vikunja: its line is parked, and its tombstone is ticked. */
   async function ticked() {
-    const s = await synced([{ title: "A", start: "2026-03-05" }]);
+    const s = await synced([{ title: "A", start: "2026-03-05", priority: 2 }]);
     const [a] = s.at;
     s.e.remote.deleteTask(a.id);
     await s.run();
@@ -2756,7 +2756,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     target[op] = real;
     await s.run();
     await s.run();
-    assert.deepEqual(made(s), [["2026-03-05", null]]);
+    assert.deepEqual([made(s), s.e.remote.tasks(1).map((/** @type {any} */ r) => r.task.priority)], [[["2026-03-05", null]], [2]]); // thymer-todo-sh4
     await s.quiet();
   }
 

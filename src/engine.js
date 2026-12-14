@@ -1187,8 +1187,8 @@ async function run(pair, deps, opts, rep) {
      * marked line, so a create that applied but threw, or a failed drop, never makes a second line (bj6.141, bj6.186). */
     const recreate = async () => {
       const { pg, t } = nest(sv);
-      // the line states no start without a due date: the mark holds it for a retry (thymer-todo-pww)
-      const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id, ...(t.start === null ? {} : { start: t.start }) }, pg, e.recordGuid);
+      // the line states no start without a due date, and no priority: the mark holds them for a retry (thymer-todo-pww, thymer-todo-sh4)
+      const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id, ...(t.start === null ? {} : { start: t.start }), ...(t.priority === undefined ? {} : { priority: t.priority }) }, pg, e.recordGuid);
       if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
       await drop();
       await createTask(guid, t);
