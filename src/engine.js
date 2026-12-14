@@ -7,8 +7,7 @@
  *   labels: string[], description: string, parent: number | null }} Task
  *   `parent` is the parent's Vikunja ID. The store leaves it null; the engine fills it.
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
- * @typedef {{ v: number, vikunjaId: number, base: Task, lone?: { date: string, role: "start" | "due" } }} Meta
- *   `lone` says which date the line's lone one is, from `update` until `setMeta` (thymer-todo-r94).
+ * @typedef {{ v: number, vikunjaId: number, base: Task }} Meta
  * @typedef {{ v: number, restores: string }} RestoreMark
  *   The meta of a line a restore created before its task exists: the tombstone row it restores (bj6.186). No
  *   `vikunjaId`, so it reads as no Meta and the line stays new; the meta write of its task replaces it.
@@ -136,7 +135,7 @@ export const ORPHAN_GRACE_MS = 10 * 60_000;
 export const TIMEOUT_MS = 20_000;
 export const RETRY_MAX_MS = [1_000, 4_000, 16_000];
 export const RETRY_AFTER_CAP_MS = 60_000;
-export const META_VERSION = 1;
+export const META_VERSION = 2; // 2: a single date on a line is the due date; 1 also wrote a lone start there
 export const TESTED_VERSION = "v2.8.0";
 
 // The shared rules (bj6.21): vikunja.js, thymer.js and test/fakes.js import these, never copy them.

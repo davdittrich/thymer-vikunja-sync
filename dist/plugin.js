@@ -38,7 +38,7 @@ var plugins = (() => {
   var TIMEOUT_MS = 2e4;
   var RETRY_MAX_MS = [1e3, 4e3, 16e3];
   var RETRY_AFTER_CAP_MS = 6e4;
-  var META_VERSION = 1;
+  var META_VERSION = 2;
   var TESTED_VERSION = "v2.8.0";
   var FIELDS = (
     /** @type {const} */
@@ -1392,7 +1392,7 @@ var plugins = (() => {
     return { v: m.v, vikunjaId: m.vikunjaId, base: (
       /** @type {Task} */
       base
-    ), ...m.lone ? { lone: m.lone } : {} };
+    ) };
   }
   __name(readMeta, "readMeta");
   function restoresOf(meta) {
@@ -1403,12 +1403,14 @@ var plugins = (() => {
   var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
   function untitled(task, meta) {
     const b = meta?.base;
-    const d = task.start === null ? task.due : null;
-    const isStart = !!b && d !== null && (meta.lone?.date === d ? meta.lone.role === "start" : typeof b.start === "string" && b.due === null);
-    const t = isStart ? { ...task, start: d, due: null } : task;
+    let t = task;
+    if (meta && b && t.start === null && typeof b.start === "string") {
+      t = meta.v === 1 && b.due === null && t.due !== null ? { ...t, start: t.due, due: null } : { ...t, start: b.start };
+    }
     return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
   }
   __name(untitled, "untitled");
+  var startOnly = /* @__PURE__ */ __name((m) => !!m && typeof m.base.start === "string" && m.base.due === null, "startOnly");
   function claimOf(lines) {
     for (const line of lines) {
       if (parentOf(line) !== null) continue;
@@ -1526,8 +1528,7 @@ var plugins = (() => {
   __name(stamp, "stamp");
   function setDates(segs, start, due, DT) {
     const i = dateAt(segs, DT);
-    const first = start ?? due;
-    const seg = first === null ? null : { type: "datetime", text: (start !== null && due !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, first)).value() };
+    const seg = due === null ? null : { type: "datetime", text: (start !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, due)).value() };
     if (i >= 0) return seg ? [...segs.slice(0, i), seg, ...segs.slice(i + 1)] : without(segs, (s) => s === segs[i]);
     return seg ? [...segs, ...endsWithSpace(segs) ? [] : [tx(" ")], seg] : segs;
   }
@@ -1772,23 +1773,16 @@ var plugins = (() => {
       const line = mainOf(lines);
       if (!line || guid !== void 0 && line.guid !== guid) return;
       const read = readLine(sdk, line, []).task;
-      const old = readMeta(line.props?.[META_KEY]);
+      const now = meta ?? readMeta(line.props?.[META_KEY]);
       const mark = anew ? null : markOf(line, rec);
       const fields = readFields(rec, sdk.DateTime);
       if (!Object.keys(fields).length) return;
-      let task = untitled(read, old) ?? read;
-      if (meta) {
-        const b = meta.base;
-        const d = read.start === null ? read.due : null;
-        const start = d !== null && b.due !== d && (b.start === d || fields.start === d || task.start === d && (b.start === old?.base.start || mark?.start === d));
-        task = { ...untitled(read, meta) ?? read, ...d === null ? {} : start ? { start: d, due: null } : { start: null, due: d } };
-      }
+      const task = untitled(read, now) ?? read;
       const want = combine(task, fields, mark);
       const to = (
         /** @type {Record<string, any>} */
         asFields(want)
       );
-      const unheld = want.start === null !== (want.due === null) && (untitled({ ...want, start: null, due: want.start ?? want.due }, meta ?? old)?.start ?? null) !== want.start;
       const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
       for (const k of tried) {
         try {
@@ -1802,7 +1796,7 @@ var plugins = (() => {
         /** @type {Seg[]} */
         line.segments
       );
-      if (!unheld && (want.start !== task.start || want.due !== task.due)) segments = setDates(segments, want.start, want.due, sdk.DateTime);
+      if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
       if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
       const jobs = [];
       if (!same(segments, line.segments)) jobs.push(line.setSegments(
@@ -1816,12 +1810,25 @@ var plugins = (() => {
         readFields(rec, sdk.DateTime)
       );
       const failed = tried.filter((k) => !same(held[k], to[k]));
-      const shown2 = unheld ? untitled(read, meta ?? old) ?? read : null;
+      const after = readLine(
+        sdk,
+        /** @type {PluginLineItem} */
+        /** @type {unknown} */
+        { segments, getTaskStatus: /* @__PURE__ */ __name(() => null, "getTaskStatus") },
+        []
+      ).task;
+      const shown2 = (
+        /** @type {Task} */
+        untitled(after, now) ?? after
+      );
       const mine = JSON.stringify({
         rec: rec.guid,
         ...held,
         ...userStatus(held.status) ? { status: "open" } : {},
-        ...shown2 ? { start: shown2.start, due: shown2.due } : {},
+        ...Object.fromEntries(
+          /** @type {const} */
+          ["start", "due"].filter((k) => k in held).map((k) => [k, shown2[k]])
+        ),
         ...Object.fromEntries(failed.map((k) => [k, to[k]])),
         ...failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}
       });
@@ -1829,6 +1836,27 @@ var plugins = (() => {
       for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
     }
     __name(mirrorNow, "mirrorNow");
+    async function undate(op, line, start) {
+      const { task } = readLine(sdk, line, []);
+      if (task.start !== null || task.due === null) return task.due === null;
+      if (task.due !== start) return false;
+      ok(op, [await line.setSegments(
+        /** @type {any} */
+        setDates(
+          /** @type {Seg[]} */
+          line.segments,
+          null,
+          null,
+          sdk.DateTime
+        )
+      )]);
+      return true;
+    }
+    __name(undate, "undate");
+    const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
+      const m = readMeta(l.props?.[META_KEY]);
+      return m?.v === 1 && startOnly(m) && l.getTaskStatus() !== null;
+    }), "oldStarts");
     const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {
       const line = mainOf(s.lines);
       if (!line) return false;
@@ -2056,16 +2084,6 @@ var plugins = (() => {
           if (changed.labels !== void 0) segments = setLabels(segments, changed.labels);
           if (move || changed.description !== void 0) tails.clear();
           const jobs = [];
-          const b = readMeta(line.props?.[META_KEY])?.base;
-          if (b && (changed.start !== void 0 || changed.due !== void 0)) {
-            const start = changed.start !== void 0 ? changed.start : now.start;
-            const role = start === null ? "due" : "start";
-            const when = segments[dateAt(segments, sdk.DateTime)];
-            const differs = start === null !== ((changed.due !== void 0 ? changed.due : now.due) === null) && role !== (typeof b.start === "string" && b.due === null ? "start" : "due");
-            const lone = differs && when ? { date: dateOf(new sdk.DateTime(when.text)), role } : void 0;
-            const meta = json(line.props?.[META_KEY]);
-            if (!same(lone, meta.lone)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...meta, lone })));
-          }
           if (!same(segments, line.segments)) jobs.push(line.setSegments(
             /** @type {any} */
             segments
@@ -2113,6 +2131,13 @@ var plugins = (() => {
             } catch {
             }
           }
+          const old = readMeta(line.props?.[META_KEY]);
+          if (meta && old?.v === 1 && startOnly(old) && !await undate(
+            "setMeta",
+            line,
+            /** @type {string} */
+            meta.base.start
+          ) && startOnly(meta)) meta = { ...meta, v: 1 };
           if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
           ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
         },
@@ -2284,7 +2309,7 @@ ${logRole(kind)}`;
           const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
           const bare = !/** @type {any} */
           (col.getConfiguration().fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
-          if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+          if (!bare && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
           await hold();
           all = await scanPair(pair);
           if (bare) await addViews("migrate", pair);
@@ -2367,6 +2392,16 @@ ${logRole(kind)}`;
                 await leave(claim.line, s.rec);
               } else ok("migrate", [await s.rec.moveToCollection(home)]);
             }
+          }
+          for (const l of oldStarts(await scanPair(pair))) {
+            await hold();
+            const stored = json(l.props?.[META_KEY]);
+            if (await undate(
+              "migrate",
+              l,
+              /** @type {Meta} */
+              readMeta(l.props?.[META_KEY]).base.start
+            )) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, v: META_VERSION }))]);
           }
           for (const s of unfilled(await scanPair(pair))) {
             await hold();

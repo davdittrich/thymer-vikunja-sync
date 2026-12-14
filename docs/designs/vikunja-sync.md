@@ -129,7 +129,7 @@ the goal fails. The goal's test must rule out its false pass.
         up as a conflict on every run. Ruled out by G1's check.
 *   **G5. Field coverage.** Synced both ways: title (plain text), done (a
     canceled Thymer task counts as done), due date, start date (from a date
-    range), labels (those that are valid hashtags), description (plain leaf
+    range, else the "Vikunja start" field and the link data), labels (those that are valid hashtags), description (plain leaf
     note lines under the task), and subtasks (task lines under task lines).
     Vikunja-only fields (priority, reminders, percent done, assignees, repeat
     rule, color, favorite) and non-hashtag labels stay in Vikunja and are kept
@@ -660,15 +660,31 @@ labels}`: what the fields held, read back, after the last write.
     again. Until then the field shows the old value. No read writes.
 *   A waiting conflict writes no meta, so `log` mirrors the task of a conflict
     it records. A later field edit then counts against that stamp.
-*   The link data says whether a lone date in a line is a start or a due date.
-    A mirror never writes a lone date that the link data would read as the other
-    one. The fields take it, and the stamp holds what the line shows, so the date
-    stays an edit until the line can show it.
-*   While a date is in conflict, the link data keeps the old value, so the line
-    of a lone start can read as due. The mirror still takes it as a start if the
-    start field holds it, or if it was a start before.
+*   The stamp's dates are what the line reads as after the write. A start that
+    the line cannot set or clear therefore stays an edit in its field.
 *   `migrate` mirrors every main task without a stamp for its record, and
     `remove` mirrors a promoted task from its line alone.
+
+### Dates on a line
+
+A single date on a task line is the due date. A range states the start and the
+due date. A start with no due stays off the line.
+
+*   A line that is no range states no start. `list` and `update` take it from the
+    link data, and `list` takes a main task's from its field where the user
+    edited it. Typing one day on such a line sets the due; the start stays.
+    Removing what the line shows removes the due only.
+*   To remove a start, the user clears the "Vikunja start" field or removes it in
+    Vikunja.
+*   `update` writes the line alone. A stop before `setMeta` leaves a line that
+    agrees with Vikunja, or one whose start reads from the older link data.
+    Neither sends Vikunja a wrong value.
+*   Meta `v: 1` (0.1.0) wrote a start with no due as the line's date. A `v: 1`
+    link of that kind reads a lone date as the start. `migrate` takes it off the
+    line and then writes `v: 2`, under the lease; a stop between the two changes
+    no reading. A line that differs from the link's start was edited since: it
+    stays `v: 1` until a sync writes its meta. A build that knows only `v: 1`
+    stops on a `v: 2` link.
 
 ### Conflicts
 
@@ -1234,12 +1250,8 @@ LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
                restores?: string }      // tombstone entry ID of a RestoreMark
 RemoteTask = { id, projectId, updated: string, task: Task,
                markerGuid: string | null, reserved: ReservedKind[] }
-Meta       = { v: 1, vikunjaId: number, base: Task,
-               lone?: { date, role: "start" | "due" } }   // the role of the
-               // line's lone date where `base` says the other one. `update`
-               // writes it with the line, since a run can stop before
-               // `setMeta`; `setMeta` drops it. It counts only for that date.
-RestoreMark= { v: 1, restores: string }  // reads as no Meta
+Meta       = { v: 2, vikunjaId: number, base: Task }  // v: see Dates on a line
+RestoreMark= { v: 2, restores: string }  // reads as no Meta
 Expect     = { local: Task, remote: Task }
 Cache      = { knownLinks: Map<string, number>,
                knownRecords: Map<string, string>,   // guid → record GUID

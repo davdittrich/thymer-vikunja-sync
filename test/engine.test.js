@@ -1887,10 +1887,10 @@ describe("engine", () => {
         eq(r.counts.created, 1, host);
       }
     });
-    it("meta version 2", async () => {
+    it("meta version 3", async () => {
       await halts((w) => {
         const l = w.store.tasks(w.pair)[0];
-        if (l?.meta) w.store.pokeMeta(l.guid, { ...l.meta, v: 2 });
+        if (l?.meta) w.store.pokeMeta(l.guid, { ...l.meta, v: 3 });
       });
     });
     it("bj6.54: configProblem checks a configuration without a pair, for the settings dialog", async () => {

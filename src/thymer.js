@@ -161,7 +161,7 @@ export function readMeta(stored) {
   const base = /** @type {Record<string, unknown>} */ (normalize(m.base));
   // A field the engine left unknown (a waiting conflict) is absent from the JSON and stays unknown, never a default (bj6.33).
   for (const f of Object.keys(base)) if (!(f in m.base)) base[f] = undefined;
-  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base), ...(m.lone ? { lone: m.lone } : {}) };
+  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base) };
 }
 
 /** A restore line's mark (bj6.186), as a LocalTask field; exported for the fake store. @param {unknown} meta the stored meta, parsed or not @returns {{ restores?: string }} */
@@ -176,18 +176,21 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
 /**
  * The line read against its meta. A blank line is no task yet (null). A linked one keeps its last synced title:
  * Vikunja takes no empty title, and a blank line is no deletion. An undo can leave one (live run, bj6.17).
- * Thymer has no start without a due date, so a start alone is written as one date: a lone date of a task
- * whose base is start-only reads as its start (bj6.22). `lone` says it for the date `update` wrote, until
- * `setMeta` gives the base that says it too (thymer-todo-r94).
- * @param {Task} task @param {{ base: Task, lone?: Meta["lone"] } | null} meta @returns {Task | null}
+ * A single date on a line is the due date. Only a range states a start: else it is the link's (thymer-todo-wy8).
+ * @param {Task} task @param {{ v: number, base: Task } | null} meta @returns {Task | null}
  */
 function untitled(task, meta) {
   const b = meta?.base;
-  const d = task.start === null ? task.due : null;
-  const isStart = !!b && d !== null && (meta.lone?.date === d ? meta.lone.role === "start" : typeof b.start === "string" && b.due === null);
-  const t = isStart ? { ...task, start: d, due: null } : task;
+  let t = task;
+  if (meta && b && t.start === null && typeof b.start === "string") {
+    // 0.1.0 wrote a start alone as the line's date; such a link is `v: 1` until that date is off the line
+    t = meta.v === 1 && b.due === null && t.due !== null ? { ...t, start: t.due, due: null } : { ...t, start: b.start };
+  }
   return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
 }
+
+/** @param {Meta | null} m Is the link's task a start with no due date? */
+const startOnly = (m) => !!m && typeof m.base.start === "string" && m.base.due === null;
 
 /** @param {PluginLineItem[]} lines @returns {Claim | null} The first top-level line that claims a role. */
 function claimOf(lines) {
@@ -314,13 +317,13 @@ function stamp(DT, s) {
   return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
 }
 /**
- * The first datetime segment with a date holds the dates. A start alone is written as one date; `untitled` reads it back.
+ * The first datetime segment with a date holds the dates: the due date, or the range from start to due. A start with
+ * no due date is not on the line.
  * @param {Seg[]} segs @param {string | null} start @param {string | null} due @param {Sdk["DateTime"]} DT
  */
 function setDates(segs, start, due, DT) {
   const i = dateAt(segs, DT);
-  const first = start ?? due;
-  const seg = first === null ? null : { type: "datetime", text: (start !== null && due !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, first)).value() };
+  const seg = due === null ? null : { type: "datetime", text: (start !== null ? stamp(DT, start).setRangeEnd(stamp(DT, due)) : stamp(DT, due)).value() };
   if (i >= 0) return seg ? [...segs.slice(0, i), seg, ...segs.slice(i + 1)] : without(segs, (s) => s === segs[i]);
   return seg ? [...segs, ...(endsWithSpace(segs) ? [] : [tx(" ")]), seg] : segs;
 }
@@ -619,25 +622,13 @@ export function createTaskStore(sdk) {
     if (!line || (guid !== undefined && line.guid !== guid)) return;
     // From here: compare and start every setter in one synchronous run, as `update`.
     const read = readLine(sdk, line, []).task;
-    const old = readMeta(line.props?.[META_KEY]);
+    const now = meta ?? readMeta(line.props?.[META_KEY]);
     const mark = anew ? null : markOf(line, rec);
     const fields = readFields(rec, sdk.DateTime);
     if (!Object.keys(fields).length) return;
-    let task = untitled(read, old) ?? read;
-    if (meta) {
-      // A lone date is a start where the new meta holds it as one (thymer-todo-beg), where the start field does, or
-      // where it was one and the base start stayed. A date the meta holds as due is due (thymer-todo-wy8).
-      const b = meta.base;
-      const d = read.start === null ? read.due : null;
-      const start = d !== null && b.due !== d && (b.start === d || fields.start === d || (task.start === d && (b.start === old?.base.start || mark?.start === d)));
-      task = { ...(untitled(read, meta) ?? read), ...(d === null ? {} : start ? { start: d, due: null } : { start: null, due: d }) };
-    }
+    const task = untitled(read, now) ?? read;
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
-    // The meta says which role a lone date in a line has. A lone date it would read as the other role is not written:
-    // the fields take it, and the stamp holds what the line does show, so it is an edit there (thymer-todo-3y2, wy8).
-    const unheld = (want.start === null) !== (want.due === null)
-      && (untitled({ ...want, start: null, due: want.start ?? want.due }, meta ?? old)?.start ?? null) !== want.start;
     const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
     for (const k of tried) {
       try {
@@ -649,7 +640,7 @@ export function createTaskStore(sdk) {
     const token = lineToken(rec);
     if (token && token.text() !== line.guid) token.set(line.guid);
     let segments = /** @type {Seg[]} */ (line.segments);
-    if (!unheld && (want.start !== task.start || want.due !== task.due)) segments = setDates(segments, want.start, want.due, sdk.DateTime);
+    if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
     if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
     /** @type {Promise<unknown>[]} */ const jobs = [];
     if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
@@ -660,10 +651,12 @@ export function createTaskStore(sdk) {
     // A write that did not take: the stamp holds the value meant, and beside it what the field still holds, so that one
     // is no edit, another one is, and the next `setMeta`, under the lease, tries again (thymer-todo-2wn).
     const failed = tried.filter((k) => !same(held[k], to[k]));
-    const shown = unheld ? untitled(read, meta ?? old) ?? read : null;
+    // The stamp's dates are what the line reads as: a start the line cannot state, or drop, stays an edit in its field.
+    const after = readLine(sdk, /** @type {PluginLineItem} */ (/** @type {unknown} */ ({ segments, getTaskStatus: () => null })), []).task;
+    const shown = /** @type {Task} */ (untitled(after, now) ?? after);
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
-      ...(shown ? { start: shown.start, due: shown.due } : {}),
+      ...Object.fromEntries(/** @type {const} */ (["start", "due"]).filter((k) => k in held).map((k) => [k, shown[k]])),
       ...Object.fromEntries(failed.map((k) => [k, to[k]])),
       ...(failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}),
     });
@@ -671,6 +664,20 @@ export function createTaskStore(sdk) {
     // Another line's stamp is of values the fields no longer hold.
     for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
   }
+  /** Takes a lone date off the line where it is `start`, the 0.1.0 form of a start with no due date (thymer-todo-wy8).
+   * @param {string} op @param {PluginLineItem} line @param {string | null} start @returns {Promise<boolean>} true: the line holds no lone date now */
+  async function undate(op, line, start) {
+    const { task } = readLine(sdk, line, []);
+    if (task.start !== null || task.due === null) return task.due === null;
+    if (task.due !== start) return false;
+    ok(op, [await line.setSegments(/** @type {any} */ (setDates(/** @type {Seg[]} */ (line.segments), null, null, sdk.DateTime)))]);
+    return true;
+  }
+  /** The task lines of 0.1.0 links to a start with no due date. @param {Scanned[]} all */
+  const oldStarts = (all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
+    const m = readMeta(l.props?.[META_KEY]);
+    return m?.v === 1 && startOnly(m) && l.getTaskStatus() !== null;
+  });
   /** The records of the pair's collection whose main task has no stamp for the fields it sits in. @param {Scanned[]} all */
   const unfilled = (all) => all.filter(inScope).filter((s) => {
     const line = mainOf(s.lines);
@@ -917,17 +924,6 @@ export function createTaskStore(sdk) {
       if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
       if (move || changed.description !== undefined) tails.clear(); // moves and note edits reshape the cached tails
       /** @type {Promise<unknown>[]} */ const jobs = [];
-      // Which date a lone one is goes into the meta with the line: a run can stop before `setMeta` (thymer-todo-r94).
-      const b = readMeta(line.props?.[META_KEY])?.base;
-      if (b && (changed.start !== undefined || changed.due !== undefined)) {
-        const start = changed.start !== undefined ? changed.start : now.start;
-        const role = start === null ? "due" : "start";
-        const when = segments[dateAt(segments, sdk.DateTime)];
-        const differs = (start === null) !== ((changed.due !== undefined ? changed.due : now.due) === null) && role !== (typeof b.start === "string" && b.due === null ? "start" : "due");
-        const lone = differs && when ? { date: dateOf(new sdk.DateTime(when.text)), role } : undefined;
-        const meta = json(line.props?.[META_KEY]);
-        if (!same(lone, meta.lone)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...meta, lone })));
-      }
       if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
       const status = line.getTaskStatus();
       const finished = status === "done" || status === "canceled";
@@ -972,6 +968,9 @@ export function createTaskStore(sdk) {
           // the name stays: the link's meta must not wait for it (thymer-todo-4ne)
         }
       }
+      // A 0.1.0 start on the line comes off before the meta stops saying so. It stays `v: 1` where it cannot yet.
+      const old = readMeta(line.props?.[META_KEY]);
+      if (meta && old?.v === 1 && startOnly(old) && !(await undate("setMeta", line, /** @type {string} */ (meta.base.start))) && startOnly(meta)) meta = { ...meta, v: 1 };
       if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
       ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },
@@ -1156,7 +1155,7 @@ export function createTaskStore(sdk) {
       // deleted stays deleted, and Activate pair adds it again (thymer-todo-au1).
       const bare = !(/** @type {any} */ (col.getConfiguration()).fields ?? []).some((/** @type {any} */ f) => FIELDS_ADDED.some((x) => x.id === f.id));
       // Nothing an older build left and every field filled: no hold, so a load writes no lease.
-      if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+      if (!bare && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
       if (bare) await addViews("migrate", pair);
@@ -1240,6 +1239,13 @@ export function createTaskStore(sdk) {
             await leave(claim.line, s.rec);
           } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
+      }
+      // A 0.1.0 start leaves the line: the date first, then `v`, so a stop between reads the start from the meta. A line
+      // whose date is not that start was edited since: it keeps `v: 1` and is read as before until a sync.
+      for (const l of oldStarts(await scanPair(pair))) {
+        await hold();
+        const stored = json(l.props?.[META_KEY]);
+        if (await undate("migrate", l, /** @type {Meta} */ (readMeta(l.props?.[META_KEY])).base.start)) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, v: META_VERSION }))]);
       }
       // every main task without a stamp for its record gets its fields filled from the line
       for (const s of unfilled(await scanPair(pair))) {

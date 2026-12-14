@@ -56,6 +56,8 @@ are lines under it. A task that you type in any note stays where you typed it.
   are not synced. Indent them under the task.
 
 **Upgrade from an earlier build:** update every device before the first load.
+An older build stops syncing once this build has written a link.
+A load takes a start date with no due date off its task line.
 On load, the plugin moves each top-level task line of the old target record
 into a note of its own. It also moves its old state and log records out of
 your collection.
@@ -284,13 +286,23 @@ A **Sync now**, or the apply step of **Activate**, covers a run that was still
 waiting. A dry run or an audit does not. A last full run that lies in the
 future (the clock went back) counts as due.
 
+## Dates on a line
+
+A single date on a task line is the due date. A range states both the start and
+the due. A task with a start and no due has nothing on its line: the "Vikunja
+start" field shows the start.
+
+Changing or removing the line's date keeps the start. To remove a start date,
+clear that field, or remove it in Vikunja. A subtask has no fields, so remove its
+start date in Vikunja.
+
 ## What syncs
 
 Both ways:
 
 * title (plain text);
 * done (a canceled Thymer task counts as done);
-* due date, and start date (from a date range in the Thymer line);
+* due date and start date ([how a line shows them](#dates-on-a-line));
 * labels that are valid hashtags
   (letters and their combining marks, digits, `-` and `/`);
 * description (plain note lines directly under the task). Thymer drops many

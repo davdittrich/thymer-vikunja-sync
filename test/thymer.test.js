@@ -1316,7 +1316,7 @@ describe("Thymer adapter under the engine", () => {
     assert.notEqual(JSON.parse(w.t.raw(g).props[META]).vikunjaId, id);
   });
 
-  it("bj6.22: a start-only task keeps start and no due over a round trip; a date edit keeps it a start; a range adds the due", async () => {
+  it("bj6.22: a start-only task keeps start and no due over a round trip; a typed date is its due date; a range states both", async () => {
     const w = await world();
     const e = engine(w);
     const id = e.remote.seed(1, task({ title: "S", start: "2026-03-01" }));
@@ -1332,9 +1332,9 @@ describe("Thymer adapter under the engine", () => {
     const g = /** @type {string} */ (l?.guid);
     w.t.raw(g).segments = [tx("S "), day(2026, 3, 4)];
     await e.go();
-    assert.equal(e.remote.row(id)?.task.start, "2026-03-04");
-    assert.equal(e.remote.row(id)?.task.due, null);
-    e.remote.edit(id, { start: "2026-03-06" });
+    assert.equal(e.remote.row(id)?.task.start, "2026-03-01"); // a single date is the due date (thymer-todo-wy8)
+    assert.equal(e.remote.row(id)?.task.due, "2026-03-04");
+    e.remote.edit(id, { start: "2026-03-06", due: null });
     await e.go();
     assert.deepEqual([(await cur(w, g)).start, (await cur(w, g)).due], ["2026-03-06", null]);
     const range = FakeDateTime.dateOnly(2026, 2, 4).setRangeEnd(FakeDateTime.dateOnly(2026, 2, 9)).value();
@@ -1727,8 +1727,8 @@ describe("Thymer adapter: round G", () => {
 
   it("bj6.318: meta of a newer version keeps its version whatever its shape", async () => {
     const w = await world();
-    const g = w.t.addLine(w.target, { segments: [tx("A")], props: { [META]: JSON.stringify({ v: 2, links: [] }) } });
-    assert.equal((await row(w, g)).meta?.v, 2);
+    const g = w.t.addLine(w.target, { segments: [tx("A")], props: { [META]: JSON.stringify({ v: 3, links: [] }) } });
+    assert.equal((await row(w, g)).meta?.v, 3);
   });
 
   it("bj6.302: recordCollection finds the paired collection that holds a record", async () => {
@@ -2656,22 +2656,140 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.deepEqual([task.start, task.due, s.remote(a.id).start, s.remote(a.id).due], [null, "2026-03-09", "2026-03-06", "2026-03-10"]);
   });
 
-  for (const [from, to] of /** @type {const} */ ([["start", "due"], ["due", "start"], ["none", "start"]])) {
-    it(`thymer-todo-r94: a stop between update and setMeta keeps a date Vikunja moved from ${from} to ${to}`, async () => {
-      const s = await synced([{ title: "A", ...(from === "none" ? {} : { [from]: "2026-03-05" }) }]);
+  const at = (/** @type {number} */ d) => `2026-03-0${d}T10:00:00Z`;
+  for (const [from, to] of /** @type {Array<[Partial<Task>, Partial<Task>]>} */ ([
+    [{ start: "2026-03-05" }, { due: "2026-03-06" }],
+    [{ due: "2026-03-05" }, { start: "2026-03-06" }],
+    [{}, { start: "2026-03-06" }],
+    [{ start: "2026-03-04", due: "2026-03-05" }, { start: "2026-03-04" }],
+    [{ start: at(5) }, { due: at(6) }],
+    [{ due: at(5) }, { start: at(6) }],
+  ])) {
+    it(`thymer-todo-r94: a stop between update and setMeta keeps the dates, ${JSON.stringify(from)} to ${JSON.stringify(to)}`, async () => {
+      const s = await synced([{ title: "A", ...from }]);
       const [a] = s.at;
-      s.e.remote.edit(a.id, { ...(from === "none" ? {} : { [from]: null }), [to]: "2026-03-06" });
+      const meta = () => s.w.t.raw(a.guid).props[META];
+      const before = meta();
+      const none = { start: null, due: null };
+      s.e.remote.edit(a.id, { ...none, ...to });
       const setMeta = s.w.store.setMeta;
       s.w.store.setMeta = async () => { throw new Error("stopped"); };
       await assert.rejects(s.e.go(), /stopped/);
       s.w.store.setMeta = setMeta;
+      assert.equal(meta(), before, "update writes the line alone");
       await s.run();
       const task = await cur(s.w, a.guid);
-      const want = { start: null, due: null, [to]: "2026-03-06" };
+      const want = { ...none, ...to };
       assert.deepEqual([task.start, task.due, s.remote(a.id).start, s.remote(a.id).due], [want.start, want.due, want.start, want.due]);
       assert.deepEqual(await s.w.store.readLog(s.w.pair, "conflict"), []);
+      await s.quiet();
     });
   }
+
+  const dated = (/** @type {Raw} */ l) => l.segments.filter((x) => x.type === "datetime").length;
+
+  it("thymer-todo-wy8: a task with a start and no due has no date on its line; a date typed there is its due date", async () => {
+    const s = await synced([{ title: "A", start: "2026-03-05" }]);
+    const [a] = s.at;
+    assert.deepEqual([dated(s.w.t.raw(a.guid)), s.w.t.values(a.rec).vs_start, (await cur(s.w, a.guid)).start], [0, date(5), "2026-03-05"]);
+    s.w.t.raw(a.guid).segments = [tx("A "), day(2026, 3, 7)];
+    await s.run();
+    assert.deepEqual([s.remote(a.id).start, s.remote(a.id).due], ["2026-03-05", "2026-03-07"]);
+    await s.quiet();
+    s.w.t.raw(a.guid).segments = [tx("A")];
+    await s.run();
+    assert.deepEqual([s.remote(a.id).start, s.remote(a.id).due], ["2026-03-05", null]);
+    await s.quiet();
+  });
+
+  /** Two linked tasks with a start and no due, in the shape 0.1.0 left: the start as the line's date, `v: 1`, no fields.
+   * @param {Array<Partial<Task>>} [tasks] */
+  async function old(tasks = [{ title: "A", start: "2026-03-05" }, { title: "B", start: at(6), parent: 1 }]) {
+    const s = await synced(tasks);
+    for (const x of s.at) {
+      const raw = s.w.t.raw(x.guid);
+      const meta = JSON.parse(raw.props[META]);
+      const d = meta.base.start;
+      const when = d.includes("T") ? new Date(d) : null;
+      const stamp = when ? FakeDateTime.dateAndTime(when.getFullYear(), when.getMonth(), when.getDate(), when.getHours(), when.getMinutes(), 0) : FakeDateTime.dateOnly(2026, 2, Number(d.slice(8)));
+      raw.segments = [tx(`${meta.base.title} `), seg("datetime", stamp.value())];
+      raw.props[META] = JSON.stringify({ ...meta, v: 1 });
+      delete raw.props[FIELDS_META];
+    }
+    for (const k of ["vs_status", "vs_due", "vs_start", "vs_line"]) s.w.t.setValue(/** @type {any} */ (s.at[0]).rec, k, null);
+    s.w.t.reset();
+    s.e.remote.resetCounters();
+    return s;
+  }
+  const dates = (/** @type {any} */ s) => s.at.map((/** @type {any} */ x) => [s.remote(x.id).start, s.remote(x.id).due]);
+  const STARTS = [["2026-03-05", null], [at(6), null]];
+
+  it("thymer-todo-wy8: migrate moves a 0.1.0 start from the line's date to the field, and no sync writes it", async () => {
+    const s = await old();
+    await s.w.store.migrate(s.w.pair);
+    for (const x of s.at) {
+      const meta = JSON.parse(s.w.t.raw(x.guid).props[META]);
+      assert.deepEqual([dated(s.w.t.raw(x.guid)), meta.v, meta.base.due], [0, 2, null]);
+    }
+    assert.deepEqual(s.w.t.values(/** @type {any} */ (s.at[0]).rec).vs_start, date(5));
+    s.w.t.reset();
+    await s.w.store.migrate(s.w.pair);
+    assert.deepEqual(s.w.t.calls, [], "once");
+    await s.run();
+    assert.deepEqual([s.e.remote.writes, dates(s)], [0, STARTS]);
+    await s.quiet();
+  });
+
+  it("thymer-todo-wy8: a sync before migrate reads a 0.1.0 line's date as its start", async () => {
+    const s = await old();
+    await s.run();
+    assert.deepEqual([s.e.remote.writes, dates(s)], [0, STARTS]);
+  });
+
+  it("thymer-todo-wy8: a stop at any write of the conversion never turns a start into a due date", async () => {
+    const probe = await old();
+    await probe.w.store.migrate(probe.w.pair);
+    const ops = new Set(probe.w.t.calls.map((c) => c.op));
+    for (let n = 1; n <= probe.w.t.calls.length; n++) {
+      for (const again of [false, true]) {
+        const s = await old();
+        let left = n;
+        for (const op of ops) s.w.t.inject(op, () => { if (--left <= 0) throw new Error("stopped"); });
+        await s.w.store.migrate(s.w.pair).catch(() => {});
+        for (const op of ops) s.w.t.inject(op, undefined);
+        if (again) await s.w.store.migrate(s.w.pair);
+        await s.run();
+        await s.run();
+        assert.deepEqual([s.e.remote.writes, dates(s)], [0, STARTS], `stop at write ${n}, migrate again: ${again}`);
+      }
+    }
+  });
+
+  it("thymer-todo-wy8: a 0.1.0 start moved on the line and not yet synced stays a start", async () => {
+    const s = await old();
+    for (const x of s.at) s.w.t.raw(x.guid).segments = [tx("x "), day(2026, 3, 8)];
+    await s.w.store.migrate(s.w.pair);
+    await s.run();
+    assert.deepEqual(dates(s), [["2026-03-08", null], ["2026-03-08", null]]);
+    assert.deepEqual(s.at.map((x) => dated(s.w.t.raw(x.guid))), [0, 0]);
+    await s.quiet();
+  });
+
+  it("thymer-todo-wy8: a 0.1.0 start that conflicts keeps its reading until the pick", async () => {
+    const s = await old([{ title: "A", start: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.raw(a.guid).segments = [tx("A "), day(2026, 3, 8)];
+    s.e.remote.edit(a.id, { start: "2026-03-09", title: "B" });
+    await s.w.store.migrate(s.w.pair);
+    await s.run();
+    await s.run();
+    assert.deepEqual([(await cur(s.w, a.guid)).start, (await cur(s.w, a.guid)).due, dates(s)], ["2026-03-08", null, [["2026-03-09", null]]]);
+    const [row] = await s.w.store.readLog(s.w.pair, "conflict");
+    await s.w.store.pick(s.w.pair, "conflict", /** @type {string} */ (row?.id), "local");
+    await s.run();
+    assert.deepEqual([dates(s), dated(s.w.t.raw(a.guid))], [[["2026-03-08", null]], 0]);
+    await s.quiet();
+  });
 
   /** @typedef {{ start: string | null, due: string | null }} Dates */
   const iso = (/** @type {number} */ d) => `2026-03-0${d}`;
@@ -2690,8 +2808,8 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
               const d = line === "range" ? seg("datetime", FakeDateTime.dateOnly(2026, 2, 7).setRangeEnd(FakeDateTime.dateOnly(2026, 2, 8)).value()) : day(2026, 3, 7);
               s.w.t.raw(a.guid).segments = line === "none" ? [tx("A")] : [tx("A "), d];
             }
-            const lone = name === "start" ? pairOf(7, null) : pairOf(null, 7);
-            const read = { keep: b, none: pairOf(null, null), lone, range: pairOf(7, 8) }[/** @type {"keep"} */ (line)];
+            // only a range states a start; else it is the link data's. A lone date is the due date.
+            const read = { keep: b, none: { start: b.start, due: null }, lone: { start: b.start, due: iso(7) }, range: pairOf(7, 8) }[/** @type {"keep"} */ (line)];
             if (fs !== "keep") s.w.t.setValue(a.rec, "vs_start", fs === "set" ? date(2) : null);
             if (fd !== "keep") s.w.t.setValue(a.rec, "vs_due", fd === "set" ? date(9) : null);
             const field = { start: fs === "keep" ? b.start : fs === "set" ? iso(2) : null, due: fd === "keep" ? b.due : fd === "set" ? iso(9) : null };
