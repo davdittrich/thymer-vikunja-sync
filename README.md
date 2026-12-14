@@ -330,6 +330,12 @@ Both ways:
 * priority, in the field "Vikunja priority" ([views](#table-board-and-calendar-views)).
   An empty field changes nothing.
 
+A description edit in Thymer rewrites the Vikunja paragraphs whose lines
+changed, and leaves the rest as it is. A changed part can hold more than plain
+text: a link target, an image, a heading or a checklist. Then the plugin keeps
+the Vikunja text and shows a conflict, whatever side the pair prefers. "Keep
+Thymer" writes your text, and the changed parts lose their formatting.
+
 From Vikunja to Thymer only:
 
 * assignees, in the text field "Vikunja assignees" of a note's first top-level

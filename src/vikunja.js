@@ -6,7 +6,7 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { DATE_ONLY, HASHTAG, RESERVED_KINDS, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
+import { DATE_ONLY, HASHTAG, RESERVED_KINDS, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, storable, timer } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
@@ -111,8 +111,32 @@ const escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace
  */
 export function htmlToText(html) {
   // trimmed first: as with tags, an encoded indent stays (thymer-todo-mc5)
-  if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return decode(html.replace(/\r\n?/g, "\n").trim());
+  if (!HAS_TAG.test(html)) return decode(html.replace(/\r\n?/g, "\n").trim());
+  const { lines } = scan(html);
+  // Trim the blank edge lines, as normalize does (the first line's raw indent went in the scan).
+  let a = 0;
+  let b = lines.length;
+  while (a < b && !lines[a]) a++;
+  while (b > a && !lines[b - 1]) b--;
+  return lines.slice(a, b).join("\n");
+}
+
+const HAS_TAG = /<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i;
+/** Elements with no closing tag. */
+const VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
+
+/**
+ * htmlToText's scan over tags. It also splits the HTML into its top-level blocks (an element, or a run of text, at
+ * depth 0) and names the block each line was ended in (`owner`), so `splice` can keep the blocks whose lines did not
+ * change (thymer-todo-7gj). @param {string} html
+ */
+function scan(html) {
   /** @type {string[]} */ const lines = [];
+  /** @type {number[]} */ const owner = [];
+  /** @type {Array<{ start: number, end: number }>} */ const blocks = [];
+  /** @type {string[]} */ const open = []; // the elements open at this point, outermost first
+  let blk = -1;
+  let inText = false; // a text block at depth 0 runs on
   let cur = "";
   let bullet = false;
   let pre = false; // inside <pre>: each newline of the text ends a line, tabs stay
@@ -120,14 +144,31 @@ export function htmlToText(html) {
   let first = true; // no text line yet: the raw indent of the first one is dropped (an entity stays here; normalize trims it)
   const push = () => {
     lines.push(cur.trimEnd());
+    owner.push(blk);
     if (pre || cur.trim()) first = false;
     cur = "";
   };
   const flush = () => (cur.trim() ? push() : void (cur = ""));
+  /** @param {number} start */
+  const begin = (start) => {
+    blk = blocks.length;
+    blocks.push({ start, end: html.length });
+  };
   // Each branch is linear: an unclosed comment runs to the end, and a tag body stops at `<`.
   for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9:-]*)(?=[\s>]|\/>)[^<>]*>|[^<]+|</gi)) {
     const [tok, close, name] = m;
-    if (tok.startsWith("<!--")) continue;
+    const at = m.index;
+    if (tok.startsWith("<!--")) {
+      inText = false;
+      continue;
+    }
+    if (!open.length && !name) {
+      if (!inText && tok.trim()) {
+        begin(at);
+        inText = true;
+      }
+      if (inText) /** @type {{ end: number }} */ (blocks[blk]).end = at + tok.length;
+    }
     if (!name) {
       if (bullet && !cur.trim()) {
         cur = "- ";
@@ -152,19 +193,72 @@ export function htmlToText(html) {
       bullet = !close;
     } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr|td|th)$/.test(tag)) flush();
     if (tag === "pre") lead = pre = !close; // after the flush: a closing tag still flushes its last line as preformatted
+    // The block edges come after the flushes: a line a tag ends belongs to the block before it.
+    inText = false;
+    if (close) {
+      const i = open.lastIndexOf(tag);
+      if (i < 0) continue; // a stray closing tag: glue between blocks
+      open.length = i;
+      if (!open.length) /** @type {{ end: number }} */ (blocks[blk]).end = at + tok.length;
+      continue;
+    }
+    if (!open.length) begin(at);
+    if (!VOID.test(tag) && !tok.endsWith("/>")) open.push(tag);
+    else if (!open.length) /** @type {{ end: number }} */ (blocks[blk]).end = at + tok.length;
   }
   flush();
-  // Trim the blank edge lines, as normalize does (the first line's raw indent went in the scan).
-  let a = 0;
-  let b = lines.length;
-  while (a < b && !lines[a]) a++;
-  while (b > a && !lines[b - 1]) b--;
-  return lines.slice(a, b).join("\n");
+  return { lines, owner, blocks };
 }
 
 /** Plain lines to the editor's HTML: one paragraph per line. The text is in normal form: no tab, and no space opens its
  * first line, so htmlToText reads it back unchanged with no entity (bj6.191). @param {string} text */
-export const textToHtml = (text) => (text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""));
+export const textToHtml = (text) => (text === "" ? "" : paragraphs(text.replace(/\r\n?/g, "\n").split("\n")));
+/** @param {string[]} lines */
+const paragraphs = (lines) => lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
+/** A block the plain text holds all of: one paragraph of text, or nothing (thymer-todo-7gj). */
+const PLAIN = /^(?:<p>[^<]*<\/p>|\s*)$/i;
+
+/**
+ * The stored description HTML (no marker) with `text` in place of the top-level blocks whose lines changed; every other
+ * block stays byte for byte (thymer-todo-7gj). null: a block to replace holds more than plain text (a link target, an
+ * image, a heading, a checklist), and `force` (the user picked Thymer's text) is not set. A text with no tag holds
+ * nothing rich: it is written anew. The caller checks the result through the reader. @param {string} html @param {string}
+ * text in normal form @param {boolean} force
+ */
+export function splice(html, text, force) {
+  if (!HAS_TAG.test(html)) return textToHtml(text);
+  const { lines, owner, blocks } = scan(html);
+  // The lines in normal form, each with its block, edges trimmed as normalize trims the whole text.
+  /** @type {string[]} */ const O = [];
+  /** @type {number[]} */ const o = [];
+  lines.forEach((l, i) => storable(l).split("\n").forEach((s) => (O.push(s.trimEnd()), o.push(/** @type {number} */ (owner[i])))));
+  while (O.length && !O[0]?.trim()) (O.shift(), o.shift());
+  while (O.length && !O.at(-1)) (O.pop(), o.pop());
+  if (O.length) O[0] = /** @type {string} */ (O[0]).trimStart();
+  const N = text === "" ? [] : text.split("\n");
+  let p = 0;
+  while (p < O.length && p < N.length && O[p] === N[p]) p++;
+  let s = 0;
+  while (s < O.length - p && s < N.length - p && O[O.length - 1 - s] === N[N.length - 1 - s]) s++;
+  const b = O.length - s;
+  if (p === b && !(p > 0 && p < O.length && o[p - 1] === o[p])) {
+    // Lines added between two blocks: no block changes. Next to the block of a neighbour line: a block with no line of
+    // its own (an image paragraph) passed over would read as a blank line.
+    const at = p > 0 ? /** @type {{ end: number }} */ (blocks[/** @type {number} */ (o[p - 1])]).end : O.length ? /** @type {{ start: number }} */ (blocks[/** @type {number} */ (o[0])]).start : html.length;
+    return html.slice(0, at) + paragraphs(N.slice(p, N.length - s)) + html.slice(at);
+  }
+  // The blocks of the changed lines, or the block a new line splits, with all of their lines.
+  const first = /** @type {number} */ (o[p]);
+  const last = /** @type {number} */ (o[p === b ? p : b - 1]);
+  if (!force && blocks.slice(first, last + 1).some((k) => !PLAIN.test(html.slice(k.start, k.end)))) return null;
+  let a2 = p;
+  while (a2 > 0 && /** @type {number} */ (o[a2 - 1]) >= first) a2--;
+  let b2 = b;
+  while (b2 < O.length && /** @type {number} */ (o[b2]) <= last) b2++;
+  const { start } = /** @type {{ start: number }} */ (blocks[first]);
+  const { end } = /** @type {{ end: number }} */ (blocks[last]);
+  return html.slice(0, start) + paragraphs(N.slice(a2, N.length - (O.length - b2))) + html.slice(end);
+}
 
 /** A token after a `br` shares its paragraph: the `</p>` right after it stays. */
 const BR_TOKEN_END = /^<br[^>]*>\s*\[thymer:[^\]]*\](?:\s*<br\s*\/?>)?\s*<\/p>/i;
@@ -521,7 +615,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return id;
     },
 
-    async update(id, changed, expect, markerGuid, projectId) {
+    async update(id, changed, expect, markerGuid, projectId, force = false) {
       const raw = await getRaw(id);
       if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: the next run's join reads it as moved
       const cur = toRemote(raw);
@@ -540,7 +634,16 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const dropMarkerLabel = markerGuid !== undefined && rawLabels.some((l) => MARKER_LABEL.test(l.title));
       const marker = markerGuid === undefined ? cur.markerGuid : markerGuid;
-      if (changed.description !== undefined && changed.description !== cur.task.description) put("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
+      // Only the blocks whose lines changed are written anew, and only plain ones unless forced (thymer-todo-7gj). The
+      // result must read back as the text, or the next run would write it again: else it is refused, or forced whole.
+      let html = null;
+      const tail = marker ? `<p>[thymer:${marker}]</p>` : "";
+      const describe = changed.description !== undefined && changed.description !== cur.task.description;
+      if (describe) {
+        html = splice(withMarker(String(raw.description ?? ""), null), /** @type {string} */ (changed.description), force);
+        if (html !== null && toRemote({ ...raw, description: html + tail }).task.description !== changed.description) html = force ? textToHtml(/** @type {string} */ (changed.description)) : null;
+      }
+      if (html !== null) put("description", html + tail);
       // A dropped marker label may be the only place the marker is: write it to the description first (bj6.276).
       else if (marker !== cur.markerGuid || dropMarkerLabel) put("description", withMarker(String(raw.description ?? ""), marker));
       if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
@@ -559,7 +662,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         for (const p of have) if (p !== changed.parent) await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
         if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
       }
-      return "done";
+      return describe && html === null ? "refused" : "done"; // every other field is written
     },
 
     async park(id, kind, projectId) {

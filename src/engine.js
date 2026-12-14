@@ -52,7 +52,8 @@
  *   prefer: "none" | "thymer" | "vikunja", active: boolean }} Pair
  * @typedef {{ baseUrl: string, intervalMinutes: number, fullMinutes: number, pairs: Pair[] }} Config
  * @typedef {{ instance: string, until: number }} Lease
- * @typedef {{ guid: string, vikunjaId: number, field: keyof Task, local: any, remote: any, at?: number }} ConflictEntry
+ * @typedef {{ guid: string, vikunjaId: number, field: keyof Task, local: any, remote: any, at?: number, rich?: true }} ConflictEntry
+ *   `rich` (an addition, thymer-todo-7gj): a description conflict Vikunja's refusal opened; it waits for a pick.
  *   `at` (an addition, thymer-todo-xkj): when a history row was logged; the trim and the plugin order rows by it.
  * @typedef {{ guid: string, vikunjaId: number, side: "thymer" | "vikunja", recordGuid: string | null,
  *   at: number, reason: "deleted" | "delete-mode", survivor: Task, base: Task | null,
@@ -120,7 +121,7 @@
  *   list(projectId: number, opts?: { since?: string }): Promise<{ tasks: RemoteTask[], maxUpdated: string | null, onePage: boolean, needsFull: boolean }>,
  *   get(id: number): Promise<RemoteTask>,
  *   create(projectId: number, task: Task, markerGuid: string | null): Promise<number>,
- *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number): Promise<"done" | "stale">,
+ *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number, force?: boolean): Promise<"done" | "stale" | "refused">,
  *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<"done" | "stale">,
  *   remove(id: number, projectId?: number, expect?: Task): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
@@ -138,6 +139,9 @@
  *   `projectId` of `update`, `park` and `remove` (an addition, bj6.201, bj6.239): a task in another project is not the
  *   pair's; update, park and remove return "stale" with no write (bj6.281). With `projectId`, park and remove answer
  *   "done" for a task that is gone: nothing is left to park or delete (bj6.256, bj6.323).
+ *   `update` answers "refused" (an addition, thymer-todo-7gj) where the new description would rewrite a block that
+ *   holds more than plain text: every other field is written, the description is not. `force` (the user picked
+ *   Thymer's text) writes it anyway.
  *
  * @typedef {{ store: TaskStore, remote: TaskRemote, cache: Cache, instance: string,
  *   now: () => number, config: Config, authBaseUrl: string,
@@ -279,7 +283,7 @@ const BLANK = /(?! )[\t\f\v\p{Zs}]/gu;
 const DROPPED = new RegExp(`(?![\\t\\n])[\\p{Cc}${String.fromCodePoint(0x180e, 0x200b, 0x200c, 0x200d, 0xfeff, 0xfffc)}]`, "gu");
 
 /** The text as a Thymer line can hold it: newline is its line break, a blank still parts words. @param {unknown} s */
-const storable = (s) => String(s).replace(/\r\n?/g, "\n").replace(LINE_BREAK, "\n").replace(BLANK, " ").replace(DROPPED, "");
+export const storable = (s) => String(s).replace(/\r\n?/g, "\n").replace(LINE_BREAK, "\n").replace(BLANK, " ").replace(DROPPED, "");
 
 /**
  * The normal form both adapters use: every comparison runs on it, so a character Thymer cannot store is never read
@@ -961,11 +965,15 @@ async function run(pair, deps, opts, rep) {
   const logged = (f, v) => (f === "description" ? normalize({ description: /** @type {string} */ (v) }).description : v);
   /** The row still holds both sides' values; a 0.1.0 entry holds the raw description (bj6.125). @param {LogRow} row @param {keyof Task} f @param {Task} Lv @param {Task} Rv */
   const current = (row, f, Lv, Rv) => same(logged(f, row.entry.local), Lv[f]) && same(logged(f, row.entry.remote), Rv[f]);
+  /** A row of the field holds a description Vikunja refused to rewrite (thymer-todo-7gj). @param {string} guid @param {keyof Task} f */
+  const richOf = (guid, f) => conflictRows.some((row) => row.entry.guid === guid && row.entry.field === f && row.entry.rich === true);
   /** The side a conflict on `f` resolves to in this run: the preferred side, or the pick ticked on a current row; null
    * while it waits. The cycle check and the merge below both ask it (bj6.202).
    * @param {string} guid @param {keyof Task} f @param {Task} Lv @param {Task} Rv @returns {"local" | "remote" | null} */
   const sideOf = (guid, f, Lv, Rv) => {
-    if (pair.prefer !== "none") return pair.prefer === "thymer" ? "local" : "remote";
+    // A description Vikunja refused to rewrite waits for a pick under any preference: a preference is about values,
+    // not about losing a link or a checklist (thymer-todo-7gj, the user's decision).
+    if (pair.prefer !== "none" && !richOf(guid, f)) return pair.prefer === "thymer" ? "local" : "remote";
     // any current row's pick: another device's unpicked row of the field may be read later (thymer-todo-ued)
     for (const row of conflictRows) if (row.entry.guid === guid && row.entry.field === f && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
     return null;
@@ -1024,10 +1032,13 @@ async function run(pair, deps, opts, rep) {
     /** @type {typeof conflictRows} */ const drop = [];
     const rows = rowsOf.get(l.guid) ?? new Map();
     for (const [f, row] of rows) if (!m.conflicts.includes(/** @type {keyof Task} */ (f)) && !(f === "parent" && held.has(p))) drop.push(row);
+    let force = false; // the user picked Thymer's text over a description Vikunja refused to rewrite (thymer-todo-7gj)
     for (const f of m.conflicts) {
-      const entry = /** @type {ConflictEntry} */ ({ guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f] });
+      const rich = richOf(l.guid, f);
+      const entry = /** @type {ConflictEntry} */ ({ guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f], ...(rich ? { rich } : {}) });
       const row = rows.get(f);
       const side = sideOf(l.guid, f, Lv, Rv);
+      if (side === "local" && rich) force = true;
       if (side) {
         const winner = side === "local" ? Lv[f] : Rv[f];
         put(side === "local" ? toRemote : toLocal, f, winner);
@@ -1065,7 +1076,7 @@ async function run(pair, deps, opts, rep) {
         if (has(toRemote) || p.needMarker) {
           let res;
           try {
-            res = await remote.update(r.id, toRemote, r.task, p.needMarker ? l.guid : undefined, pair.projectId);
+            res = await remote.update(r.id, toRemote, r.task, p.needMarker ? l.guid : undefined, pair.projectId, force);
           } catch (e) {
             if (isTyped(e) && e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
@@ -1082,6 +1093,17 @@ async function run(pair, deps, opts, rep) {
             await unlog();
             return;
           }
+          if (res === "refused") {
+            // Vikunja's description holds what Thymer's text cannot (a link, an image, a checklist): it waits for a pick,
+            // and its base states none, so no later run reads either side as unchanged. The other fields are written.
+            const e = /** @type {ConflictEntry} */ ({ guid: l.guid, vikunjaId: r.id, field: "description", local: Lv.description, remote: Rv.description, rich: true });
+            const lost = hist.filter((_, i) => history[i]?.field === "description"); // its loser stays unwritten
+            if (lost.length) await store.dropLog(pair, "history", lost);
+            await store.log(pair, "conflict", e);
+            open.push(e);
+            counts.conflicts++;
+            put(nb, "description", undefined);
+          }
           if (has(toRemote)) counts.updated++;
         }
         if (has(toLocal)) {
@@ -1097,7 +1119,7 @@ async function run(pair, deps, opts, rep) {
         }
         if (p.unparkL) await store.park(l.guid, null, pair);
         if (p.unparkR) await remote.park(r.id, null, pair.projectId);
-        if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
+        if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
         if (p.mode === "match") counts.linked++;
         else if (p.mode !== "linked") counts.adopted++;
         if (drop.length) await store.dropLog(pair, "conflict", drop.map((row) => row.id));

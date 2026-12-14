@@ -1680,6 +1680,96 @@ describe("Vikunja adapter: round G", () => {
     eq(htmlToText("see <https://x.org/x>,\n\tnow"), "see <https://x.org/x>,\n\tnow", "no tag: plain text");
   });
 
+  describe("7gj: a Thymer description edit keeps what plain text cannot hold", () => {
+    const RICH = '<h2>Plan</h2><p>See <a href="https://x.example/doc">the doc</a></p><ul data-type="taskList"><li data-checked="true" data-type="taskItem"><label><input type="checkbox" checked></label><div><p>buy milk</p></div></li></ul><p><img src="https://x.example/i.png"></p>';
+    /** @param {string} html @param {(text: string) => string} edit @param {{ force?: boolean, extra?: Partial<Task>, marker?: string }} [o] */
+    const write = async (html, edit, o = {}) => {
+      const s = fakeServer();
+      const { remote } = make(s);
+      const id = s.seed(1, { title: "T", description: html });
+      const before = await remote.get(id);
+      const text = edit(before.task.description);
+      const res = await remote.update(id, { description: text, ...o.extra }, before.task, o.marker, 1, o.force);
+      const after = await remote.get(id);
+      return { res, html: String(s.raw(id).description), after, text, posts: s.calls("POST", /^\/tasks\/\d+$/).length };
+    };
+
+    it("a line added after the rich blocks keeps every block byte for byte", async () => {
+      const r = await write(RICH, (t) => `${t}\nnew line`);
+      const at = RICH.indexOf("<p><img"); // next to the last line's block: past the image it would read as a blank line
+      deep([r.res, r.html, r.after.task.description], ["done", `${RICH.slice(0, at)}<p>new line</p>${RICH.slice(at)}`, r.text]);
+    });
+
+    it("an edit of a plain paragraph between rich blocks rewrites that paragraph only", async () => {
+      const html = `<h2>Plan</h2><p>old</p>\n<p>keep</p><ul><li><p><a href="u">x</a></p></li></ul>`;
+      const r = await write(html, (t) => t.replace("old", "new & <b>"));
+      deep([r.res, r.html, r.after.task.description], ["done", `<h2>Plan</h2><p>new &amp; &lt;b&gt;</p>\n<p>keep</p><ul><li><p><a href="u">x</a></p></li></ul>`, r.text]);
+    });
+
+    it("an edit inside a rich block is refused: the description stays, every other field is written", async () => {
+      const r = await write(RICH, (t) => t.replace("the doc", "a doc"), { extra: { title: "T2" } });
+      deep([r.res, r.html, r.after.task.title], ["refused", RICH, "T2"]);
+    });
+
+    it("forced (the user picked Thymer), only the edited block loses its markup", async () => {
+      const r = await write(RICH, (t) => t.replace("the doc", "a doc"), { force: true });
+      eq(r.res, "done");
+      eq(r.html, RICH.replace('<p>See <a href="https://x.example/doc">the doc</a></p>', "<p>See a doc</p>"));
+      eq(r.after.task.description, r.text);
+    });
+
+    it("a stored text with no tag is written anew", async () => {
+      const r = await write("plain\nlines", (t) => `${t}\nmore`);
+      deep([r.res, r.html], ["done", "<p>plain</p><p>lines</p><p>more</p>"]);
+    });
+
+    it("no-break spaces, CRLF, entities, an empty paragraph and the marker paragraph", async () => {
+      const html = `<h1>H</h1>\r\n<p>a&nbsp;b &amp; c</p><p></p><p>x</p><p>[thymer:g1]</p>`;
+      const r = await write(html, (t) => t.replace("x", "y"));
+      deep([r.res, r.after.task.description, r.after.markerGuid], ["done", r.text, "g1"]);
+      assert.ok(r.html.startsWith(`<h1>H</h1>\r\n<p>a&nbsp;b &amp; c</p><p></p><p>y</p>`), r.html);
+      const blank = await write(html, (t) => t.replace("\n\nx", "\n\n\nx")); // one more blank line
+      deep([blank.res, blank.after.task.description], ["done", blank.text]);
+      assert.ok(blank.html.startsWith("<h1>H</h1>\r\n"), blank.html);
+    });
+
+    it("the next read equals the written text: an idle run writes nothing", async () => {
+      for (const [html, edit] of /** @type {Array<[string, (t: string) => string]>} */ ([[RICH, (t) => `${t}\nz`], ["<p>a</p><blockquote><p>q</p></blockquote>", (t) => `b\n${t}`]])) {
+        const r = await write(html, edit);
+        eq(r.res, "done");
+        eq(r.after.task.description, r.text);
+      }
+    });
+
+    it("property: an unchanged text never writes the description, and a rich block never goes without force", async () => {
+      const rich = ['<h3>H</h3>', '<p>x <a href="l">link</a></p>', '<ul data-type="taskList"><li data-checked="false"><p>t</p></li></ul>', '<p><img src="i"></p>', "<pre><code>c  d</code></pre>", "<blockquote><p>q</p></blockquote>", "<hr>"];
+      let seed = 7;
+      const rnd = (/** @type {number} */ n) => ((seed ^= seed << 13), (seed ^= seed >>> 17), (seed ^= seed << 5), (seed >>> 0) % n); // xorshift32
+      const seen = { same: 0, refused: 0, done: 0 };
+      for (let k = 0; k < 300; k++) {
+        const blocks = Array.from({ length: 1 + rnd(6) }, () => (rnd(2) ? /** @type {string} */ (rich[rnd(rich.length)]) : `<p>${["a", "b &amp; c", "", "d&nbsp;e"][rnd(4)]}</p>`));
+        const html = blocks.join(rnd(3) ? "" : "\n");
+        const s = fakeServer();
+        const { remote } = make(s);
+        const id = s.seed(1, { title: "T", description: html });
+        const before = await remote.get(id);
+        const lines = before.task.description ? before.task.description.split("\n") : [];
+        const edits = [(/** @type {string[]} */ l) => l, (/** @type {string[]} */ l) => [...l, "n"], (/** @type {string[]} */ l) => ["n", ...l], (/** @type {string[]} */ l) => l.map((x, i) => (i === rnd(l.length) ? `${x}!` : x)), (/** @type {string[]} */ l) => l.filter((_, i) => i !== rnd(l.length))];
+        const text = normalize({ description: (/** @type {(l: string[]) => string[]} */ (edits[rnd(edits.length)]))(lines).join("\n") }).description;
+        const res = await remote.update(id, { description: text }, before.task, undefined, 1);
+        const after = String(s.raw(id).description);
+        seen[text === before.task.description ? "same" : res === "refused" ? "refused" : "done"]++;
+        if (text === before.task.description) eq(after, html, `unchanged text, html ${html}`);
+        else if (res === "refused") eq(after, html, `refused, html ${html}`);
+        else {
+          eq((await remote.get(id)).task.description, text, `read back, html ${html}`);
+          for (const b of blocks) if (!/^<p>[^<]*<\/p>$/.test(b)) assert.ok(after.includes(b), `rich block ${b} kept, html ${html} -> ${after}`);
+        }
+      }
+      assert.ok(seen.same > 20 && seen.refused > 20 && seen.done > 20, JSON.stringify(seen)); // each outcome is tried
+    });
+  });
+
   it("mc5: a text with no tag decodes its entities, as one with tags does", () => {
     eq(htmlToText("Tom &amp; Jerry"), "Tom & Jerry");
     eq(htmlToText("<p>Tom &amp; Jerry</p>"), "Tom & Jerry");

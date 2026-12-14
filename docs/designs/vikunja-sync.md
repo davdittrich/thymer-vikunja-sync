@@ -341,7 +341,7 @@ form, so a value that converts the same way on both sides never looks changed.
 | done | status `done` or `canceled` | `done` | true or false |
 | due, start | first date in the line; a range gives start and due | `due_date`, `start_date` | a date, a UTC date-time to the second, or none |
 | labels | hashtag segments, reserved tags excluded | labels whose titles are valid hashtags (Q14), reserved labels excluded | lower-case, unique, sorted by code point |
-| description | plain leaf note lines directly under the task | `description` as plain text, marker removed | trimmed, line breaks as `\n`, no trailing blank on a line; blank characters as below |
+| description | plain leaf note lines directly under the task | `description` as plain text, marker removed; a write replaces only the top-level blocks whose lines changed, and refuses (`"refused"`) a block that is not one plain `<p>`: a description conflict that waits for a pick under any `prefer`, whose "Keep Thymer" forces the write (thymer-todo-7gj) | trimmed, line breaks as `\n`, no trailing blank on a line; blank characters as below |
 | parent | nearest ancestor task line in scope | the parent relation to a task in the pair | the parent's Vikunja ID, or none |
 | priority | the `vs_priority` field of a note's main task; every other line takes the link's | `priority` | 0 to 5, or not stated; never a default |
 | assignees | the link's; a main task's is the `vs_assignees` field's, and Vikunja's value always wins, so an edit there is written over at the next run | `assignees` names, else usernames | sorted, comma separated, or not stated |

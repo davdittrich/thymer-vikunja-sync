@@ -560,7 +560,7 @@ export function fakeRemote(opts = {}) {
   let nextId = 1;
   let clock = opts.clock ?? 1_700_000_000;
   let requests = 0;
-  /** @typedef {{ id: number, projectId: number, updated: number, task: Task, markerGuid: string | null, reserved: ReservedKind[], rawDue: string | null, rawStart: string | null,
+  /** @typedef {{ id: number, projectId: number, updated: number, task: Task, markerGuid: string | null, reserved: ReservedKind[], rawDue: string | null, rawStart: string | null, rich?: boolean,
    *   files?: Array<{ id: number, name: string, mime: string, size: number, data: ArrayBuffer }> }} Row */
   /** @type {Map<number, Row>} */ const rows = new Map();
 
@@ -672,7 +672,7 @@ export function fakeRemote(opts = {}) {
       if (mode === "lost") throw hooks.lostError();
       return id;
     },
-    async update(id, changed, expect, markerGuid, projectId) {
+    async update(id, changed, expect, markerGuid, projectId, force = false) {
       const mode = await hooks.enter("update", true);
       requests++;
       const r = rows.get(id);
@@ -680,8 +680,10 @@ export function fakeRemote(opts = {}) {
       if (projectId !== undefined && r.projectId !== projectId) return "stale"; // bj6.201
       // as the adapter: a marker write alone depends on no field, only on the task not being parked (thymer-todo-jdj)
       if (Object.keys(changed).length === 0 ? r.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(view(r).task, expect), expect, true)) return "stale";
+      // as the adapter: a rich description is not rewritten unless forced; every other field is (thymer-todo-7gj)
+      const refused = !!r.rich && !force && changed.description !== undefined && changed.description !== r.task.description;
       for (const f of ["title", "done", "due", "start", "description", "priority"]) {
-        if (!(f in changed)) continue;
+        if (!(f in changed) || (f === "description" && refused)) continue;
         /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
         if (f === "due") r.rawDue = raw(r.task.due);
         if (f === "start") r.rawStart = raw(r.task.start);
@@ -700,7 +702,7 @@ export function fakeRemote(opts = {}) {
         bump(r);
       }
       if (mode === "lost") throw hooks.lostError();
-      return "done";
+      return refused ? "refused" : "done";
     },
     async park(id, kind, projectId) {
       const mode = await hooks.enter("park", true);
@@ -802,6 +804,11 @@ export function fakeRemote(opts = {}) {
     /** @param {number} id @param {ReservedKind[]} reserved */ setReserved(id, reserved) {
       const r = rows.get(id);
       if (r) { r.reserved = [...reserved]; bump(r); }
+    },
+    /** The task's description holds a link, an image or a checklist: an edit is refused unless forced (thymer-todo-7gj). @param {number} id */
+    setRich(id) {
+      const r = rows.get(id);
+      if (r) r.rich = true;
     },
     /** @param {number} projectId */ tasks: (projectId) => [...rows.values()].filter((r) => r.projectId === projectId),
   });

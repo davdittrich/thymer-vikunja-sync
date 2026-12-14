@@ -2213,6 +2213,66 @@ describe("engine", () => {
     eq(ats.filter((t) => t >= 10_000).length, 300);
   });
 
+  it("7gj: a refused description write logs one conflict, writes the other fields, and waits under any preference", async () => {
+    for (const prefer of /** @type {const} */ (["none", "thymer", "vikunja"])) {
+      const w = await world({ pair: { prefer } });
+      const a = link(w, { title: "A", description: "rich" });
+      w.remote.setRich(a.id);
+      w.store.edit(a.guid, { title: "A2", description: "rich\nmore" });
+      const r = await run(w);
+      eq(r.counts.conflicts, 1, prefer);
+      deep([rt(w, a.id).title, rt(w, a.id).description], ["A2", "rich"], prefer);
+      deep(w.store.entries(w.pair, "conflict").map((e) => [e.entry.field, e.entry.local, e.entry.remote, e.entry.rich]), [["description", "rich\nmore", "rich", true]], prefer);
+      eq(w.store.entries(w.pair, "history").length, 0, prefer);
+      eq(lt(w, a.guid).description, "rich\nmore", `${prefer}: the Thymer text stays`);
+      reset(w);
+      const idle = await run(w);
+      deep([idle.counts.conflicts, w.store.writes, w.remote.writes], [1, 0, 0], `${prefer}: an idle run writes nothing`);
+    }
+  });
+
+  it("7gj: Keep Thymer rewrites the refused description; Keep Vikunja writes Vikunja's to Thymer", async () => {
+    for (const pick of /** @type {const} */ (["local", "remote"])) {
+      const w = await world({ pair: { prefer: "thymer" } });
+      const a = link(w, { title: "A", description: "rich" });
+      w.remote.setRich(a.id);
+      w.store.edit(a.guid, { description: "mine" });
+      await run(w);
+      w.store.tick(w.pair, "conflict", pick);
+      const r = await run(w);
+      eq(r.counts.conflicts, 0, pick);
+      const want = pick === "local" ? "mine" : "rich";
+      deep([rt(w, a.id).description, lt(w, a.guid).description], [want, want], pick);
+      eq(w.store.entries(w.pair, "conflict").length, 0, pick);
+      await settle(w);
+    }
+  });
+
+  it("7gj: property: a rich description never changes in Vikunja without a pick, no Thymer edit is lost, and the run after writes nothing", async () => {
+    const rand = mulberry32(17);
+    const pick = (/** @type {number} */ n) => Math.floor(rand() * n);
+    for (let k = 0; k < 40; k++) {
+      const w = await world({ pair: { prefer: /** @type {const} */ (["none", "thymer", "vikunja"])[pick(3)] ?? "none" } });
+      const ts = Array.from({ length: 1 + pick(4) }, (_, i) => link(w, { title: `T${i}`, description: `d${i}` }));
+      const rich = new Set(ts.filter(() => rand() < 0.5).map((t) => t.id));
+      for (const id of rich) w.remote.setRich(id);
+      /** @type {Map<string, string>} */ const mine = new Map(); // the Thymer edits: Vikunja changes no description here
+      for (const t of ts) {
+        if (rand() < 0.5) mine.set(t.guid, `d${k}\n${rand()}`);
+        const d = mine.get(t.guid);
+        if (d !== undefined) w.store.edit(t.guid, { description: d });
+        if (rand() < 0.3) w.store.edit(t.guid, { title: `N${k}` });
+        if (rand() < 0.2) w.remote.edit(t.id, { title: `V${k}` });
+      }
+      for (let n = 0; n < 2; n++) eq((await run(w)).halted, undefined);
+      for (const t of ts) if (rich.has(t.id)) eq(rt(w, t.id).description, `d${ts.indexOf(t)}`, `case ${k}: rich task ${t.id}`);
+      for (const t of ts) eq(lt(w, t.guid).description, mine.get(t.guid) ?? `d${ts.indexOf(t)}`, `case ${k}: the Thymer text of ${t.guid}`);
+      reset(w);
+      eq((await run(w)).halted, undefined);
+      deep([w.store.writes, w.remote.writes], [0, 0], `case ${k}: idle run`);
+    }
+  });
+
   it("dr1: a forbidden task write skips that task and halts nothing", async () => {
     for (const op of ["update", "create", "remove"]) {
       const w = await world({ pair: { deleteMode: "delete", prefer: "thymer" } });

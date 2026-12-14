@@ -747,8 +747,9 @@ var plugins = (() => {
       v
     ) }).description : v, "logged");
     const current = /* @__PURE__ */ __name((row, f, Lv, Rv) => same(logged(f, row.entry.local), Lv[f]) && same(logged(f, row.entry.remote), Rv[f]), "current");
+    const richOf = /* @__PURE__ */ __name((guid, f) => conflictRows.some((row) => row.entry.guid === guid && row.entry.field === f && row.entry.rich === true), "richOf");
     const sideOf = /* @__PURE__ */ __name((guid, f, Lv, Rv) => {
-      if (pair.prefer !== "none") return pair.prefer === "thymer" ? "local" : "remote";
+      if (pair.prefer !== "none" && !richOf(guid, f)) return pair.prefer === "thymer" ? "local" : "remote";
       for (const row of conflictRows) if (row.entry.guid === guid && row.entry.field === f && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
       return null;
     }, "sideOf");
@@ -797,13 +798,16 @@ var plugins = (() => {
         /** @type {keyof Task} */
         f
       ) && !(f === "parent" && held.has(p))) drop.push(row);
+      let force = false;
       for (const f of m.conflicts) {
+        const rich = richOf(l.guid, f);
         const entry = (
           /** @type {ConflictEntry} */
-          { guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f] }
+          { guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f], ...rich ? { rich } : {} }
         );
         const row = rows.get(f);
         const side = sideOf(l.guid, f, Lv, Rv);
+        if (side === "local" && rich) force = true;
         if (side) {
           const winner = side === "local" ? Lv[f] : Rv[f];
           put(side === "local" ? toRemote2 : toLocal, f, winner);
@@ -843,7 +847,7 @@ var plugins = (() => {
           if (has(toRemote2) || p.needMarker) {
             let res;
             try {
-              res = await remote.update(r.id, toRemote2, r.task, p.needMarker ? l.guid : void 0, pair.projectId);
+              res = await remote.update(r.id, toRemote2, r.task, p.needMarker ? l.guid : void 0, pair.projectId, force);
             } catch (e) {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
@@ -860,6 +864,18 @@ var plugins = (() => {
               await unlog();
               return;
             }
+            if (res === "refused") {
+              const e = (
+                /** @type {ConflictEntry} */
+                { guid: l.guid, vikunjaId: r.id, field: "description", local: Lv.description, remote: Rv.description, rich: true }
+              );
+              const lost = hist.filter((_, i) => history[i]?.field === "description");
+              if (lost.length) await store.dropLog(pair, "history", lost);
+              await store.log(pair, "conflict", e);
+              open.push(e);
+              counts.conflicts++;
+              put(nb, "description", void 0);
+            }
             if (has(toRemote2)) counts.updated++;
           }
           if (has(toLocal)) {
@@ -875,7 +891,7 @@ var plugins = (() => {
           }
           if (p.unparkL) await store.park(l.guid, null, pair);
           if (p.unparkR) await remote.park(r.id, null, pair.projectId);
-          if (needMeta) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
+          if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
           if (drop.length) await store.dropLog(pair, "conflict", drop.map((row) => row.id));
@@ -3055,8 +3071,24 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   var UNMARKED = `[${String.fromCodePoint(8203)}thymer:`;
   var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\[thymer:/g, UNMARKED), "escapeHtml");
   function htmlToText(html) {
-    if (!/<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i.test(html)) return decode(html.replace(/\r\n?/g, "\n").trim());
+    if (!HAS_TAG.test(html)) return decode(html.replace(/\r\n?/g, "\n").trim());
+    const { lines } = scan2(html);
+    let a = 0;
+    let b = lines.length;
+    while (a < b && !lines[a]) a++;
+    while (b > a && !lines[b - 1]) b--;
+    return lines.slice(a, b).join("\n");
+  }
+  __name(htmlToText, "htmlToText");
+  var HAS_TAG = /<(?:[!\/]|[a-z][a-z0-9:-]*(?=[\s>]|\/>))/i;
+  var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
+  function scan2(html) {
     const lines = [];
+    const owner = [];
+    const blocks = [];
+    const open = [];
+    let blk = -1;
+    let inText = false;
     let cur = "";
     let bullet = false;
     let pre = false;
@@ -3064,13 +3096,29 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     let first = true;
     const push = /* @__PURE__ */ __name(() => {
       lines.push(cur.trimEnd());
+      owner.push(blk);
       if (pre || cur.trim()) first = false;
       cur = "";
     }, "push");
     const flush = /* @__PURE__ */ __name(() => cur.trim() ? push() : void (cur = ""), "flush");
+    const begin = /* @__PURE__ */ __name((start) => {
+      blk = blocks.length;
+      blocks.push({ start, end: html.length });
+    }, "begin");
     for (const m of html.matchAll(/<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][a-z0-9:-]*)(?=[\s>]|\/>)[^<>]*>|[^<]+|</gi)) {
       const [tok, close, name] = m;
-      if (tok.startsWith("<!--")) continue;
+      const at = m.index;
+      if (tok.startsWith("<!--")) {
+        inText = false;
+        continue;
+      }
+      if (!open.length && !name) {
+        if (!inText && tok.trim()) {
+          begin(at);
+          inText = true;
+        }
+        if (inText) blocks[blk].end = at + tok.length;
+      }
       if (!name) {
         if (bullet && !cur.trim()) {
           cur = "- ";
@@ -3094,16 +3142,86 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         bullet = !close;
       } else if (/^(h[1-6]|div|blockquote|pre|ul|ol|table|tr|td|th)$/.test(tag)) flush();
       if (tag === "pre") lead = pre = !close;
+      inText = false;
+      if (close) {
+        const i = open.lastIndexOf(tag);
+        if (i < 0) continue;
+        open.length = i;
+        if (!open.length) blocks[blk].end = at + tok.length;
+        continue;
+      }
+      if (!open.length) begin(at);
+      if (!VOID.test(tag) && !tok.endsWith("/>")) open.push(tag);
+      else if (!open.length) blocks[blk].end = at + tok.length;
     }
     flush();
-    let a = 0;
-    let b = lines.length;
-    while (a < b && !lines[a]) a++;
-    while (b > a && !lines[b - 1]) b--;
-    return lines.slice(a, b).join("\n");
+    return { lines, owner, blocks };
   }
-  __name(htmlToText, "htmlToText");
-  var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : text.replace(/\r\n?/g, "\n").split("\n").map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "textToHtml");
+  __name(scan2, "scan");
+  var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : paragraphs(text.replace(/\r\n?/g, "\n").split("\n")), "textToHtml");
+  var paragraphs = /* @__PURE__ */ __name((lines) => lines.map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "paragraphs");
+  var PLAIN = /^(?:<p>[^<]*<\/p>|\s*)$/i;
+  function splice(html, text, force) {
+    if (!HAS_TAG.test(html)) return textToHtml(text);
+    const { lines, owner, blocks } = scan2(html);
+    const O = [];
+    const o = [];
+    lines.forEach((l, i) => storable(l).split("\n").forEach((s2) => (O.push(s2.trimEnd()), o.push(
+      /** @type {number} */
+      owner[i]
+    ))));
+    while (O.length && !O[0]?.trim()) O.shift(), o.shift();
+    while (O.length && !O.at(-1)) O.pop(), o.pop();
+    if (O.length) O[0] = /** @type {string} */
+    O[0].trimStart();
+    const N = text === "" ? [] : text.split("\n");
+    let p = 0;
+    while (p < O.length && p < N.length && O[p] === N[p]) p++;
+    let s = 0;
+    while (s < O.length - p && s < N.length - p && O[O.length - 1 - s] === N[N.length - 1 - s]) s++;
+    const b = O.length - s;
+    if (p === b && !(p > 0 && p < O.length && o[p - 1] === o[p])) {
+      const at = p > 0 ? (
+        /** @type {{ end: number }} */
+        blocks[
+          /** @type {number} */
+          o[p - 1]
+        ].end
+      ) : O.length ? (
+        /** @type {{ start: number }} */
+        blocks[
+          /** @type {number} */
+          o[0]
+        ].start
+      ) : html.length;
+      return html.slice(0, at) + paragraphs(N.slice(p, N.length - s)) + html.slice(at);
+    }
+    const first = (
+      /** @type {number} */
+      o[p]
+    );
+    const last = (
+      /** @type {number} */
+      o[p === b ? p : b - 1]
+    );
+    if (!force && blocks.slice(first, last + 1).some((k) => !PLAIN.test(html.slice(k.start, k.end)))) return null;
+    let a2 = p;
+    while (a2 > 0 && /** @type {number} */
+    o[a2 - 1] >= first) a2--;
+    let b2 = b;
+    while (b2 < O.length && /** @type {number} */
+    o[b2] <= last) b2++;
+    const { start } = (
+      /** @type {{ start: number }} */
+      blocks[first]
+    );
+    const { end } = (
+      /** @type {{ end: number }} */
+      blocks[last]
+    );
+    return html.slice(0, start) + paragraphs(N.slice(a2, N.length - (O.length - b2))) + html.slice(end);
+  }
+  __name(splice, "splice");
   var BR_TOKEN_END = /^<br[^>]*>\s*\[thymer:[^\]]*\](?:\s*<br\s*\/?>)?\s*<\/p>/i;
   var OLD_ESCAPE = /&#0*91;(?=thymer:)/gi;
   var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(OLD_ESCAPE, UNMARKED).replace(COMMENT, "").replace(TOKEN_TAIL, (m) => BR_TOKEN_END.test(m) ? "</p>" : "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
@@ -3408,7 +3526,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         if (t.parent !== null) await addParent(id, t.parent);
         return id;
       },
-      async update(id, changed, expect, markerGuid, projectId) {
+      async update(id, changed, expect, markerGuid, projectId, force = false) {
         const raw = await getRaw(id);
         if (!raw || outside(raw, projectId)) return "stale";
         const cur = toRemote(raw);
@@ -3426,7 +3544,22 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         );
         const dropMarkerLabel = markerGuid !== void 0 && rawLabels.some((l) => MARKER_LABEL.test(l.title));
         const marker = markerGuid === void 0 ? cur.markerGuid : markerGuid;
-        if (changed.description !== void 0 && changed.description !== cur.task.description) put2("description", textToHtml(changed.description) + (marker ? `<p>[thymer:${marker}]</p>` : ""));
+        let html = null;
+        const tail2 = marker ? `<p>[thymer:${marker}]</p>` : "";
+        const describe2 = changed.description !== void 0 && changed.description !== cur.task.description;
+        if (describe2) {
+          html = splice(
+            withMarker(String(raw.description ?? ""), null),
+            /** @type {string} */
+            changed.description,
+            force
+          );
+          if (html !== null && toRemote({ ...raw, description: html + tail2 }).task.description !== changed.description) html = force ? textToHtml(
+            /** @type {string} */
+            changed.description
+          ) : null;
+        }
+        if (html !== null) put2("description", html + tail2);
         else if (marker !== cur.markerGuid || dropMarkerLabel) put2("description", withMarker(String(raw.description ?? ""), marker));
         if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
         const relabel = changed.labels !== void 0 && !same(changed.labels, cur.task.labels);
@@ -3445,7 +3578,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
           for (const p of have) if (p !== changed.parent) await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
           if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
         }
-        return "done";
+        return describe2 && html === null ? "refused" : "done";
       },
       async park(id, kind, projectId) {
         let raw;
