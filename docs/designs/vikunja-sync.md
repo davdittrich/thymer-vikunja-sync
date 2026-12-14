@@ -658,7 +658,8 @@ older build wrote has no such field and counts only in the pair's records.
 
 `migrate` moves an older build's state claim line into a fresh page of the data
 collection. Lines indented under it move up one level first and stay with the
-user. The two log records move there whole. The claim line names the
+user. Of several state claims only the winning one moves; the others give up
+their tasks and then their role. The two log records move there whole. The claim line names the
 record it left (`from`) until that record is trashed or kept, so a load after a
 crash finishes the step.
 

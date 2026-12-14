@@ -863,9 +863,14 @@ export function createTaskStore(sdk) {
         await leave(line, typeof from === "string" && (await inCollection(pair, from, true)) ? data.getRecord(from) : null);
       }
       for (const role of ROLES) {
-        for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
+        let todo = claims(all, pair, role);
+        const [winner] = todo;
+        // A moved line gets a new record GUID and with it a new rank, so one target claim stays, and the others give up
+        // theirs first: a crash never leaves a loser to take over (thymer-todo-khb).
+        todo = role === "target" && todo.some((x) => x.inPair) ? todo.reverse() : todo.filter((x) => x.inPair);
+        for (const s of todo) {
           const claim = /** @type {Claim} */ (s.claim);
-          if (role === "target") {
+          if (role === "target" && s.inPair) {
             // What the user indented under the reserved line would leave for the data collection with it: up first.
             /** @type {PluginLineItem | null} */ let after = claim.line;
             for (const k of s.lines.filter((l) => l.parent_guid === claim.line.guid)) {
@@ -882,6 +887,11 @@ export function createTaskStore(sdk) {
             }
           }
           await hold();
+          if (role === "target" && s !== winner) {
+            ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, null)]);
+            continue;
+          }
+          if (!s.inPair) continue;
           const home = await dataCollection(data, "migrate");
           // the claim names its collection before it leaves it
           ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);

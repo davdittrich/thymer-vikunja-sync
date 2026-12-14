@@ -1914,6 +1914,25 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal(w.t.kids(w.t.raw(claim).rec, claim).length, 0);
   });
 
+  it("thymer-todo-khb: of two target claims the winner stays the winner, and the other only gives up its tasks", async () => {
+    const SERVER = `${META}.server`;
+    for (const moved of [false, true]) {
+      const { w, claim } = await old(false);
+      if (moved) await w.store.migrate(w.pair); // the winner already sits in the data collection
+      const second = w.t.addRecord("C1", "Vikunja: again");
+      const other = w.t.claim(second, "target");
+      w.t.raw(other).props[SERVER] = JSON.stringify("https://other.example");
+      const g = w.t.addLine(second, { segments: [tx("Gamma")] });
+      const winner = (await w.store.roles(w.pair)).target[0];
+      assert.equal(winner, w.t.raw(claim).rec);
+      await w.store.migrate(w.pair);
+      const roles = await w.store.roles(w.pair);
+      assert.deepEqual([roles.target, roles.server], [[w.t.raw(claim).rec], "https://v.example"]);
+      assert.equal(w.t.raw(other).props[ROLE], undefined);
+      assert.deepEqual([w.t.name(w.t.raw(g).rec), w.t.colOf(w.t.raw(g).rec), w.t.kids(second)], ["Gamma", "C1", [other]]);
+    }
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

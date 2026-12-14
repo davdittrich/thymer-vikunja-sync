@@ -2032,12 +2032,15 @@ ${logRole(kind)}`;
             await leave(line, typeof from === "string" && await inCollection(pair, from, true) ? data.getRecord(from) : null);
           }
           for (const role of ROLES) {
-            for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
+            let todo = claims(all, pair, role);
+            const [winner] = todo;
+            todo = role === "target" && todo.some((x) => x.inPair) ? todo.reverse() : todo.filter((x) => x.inPair);
+            for (const s of todo) {
               const claim = (
                 /** @type {Claim} */
                 s.claim
               );
-              if (role === "target") {
+              if (role === "target" && s.inPair) {
                 let after = claim.line;
                 for (const k of s.lines.filter((l) => l.parent_guid === claim.line.guid)) {
                   await hold();
@@ -2053,6 +2056,11 @@ ${logRole(kind)}`;
                 }
               }
               await hold();
+              if (role === "target" && s !== winner) {
+                ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, null)]);
+                continue;
+              }
+              if (!s.inPair) continue;
               const home = await dataCollection(data, "migrate");
               ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
               if (role === "target") {
