@@ -2191,6 +2191,26 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.deepEqual(t.calls, []);
   });
 
+  it("thymer-todo-au1: a deleted view or field stays deleted at load; Activate adds it again", async () => {
+    const s = await synced([{ title: "A" }]);
+    const conf = s.w.t.conf("C1");
+    conf.views = conf.views.filter((/** @type {any} */ v) => v.id !== "vs_board");
+    conf.fields = conf.fields.filter((/** @type {any} */ f) => f.id !== "vs_start");
+    const ids = () => [s.w.t.conf("C1").fields.map((/** @type {any} */ f) => f.id), s.w.t.conf("C1").views.map((/** @type {any} */ v) => v.id)];
+    const before = ids();
+    await s.quiet();
+    assert.deepEqual(ids(), before);
+    await s.w.store.ensureRecords(s.w.pair, { activate: true });
+    assert.ok(ids()[0].includes("vs_start") && ids()[1].includes("vs_board"));
+  });
+
+  it("thymer-todo-au1: a collection with none of the fields gets them at load", async () => {
+    const s = await synced([{ title: "A" }]);
+    Object.assign(s.w.t.conf("C1"), { fields: [], views: [] });
+    await s.w.store.migrate(s.w.pair);
+    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [5, 2]);
+  });
+
   it("a synced main task fills the fields; a sub-task has none; a user field named like ours stays", async () => {
     const w = await world();
     w.t.conf("C1").fields.push({ id: "f1", label: "Vikunja status", type: "text", active: true, read_only: false });

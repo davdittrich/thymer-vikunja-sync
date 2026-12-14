@@ -62,10 +62,11 @@ your collection.
 
 ## Table and board views
 
-Activate pair, and each load after an upgrade, add to the collection the fields
-"Vikunja status", "Vikunja due", "Vikunja start" and "Vikunja labels". They
-also add the views "Table" and "Board", with the board grouped by status. Your
-own fields and views stay as they are.
+Activate pair adds to the collection the fields "Vikunja status", "Vikunja
+due", "Vikunja start" and "Vikunja labels". It also adds the views "Table" and
+"Board", with the board grouped by status. After an upgrade, a load does the
+same for a collection that has none of these fields. Your own fields and views
+stay as they are. A view or field of the plugin that you delete stays deleted.
 
 A fifth field, "Vikunja line", stands in no view: it records which task the
 other four show. Leave it alone.

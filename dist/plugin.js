@@ -2232,11 +2232,12 @@ ${logRole(kind)}`;
             s.claim.line
           )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
           const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
-          const { fields, views } = lacking(col.getConfiguration());
-          if (!fields.length && !views.length && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
+          const bare = !/** @type {any} */
+          (col.getConfiguration().fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
+          if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
           await hold();
           all = await scanPair(pair);
-          await addViews("migrate", pair);
+          if (bare) await addViews("migrate", pair);
           const leave = /* @__PURE__ */ __name(async (line, rec) => {
             if (rec) await trashIfEmpty(rec);
             ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);

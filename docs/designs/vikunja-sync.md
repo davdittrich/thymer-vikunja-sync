@@ -624,8 +624,10 @@ address.
 
 ### Record fields (table and board views)
 
-`ensureRecords(activate)` and `migrate` add four fields and two views to the
-pair's collection, each only when its ID is missing. The fields are
+`ensureRecords(activate)` adds four fields and two views to the pair's
+collection, each only when its ID is missing. `migrate` does so only for a
+collection with none of the fields, so a deletion by the user holds. The fields
+are
 `vs_status` (choice: Open or Done), `vs_due`, `vs_start` and `vs_labels`. The
 views are `vs_table` and `vs_board`. The user's own fields and views never
 change. A fifth field, `vs_line`, is in no view: it names the line whose values

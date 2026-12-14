@@ -1097,12 +1097,14 @@ export function createTaskStore(sdk) {
       const left = (/** @type {Scanned[]} */ from) => claims(from, pair, "target").map((s) => /** @type {Claim} */ (s.claim).line).filter((l) => l.props?.[FROM_KEY] !== undefined);
       // An older build's records may sit in the data collection already, their lines still tasks.
       const logRecords = (/** @type {Scanned[]} */ from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")];
-      const { fields, views } = lacking(col.getConfiguration());
+      // At load the fields and views go only into a collection that has none of the fields: a view or field the user
+      // deleted stays deleted, and Activate pair adds it again (thymer-todo-au1).
+      const bare = !(/** @type {any} */ (col.getConfiguration()).fields ?? []).some((/** @type {any} */ f) => FIELDS_ADDED.some((x) => x.id === f.id));
       // Nothing an older build left and every field filled: no hold, so a load writes no lease.
-      if (!fields.length && !views.length && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
+      if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
-      await addViews("migrate", pair);
+      if (bare) await addViews("migrate", pair);
       /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
       const leave = async (line, rec) => {
         if (rec) await trashIfEmpty(rec); // the user's own lines keep it
