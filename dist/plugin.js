@@ -2289,7 +2289,7 @@ ${logRole(kind)}`;
           }, "stamp");
           await stamp2(FORGETTING);
           for (const s of all.filter(inScope)) {
-            for (const l of s.lines) if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) ok("forgetLinks", [await l.setMetaProperty(META_KEY, null)]);
+            for (const l of s.lines) if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
           }
           for (const s of claims(all, pair, "tombstones")) {
             for (const l of s.lines) {

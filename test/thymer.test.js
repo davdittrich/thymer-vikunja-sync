@@ -2718,6 +2718,17 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
 
   it("thymer-todo-e3n: a restore stopped after its tombstone is dropped keeps the start", () => stoppedRestore((s) => s.e.remote, "create"));
 
+  it("thymer-todo-git: after forget links a start-only line still states its start, and no conflict opens", async () => {
+    const s = await synced([{ title: "A", start: "2026-03-05" }, { title: "B", start: "2026-03-06", parent: 1 }]);
+    await s.w.store.forgetLinks(s.w.pair);
+    await s.w.store.forgetLinks(s.w.pair); // a second pass keeps what the first kept
+    s.e.remote.resetCounters();
+    await s.run({ allowInitialMatch: true });
+    assert.deepEqual([made(s), await s.w.store.readLog(s.w.pair, "conflict")], [[["2026-03-05", null], ["2026-03-06", null]], []]);
+    for (const [x, start] of /** @type {const} */ ([[s.at[0], "2026-03-05"], [s.at[1], "2026-03-06"]])) assert.equal((await cur(s.w, /** @type {any} */ (x).guid)).start, start);
+    await s.quiet();
+  });
+
   it("thymer-todo-h1o: a copy of a line that carries its meta makes a task with the start", async () => {
     const s = await synced([{ title: "A", start: "2026-03-05" }]);
     const [a] = s.at;

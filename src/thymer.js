@@ -1138,7 +1138,7 @@ export function createTaskStore(sdk) {
       await stamp(FORGETTING);
       for (const s of all.filter(inScope)) {
         // A restore mark stays: it names a tombstone row, not a Vikunja task, and without it a retry makes a second line (bj6.250).
-        for (const l of s.lines) if (l.props?.[META_KEY] !== undefined && !restoresOf(l.props[META_KEY]).restores) ok("forgetLinks", [await l.setMetaProperty(META_KEY, null)]);
+        for (const l of s.lines) if (l.props?.[META_KEY] !== undefined && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
       }
       for (const s of claims(all, pair, "tombstones")) {
         for (const l of s.lines) {
