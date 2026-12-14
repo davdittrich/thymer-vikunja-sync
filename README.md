@@ -50,7 +50,8 @@ are lines under it. A task that you type in any note stays where you typed it.
   A subtask never renames the note of its parent.
 * A note that keeps only empty lines, after its task was deleted or moved
   out, goes to the trash. So a trashed task note counts as deleted
-  tasks. A note with a field value that you set stays.
+  tasks. A note with a field value that you set stays, and so does a note
+  that something links to.
 * Lines that you type in a task note below the task line, at the same level,
   are not synced. Indent them under the task.
 

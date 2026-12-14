@@ -63,6 +63,7 @@ function fakeSdk() {
   /** @type {Array<{ type: string, parent: string | null, props: any, segments: any }>} */ const created = [];
   /** @type {{ afterMove: null | ((raw: Raw) => void) }} */
   const hooks = { afterMove: null };
+  /** Records that something links to. @type {Set<string>} */ const referred = new Set();
   /** Read counts: a full scan is one getAllRecords; lineSnapshots counts the line views that getLineItems, getLineItem and getTreeContext build (their real cost). */
   const reads = { getAllRecords: 0, getLineItems: 0, getTreeContext: 0, lineSnapshots: 0, parentGuid: 0 };
 
@@ -164,6 +165,7 @@ function fakeSdk() {
         recObjs.delete(guid);
       }),
       moveToCollection: async (/** @type {any} */ col) => write("moveToCollection", guid, () => { r.col = col.getGuid(); return true; }),
+      getBackReferenceRecords: async () => (referred.has(guid) ? [{}] : []),
       // The collection's active fields; a property is read and written by its field id.
       getAllProperties: () => (/** @type {any[]} */ (cols.find((c) => c.guid === r.col)?.conf.fields ?? [])).filter((f) => f.active !== false).map((f) => {
         const put = (/** @type {any} */ v) => write("setValue", guid, () => { r.values = { ...r.values, [f.id]: v }; });
@@ -261,6 +263,7 @@ function fakeSdk() {
         place(l, /** @type {string} */ (p), kidsOf(rec, /** @type {string} */ (p)).at(-1) ?? null);
       }
     },
+    /** The user links to a record from elsewhere. @param {string} rec */ refer(rec) { referred.add(rec); },
     /** The user drags a line to the top of its level. @param {string} guid */ toTop(guid) {
       const raw = /** @type {Raw} */ (lines.get(guid));
       const sibs = kidsOf(raw.rec, raw.parent);
@@ -2067,6 +2070,20 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     w.t.inject("createLineItem", null);
     await assert.rejects(w.store.create(w.pair, task({ title: "B" }), null, null));
     assert.equal(w.t.name(spare), "B");
+  });
+
+  it("thymer-todo-6lc: an empty note with back references is not spare: not taken for a task, not trashed", async () => {
+    const w = await world();
+    const linked = w.t.addRecord("C1", "A");
+    w.t.refer(linked);
+    await w.store.list(w.pair);
+    const a = await w.store.create(w.pair, task({ title: "A" }), null, null);
+    assert.notEqual(w.t.raw(a).rec, linked);
+    const b = await w.store.create(w.pair, task({ title: "B" }), null, null);
+    const rec = w.t.raw(b).rec;
+    w.t.refer(rec);
+    await w.store.remove(b, w.pair);
+    assert.equal(w.t.name(rec), "B");
   });
 
   it("migrate that cannot move a line leaves it and no empty note", async () => {
