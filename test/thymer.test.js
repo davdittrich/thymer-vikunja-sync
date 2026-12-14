@@ -54,7 +54,7 @@ function fakeSdk() {
   let seq = 0;
   const gid = (/** @type {string} */ p) => `${p}${String(++seq).padStart(4, "0")}`;
   /** @type {Array<{ guid: string, name: string, conf: any }>} */ const cols = [];
-  /** @type {Map<string, { guid: string, name: string, col: string, kids: Map<string | null, string[]> }>} */ const recs = new Map();
+  /** @type {Map<string, { guid: string, name: string, col: string, kids: Map<string | null, string[]>, values?: Record<string, any> }>} */ const recs = new Map();
   /** @type {Map<string, Raw>} */ const lines = new Map();
   /** @type {Map<string, any>} */ const inject = new Map();
   /** Lines the record lists but data.getLineItem cannot find, as after an undo in the live app (bj6.16). @type {Set<string>} */ const hidden = new Set();
@@ -164,6 +164,11 @@ function fakeSdk() {
         recObjs.delete(guid);
       }),
       moveToCollection: async (/** @type {any} */ col) => write("moveToCollection", guid, () => { r.col = col.getGuid(); return true; }),
+      // The collection's active fields; a property is read and written by its field id.
+      getAllProperties: () => (/** @type {any[]} */ (cols.find((c) => c.guid === r.col)?.conf.fields ?? [])).filter((f) => f.active !== false).map((f) => ({
+        guid: f.id, name: f.label,
+        count: () => [r.values?.[f.id] ?? []].flat().length,
+      })),
       getLineItems: async () => {
         reads.getLineItems++;
         const all = flat(guid);
@@ -243,6 +248,9 @@ function fakeSdk() {
         place(l, /** @type {string} */ (p), kidsOf(rec, /** @type {string} */ (p)).at(-1) ?? null);
       }
     },
+    /** @param {string} col The collection's configuration, as it is now. */ conf: (col) => /** @type {any} */ (cols.find((c) => c.guid === col)).conf,
+    /** @param {string} rec @param {string} field @param {any} v The user sets a field of a record. */ setValue(rec, field, v) { const r = /** @type {any} */ (recs.get(rec)); r.values = { ...r.values, [field]: v }; },
+    /** @param {string} rec */ values: (rec) => recs.get(rec)?.values ?? {},
     /** @param {string} guid */ raw: (guid) => /** @type {Raw} */ (lines.get(guid)),
     /** @param {string} rec The record's name; undefined once it is trashed. */ name: (rec) => recs.get(rec)?.name,
     /** @param {string} rec @param {string} name The user renames a record. */ rename(rec, name) { /** @type {any} */ (recs.get(rec)).name = name; },
@@ -1767,6 +1775,17 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     w.t.raw(/** @type {string} */ (w.t.kids(role.rec)[1])).props[ROLE] = JSON.stringify({ role: "conflicts", projectId: 1 });
     await w.store.remove(role.guid);
     assert.equal(w.t.name(role.rec), "D", "a record with a role claim stays");
+  });
+
+  it("thymer-todo-39m: an emptied note with a field value of the user's stays; the plugin's and Thymer's own values do not count", async () => {
+    const w = await world();
+    const field = (/** @type {string} */ id, over = {}) => ({ id, label: id, type: "text", active: true, read_only: false, ...over });
+    w.t.conf("C1").fields = [...(w.t.conf("C1").fields ?? []), field("title"), field("updated_at", { read_only: true }), field("vs_status"), field("mine")];
+    const [kept, gone] = [await own(w, "A"), await own(w, "B")];
+    for (const { rec } of [kept, gone]) for (const id of ["title", "updated_at", "vs_status"]) w.t.setValue(rec, id, "x");
+    w.t.setValue(kept.rec, "mine", "keep me");
+    for (const { guid } of [kept, gone]) await w.store.remove(guid, w.pair);
+    assert.deepEqual([w.t.name(kept.rec), w.t.name(gone.rec)], ["A", undefined]);
   });
 
   it("a move under a task of another note trashes the emptied note; an unparented line stays in its note", async () => {

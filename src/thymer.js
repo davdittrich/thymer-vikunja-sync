@@ -417,10 +417,17 @@ export function createTaskStore(sdk) {
     if (!rec) throw storeError(op, `the record "${name}" was not created`);
     return rec;
   }
-  /** What a task leaves behind: a record with blank lines only goes to the trash, a role record never. @param {PluginRecord} rec */
+  /**
+   * What a task leaves behind: a record with blank lines only goes to the trash, a role record never, and one with a
+   * field value of the user's never. The title, what Thymer writes itself and the plugin's `vs_` fields are not the
+   * user's. @param {PluginRecord} rec
+   */
   async function trashIfEmpty(rec) {
     const lines = await rec.getLineItems(false);
-    if (!claimOf(lines) && lines.every(isBlankLine)) rec.trash();
+    if (claimOf(lines) || !lines.every(isBlankLine)) return;
+    const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? [])
+      .filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
+    if (!rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) rec.trash();
   }
   /** Move a line, its meta and the lines below it into a new record; a failed move leaves no empty record. @param {PluginLineItem} line @param {PluginCollectionAPI} col @param {string} name */
   async function moveOut(line, col, name) {

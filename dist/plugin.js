@@ -1603,7 +1603,9 @@ var plugins = (() => {
     __name(newRecord, "newRecord");
     async function trashIfEmpty(rec) {
       const lines = await rec.getLineItems(false);
-      if (!claimOf(lines) && lines.every(isBlankLine)) rec.trash();
+      if (claimOf(lines) || !lines.every(isBlankLine)) return;
+      const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? []).filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
+      if (!rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) rec.trash();
     }
     __name(trashIfEmpty, "trashIfEmpty");
     async function moveOut(line, col, name) {

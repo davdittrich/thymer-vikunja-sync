@@ -609,7 +609,9 @@ address.
     conflict waits, the stored values hold none, so the line keeps the last
     synced one (`named`) for that comparison.
 *   After a removal or a move, a source record that holds only empty lines and
-    is named as the task goes to the trash. A record with a role never does.
+    is named as the task goes to the trash. A record with a role never does, nor
+    one with a field value of the user's (the title, read-only fields and the
+    plugin's `vs_` fields do not count).
     An unparented line stays at the top level of its record.
 *   A trashed record reads as "gone": Thymer returns neither it nor its lines.
 *   On load, `migrate` moves each top-level task line of an old target record
