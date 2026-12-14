@@ -605,7 +605,9 @@ address.
     line or its status cannot be written, that record goes to the trash.
 *   The record follows the task's title: when the synced title changes, the
     record is renamed if it still has the old title and the line is its first
-    top-level task. A record that the user renamed keeps its name.
+    top-level task. A record that the user renamed keeps its name. While a title
+    conflict waits, the stored values hold none, so the line keeps the last
+    synced one (`named`) for that comparison.
 *   After a removal or a move, a source record that holds only empty lines and
     is named as the task goes to the trash. A record with a role never does.
     An unparented line stays at the top level of its record.

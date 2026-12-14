@@ -43,6 +43,8 @@ const SERVER_KEY = `${META_KEY}.server`;
 const CHOICE_KEY = `${META_KEY}.choice`;
 /** The settings panel's pick on a log entry line: "local", "remote", or true to restore. */
 const PICK_KEY = `${META_KEY}.pick`;
+/** The title a note was named after, on its task line, for the time the base holds none (thymer-todo-548). */
+const NAMED_KEY = `${META_KEY}.named`;
 /** The config custom field that marks a collection as the plugin's data. */
 const DATA_KEY = "vikunjaSyncData";
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -649,8 +651,10 @@ export function createTaskStore(sdk) {
 
     async setMeta(guid, meta) {
       const line = await fresh("setMeta", guid);
-      const was = readMeta(line.props?.[META_KEY])?.base.title;
+      // A waiting title conflict leaves the base without a title: the last synced one is kept aside until it has one again.
+      const was = readMeta(line.props?.[META_KEY])?.base.title ?? json(line.props?.[NAMED_KEY]);
       const title = meta?.base.title;
+      if (meta && title === undefined && was) ok("setMeta", [await line.setMetaProperty(NAMED_KEY, JSON.stringify(was))]);
       const rec = line.getRecord();
       // A note named as its task follows the task's title; a note the user renamed keeps its name. Renamed first: a
       // failed meta write is retried, and the old base no longer has to match.

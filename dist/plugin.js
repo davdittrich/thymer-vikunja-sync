@@ -1284,6 +1284,7 @@ var plugins = (() => {
   var SERVER_KEY = `${META_KEY}.server`;
   var CHOICE_KEY = `${META_KEY}.choice`;
   var PICK_KEY = `${META_KEY}.pick`;
+  var NAMED_KEY = `${META_KEY}.named`;
   var DATA_KEY = "vikunjaSyncData";
   var ROLES = (
     /** @type {const} */
@@ -1830,8 +1831,9 @@ var plugins = (() => {
         },
         async setMeta(guid, meta) {
           const line = await fresh("setMeta", guid);
-          const was = readMeta(line.props?.[META_KEY])?.base.title;
+          const was = readMeta(line.props?.[META_KEY])?.base.title ?? json(line.props?.[NAMED_KEY]);
           const title = meta?.base.title;
+          if (meta && title === void 0 && was) ok("setMeta", [await line.setMetaProperty(NAMED_KEY, JSON.stringify(was))]);
           const rec = line.getRecord();
           if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
             const name = rec.prop("title");

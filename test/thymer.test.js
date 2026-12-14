@@ -1722,6 +1722,19 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal(w.t.name(a.rec), "Mine");
   });
 
+  it("thymer-todo-548: the note still follows its task after a title conflict left the base without a title", async () => {
+    const w = await world();
+    const a = await own(w, "A");
+    const b = await own(w, "A");
+    w.t.rename(b.rec, "Mine");
+    for (const { guid } of [a, b]) {
+      await w.store.setMeta(guid, m({ title: undefined }));
+      await w.store.setMeta(guid, m({ title: undefined })); // a later run while the conflict waits
+      await w.store.setMeta(guid, m({ title: "B" }));
+    }
+    assert.deepEqual([w.t.name(a.rec), w.t.name(b.rec)], ["B", "Mine"]);
+  });
+
   it("a sub-task, or a later top-level task of the note, never renames the note", async () => {
     const w = await world();
     const a = await own(w, "A");
