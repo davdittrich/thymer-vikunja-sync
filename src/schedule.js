@@ -4,17 +4,21 @@
 /**
  * @typedef {"full" | "incremental"} RunKind
  * @typedef {{ visible: boolean, now: number, lastFull: number | null, fullMinutes: number,
- *   running: RunKind | null, pending: RunKind | null, authHalt: boolean, active: boolean }} ScheduleState
- *   One pair's state. `now` is epoch ms; the caller reads the clock.
+ *   running: RunKind | null, pending: RunKind | null, authHalt: boolean, active: boolean, woke: number | null }} ScheduleState
+ *   One pair's state. `now` is epoch ms; the caller reads the clock. `woke`: when a focus or visible event last asked
+ *   for a run.
  * @typedef {Pick<import("./engine.js").Report, "kind" | "mode" | "errors" | "halted">} FinishedReport
  * @typedef {{ type: "load" | "focus" | "visible" | "hidden" | "tick" | "token" }
  *   | { type: "command", kind?: RunKind, dry?: boolean }
  *   | { type: "finished", report: FinishedReport }} ScheduleEvent
  * @typedef {{ run?: RunKind, pending: RunKind | null,
- *   persist?: { lastFull: number }, halt?: "auth" | null }} Decision
+ *   persist?: { lastFull: number }, halt?: "auth" | null, woke?: number }} Decision
  *   `run`: start this run now. `pending`: the pending run afterwards. `persist`: values to
- *   save. `halt`: "auth" starts the auth halt, null ends it.
+ *   save. `halt`: "auth" starts the auth halt, null ends it. `woke`: the state's new `woke`.
  */
+
+/** One return to the window fires visibilitychange and focus this close together. */
+const WAKE_MS = 2_000;
 
 /**
  * @param {ScheduleState} state
@@ -51,12 +55,17 @@ export function decide(state, event) {
   const isDue = lastFull === null || lastFull > state.now || state.now - lastFull >= state.fullMinutes * 60_000;
   const auto = isDue ? "full" : "incremental";
   /** @type {RunKind | null} */
-  const want = command ? (event.kind ?? "full")
+  const asked = command ? (event.kind ?? "full")
     : event.type === "load" || event.type === "token" ? "full"
     : event.type === "focus" ? "incremental"
     : event.type === "visible" || event.type === "tick" ? auto
     : finished && pending ? (pending === "full" || isDue ? "full" : "incremental")
     : null;
+  const wake = event.type === "focus" || event.type === "visible";
+  // The second event of one return adds nothing, unless it asks for the due full run (focus came first).
+  const echo = wake && state.woke !== null && state.now >= state.woke && state.now - state.woke < WAKE_MS;
+  const want = echo && asked === "incremental" ? null : asked;
+  /** @type {number | undefined} */ let woke;
 
   /** @param {RunKind | null} a @param {RunKind | null} b @returns {RunKind | null} */
   const merge = (a, b) => (a === "full" || b === "full" ? "full" : (a ?? b));
@@ -66,6 +75,7 @@ export function decide(state, event) {
     pending,
     ...(persist ? { persist } : {}),
     ...(halt !== undefined ? { halt } : {}),
+    ...(woke !== undefined ? { woke } : {}),
   });
 
   if (want === null || authHalt) return out();
@@ -81,6 +91,7 @@ export function decide(state, event) {
     if (state.active && (event.type === "load" || event.type === "token")) pending = merge(pending, "full");
     return out();
   }
+  if (wake) woke = state.now;
   if (state.running && !finished) {
     pending = merge(pending, want);
     return out();

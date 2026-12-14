@@ -1389,7 +1389,9 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
         timer tick, a command, a finished run, a token change) goes to
         `schedule.decide`, and `plugin.js` carries out its answer: start a
         run of a given kind, keep one pending run, save `lastFull`, or
-        halt. The watermark stays in memory (`cache.watermark`); every load
+        halt. One return to the window fires two events: an incremental run
+        asked within 2 s of the last focus or visible event is dropped.
+        The watermark stays in memory (`cache.watermark`); every load
         starts with a full run. The tick is `setInterval(intervalMinutes ×
         60_000)`.
     *   Each run holds `navigator.locks.request("davdittrich.vikunja-sync:" +

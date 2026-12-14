@@ -1549,6 +1549,7 @@ var plugins = (() => {
   __name(sameTask, "sameTask");
 
   // src/schedule.js
+  var WAKE_MS = 2e3;
   function decide(state, event) {
     const finished = event.type === "finished" ? event.report : null;
     const command = event.type === "command";
@@ -1574,13 +1575,18 @@ var plugins = (() => {
     }
     const isDue = lastFull === null || lastFull > state.now || state.now - lastFull >= state.fullMinutes * 6e4;
     const auto = isDue ? "full" : "incremental";
-    const want = command ? event.kind ?? "full" : event.type === "load" || event.type === "token" ? "full" : event.type === "focus" ? "incremental" : event.type === "visible" || event.type === "tick" ? auto : finished && pending ? pending === "full" || isDue ? "full" : "incremental" : null;
+    const asked = command ? event.kind ?? "full" : event.type === "load" || event.type === "token" ? "full" : event.type === "focus" ? "incremental" : event.type === "visible" || event.type === "tick" ? auto : finished && pending ? pending === "full" || isDue ? "full" : "incremental" : null;
+    const wake = event.type === "focus" || event.type === "visible";
+    const echo = wake && state.woke !== null && state.now >= state.woke && state.now - state.woke < WAKE_MS;
+    const want = echo && asked === "incremental" ? null : asked;
+    let woke;
     const merge = /* @__PURE__ */ __name((a, b) => a === "full" || b === "full" ? "full" : a ?? b, "merge");
     const out = /* @__PURE__ */ __name((run3) => ({
       ...run3 ? { run: run3 } : {},
       pending,
       ...persist ? { persist } : {},
-      ...halt !== void 0 ? { halt } : {}
+      ...halt !== void 0 ? { halt } : {},
+      ...woke !== void 0 ? { woke } : {}
     }), "out");
     if (want === null || authHalt) return out();
     if (command) {
@@ -1592,6 +1598,7 @@ var plugins = (() => {
       if (state.active && (event.type === "load" || event.type === "token")) pending = merge(pending, "full");
       return out();
     }
+    if (wake) woke = state.now;
     if (state.running && !finished) {
       pending = merge(pending, want);
       return out();
@@ -3670,7 +3677,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     /** @param {string} id @returns {PairState} */
     pairState(id) {
       let s = this.pairs.get(id);
-      if (!s) this.pairs.set(id, s = { running: null, pending: null, authHalt: false });
+      if (!s) this.pairs.set(id, s = { running: null, pending: null, authHalt: false, woke: null });
       return s;
     }
     /** @param {ScheduleEvent} ev */
@@ -3688,8 +3695,9 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     /** @param {Pair} pair @param {ScheduleEvent} ev */
     dispatch(pair, ev) {
       const s = this.pairState(pair.id);
-      const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active }, ev);
+      const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active, woke: s.woke }, ev);
       s.pending = d.pending;
+      if (d.woke !== void 0) s.woke = d.woke;
       if (d.halt !== void 0) s.authHalt = d.halt === "auth";
       if (d.persist?.lastFull !== void 0) {
         try {

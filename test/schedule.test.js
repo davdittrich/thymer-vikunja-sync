@@ -14,7 +14,7 @@ const MIN = 60_000;
 const NOW = 1_800_000_000_000;
 
 /** A visible, active pair whose last full run was 10 minutes ago. @param {Partial<ScheduleState>} [o] @returns {ScheduleState} */
-const st = (o = {}) => ({ visible: true, now: NOW, lastFull: NOW - 10 * MIN, fullMinutes: 60, running: null, pending: null, authHalt: false, active: true, ...o });
+const st = (o = {}) => ({ visible: true, now: NOW, lastFull: NOW - 10 * MIN, fullMinutes: 60, running: null, pending: null, authHalt: false, active: true, woke: null, ...o });
 /** A due state: the last full run was an hour ago. @param {Partial<ScheduleState>} [o] */
 const due = (o = {}) => st({ lastFull: NOW - 60 * MIN, ...o });
 /** A real report carries a watermark; `decide` must ignore it (bj6.30). */
@@ -44,14 +44,14 @@ describe("Schedule: hidden", () => {
 
 describe("Schedule: triggers", () => {
   it("becoming visible runs an incremental run, or a full run when one is due", () => {
-    assert.deepEqual(decide(st({ visible: false }), { type: "visible" }), { run: "incremental", pending: null });
-    assert.deepEqual(decide(due({ visible: false }), { type: "visible" }), { run: "full", pending: null });
+    assert.deepEqual(decide(st({ visible: false }), { type: "visible" }), { run: "incremental", pending: null, woke: NOW });
+    assert.deepEqual(decide(due({ visible: false }), { type: "visible" }), { run: "full", pending: null, woke: NOW });
   });
   it("becoming hidden runs nothing", () => {
     assert.deepEqual(decide(st(), { type: "hidden" }), { pending: null });
   });
   it("focus runs an incremental run", () => {
-    assert.deepEqual(decide(st(), { type: "focus" }), { run: "incremental", pending: null });
+    assert.deepEqual(decide(st(), { type: "focus" }), { run: "incremental", pending: null, woke: NOW });
   });
   it("load always starts a full run", () => {
     assert.equal(decide(st(), { type: "load" }).run, "full");
@@ -76,6 +76,27 @@ describe("Schedule: triggers", () => {
   });
   it("a command while a run is going starts nothing and leaves the pending run alone", () => {
     assert.deepEqual(decide(st({ running: "incremental", pending: "incremental" }), { type: "command" }), { pending: "incremental" });
+  });
+});
+
+describe("Schedule: one return to the window (thymer-todo-qv9)", () => {
+  /** The state after `first`, with its run going. @param {ScheduleState} s @param {"visible" | "focus"} first */
+  const after = (s, first) => {
+    const d = decide(s, { type: first });
+    return { ...s, running: d.run ?? null, pending: d.pending, woke: d.woke ?? null };
+  };
+
+  it("qv9: a focus right after visible starts no second run", () => {
+    assert.deepEqual(decide(after(st(), "visible"), { type: "focus" }), { pending: null });
+    assert.deepEqual(decide(after(due(), "visible"), { type: "focus" }), { pending: null });
+  });
+  it("qv9: a later focus and a due full run are not swallowed", () => {
+    assert.equal(decide({ ...after(st(), "visible"), now: NOW + 2_000 }, { type: "focus" }).pending, "incremental");
+    assert.equal(decide(after(due(), "focus"), { type: "visible" }).pending, "full");
+  });
+  it("qv9: a focus that did nothing while hidden does not swallow the visible event", () => {
+    const hidden = st({ visible: false });
+    assert.equal(decide(after(hidden, "focus"), { type: "visible" }).run, "incremental");
   });
 });
 
@@ -104,13 +125,13 @@ describe("Schedule: coalescing", () => {
   it("more triggers leave still one pending run, never a queue", () => {
     const a = decide(st({ running: "incremental" }), { type: "tick" });
     const b = decide(st({ running: "incremental", pending: a.pending }), { type: "focus" });
-    assert.deepEqual(b, { pending: "incremental" });
+    assert.deepEqual(b, { pending: "incremental", woke: NOW });
   });
   it("a due full run replaces a pending incremental run", () => {
     assert.deepEqual(decide(due({ running: "incremental", pending: "incremental" }), { type: "tick" }), { pending: "full" });
   });
   it("a pending full run stays full when an incremental trigger comes", () => {
-    assert.deepEqual(decide(st({ running: "full", pending: "full" }), { type: "focus" }), { pending: "full" });
+    assert.deepEqual(decide(st({ running: "full", pending: "full" }), { type: "focus" }), { pending: "full", woke: NOW });
   });
   it("a finished run starts the pending run and clears it", () => {
     const d = decide(st({ pending: "incremental" }), done({ kind: "incremental", mode: "apply" }));

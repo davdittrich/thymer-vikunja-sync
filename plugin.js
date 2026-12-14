@@ -23,7 +23,7 @@ import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
  * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
  * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles" | "warnings">> & { audit?: true }} RunReport
  * @typedef {{ baseUrl: string, token: string }} Auth
- * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean }} PairState
+ * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean, woke: number | null }} PairState
  */
 
 const AUTH_KEY = `${PLUGIN_ID}.auth`;
@@ -230,7 +230,7 @@ export class Plugin extends AppPlugin {
   /** @param {string} id @returns {PairState} */
   pairState(id) {
     let s = this.pairs.get(id);
-    if (!s) this.pairs.set(id, (s = { running: null, pending: null, authHalt: false }));
+    if (!s) this.pairs.set(id, (s = { running: null, pending: null, authHalt: false, woke: null }));
     return s;
   }
 
@@ -251,8 +251,9 @@ export class Plugin extends AppPlugin {
   /** @param {Pair} pair @param {ScheduleEvent} ev */
   dispatch(pair, ev) {
     const s = this.pairState(pair.id);
-    const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active }, ev);
+    const d = decide({ visible: document.visibilityState === "visible", now: Date.now(), lastFull: readLastFull(pair.id), fullMinutes: this.cfg.fullMinutes, running: s.running, pending: s.pending, authHalt: s.authHalt, active: pair.active, woke: s.woke }, ev);
     s.pending = d.pending;
+    if (d.woke !== undefined) s.woke = d.woke;
     if (d.halt !== undefined) s.authHalt = d.halt === "auth";
     if (d.persist?.lastFull !== undefined) {
       try {
