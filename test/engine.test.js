@@ -937,14 +937,23 @@ describe("engine", () => {
         eq(w.remote.writes, 0);
       });
 
+      /** Delete mode deletes only once this load has found the line missing for the grace time (thymer-todo-9xv). @param {World} w */
+      const graced = async (w) => {
+        if (mode !== "delete") return;
+        w.box.t += ORPHAN_GRACE_MS;
+        eq((await run(w)).halted, undefined);
+      };
+
       it(`unseen and exactly the grace time old: handled as an orphan (${mode})`, async () => {
         const { w, id } = await unseen(ORPHAN_GRACE_MS / 1000);
+        await graced(w);
         if (mode === "delete") eq(w.remote.row(id), undefined);
         else deep(w.remote.row(id)?.reserved, ["deleted"]);
       });
 
       it(`unseen and old: handled as an orphan (${mode})`, async () => {
         const { w, id } = await unseen(3600);
+        await graced(w);
         if (mode === "delete") eq(w.remote.row(id), undefined);
         else deep(w.remote.row(id)?.reserved, ["deleted"]);
         eq(w.store.entries(w.pair, "tombstone").length, 1);
@@ -961,6 +970,24 @@ describe("engine", () => {
         else deep(w.remote.row(x.id)?.reserved, ["deleted"]);
         eq(w.store.entries(w.pair, "tombstone").length, 1);
       });
+    }
+  });
+
+  it("9xv: delete mode deletes an old orphan this load never linked only after finding its line missing for the grace time; flag mode parks at once", async () => {
+    for (const mode of /** @type {const} */ (["delete", "flag"])) {
+      const w = await world({ pair: { deleteMode: mode }, remote: { clock: 1_800_000_000 - 3600 } });
+      const id = w.remote.seed(1, task({ title: "X" }), { markerGuid: "late-line" }); // its line may not have reached this device yet
+      const r1 = await run(w);
+      if (mode === "flag") {
+        deep([r1.counts.parked, w.remote.row(id)?.reserved], [1, ["deleted"]]);
+        continue;
+      }
+      deep([r1.counts.deleted, r1.counts.skipped, !!w.remote.row(id), w.store.entries(w.pair, "tombstone").length], [0, 1, true, 0]);
+      w.box.t += ORPHAN_GRACE_MS - 1;
+      eq((await run(w)).counts.deleted, 0, "one millisecond short of the grace time");
+      w.box.t += 1;
+      eq((await run(w)).counts.deleted, 1);
+      eq(w.remote.row(id), undefined);
     }
   });
 
@@ -1251,6 +1278,11 @@ describe("engine", () => {
       eq(r.counts.deleted, 0, side);
       assert.ok(side === "thymer" ? w.store.line(a.guid) : w.remote.row(a.id), `${side}: the item is kept`);
       eq(w.store.entries(w.pair, "tombstone").length, 0, side);
+      if (side === "vikunja") {
+        // the judged link is forgotten: a line missing in delete mode now waits the grace time (thymer-todo-9xv)
+        eq((await run(w)).counts.deleted, 0, side);
+        w.box.t += ORPHAN_GRACE_MS;
+      }
       eq((await run(w)).counts.deleted, 1, side);
       deep(w.store.entries(w.pair, "tombstone").map((t) => t.entry.survivor.title), ["EDITED"], side);
     }
@@ -2278,6 +2310,7 @@ describe("engine", () => {
       const w = await world({ pair: { deleteMode: "delete", prefer: "thymer" } });
       const a = link(w, { title: "A" });
       const b = link(w, { title: "B" });
+      await run(w); // this load links the lines: a deleted one goes at once (thymer-todo-9xv)
       if (op === "update") {
         w.store.edit(a.guid, { title: "A2" });
         w.remote.edit(a.id, { title: "A3" }); // prefer thymer: a history row is logged before the refused write

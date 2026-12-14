@@ -491,7 +491,8 @@ var plugins = (() => {
       );
       if (!rebuild && !cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
       const loc = await store.locate(pair, guid);
-      const since = loc === "gone" && settling && !rebuild ? cache.missing.get(guid) ?? deps.now() : null;
+      const late = settling || pair.deleteMode === "delete" && !cache.knownLinks.has(guid);
+      const since = loc === "gone" && late && !rebuild ? cache.missing.get(guid) ?? deps.now() : null;
       if (since !== null) cache.missing.set(guid, since);
       if (loc === "in-scope" || since !== null && deps.now() - since < ORPHAN_GRACE_MS) j.skipped++;
       else if (rebuild && loc === "gone") {

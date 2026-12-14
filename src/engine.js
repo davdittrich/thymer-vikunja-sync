@@ -706,8 +706,11 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     // A task still here is not gone, only missing from the listing: another device moved it while this one listed
     // (thymer-todo-s41). It is judged again at the next run.
     // A line `migrate` moved into a new note may reach this device after the note leaves the old one: while a migration
-    // settles, a line counts as gone once this load has found it missing for the grace time (thymer-todo-d9e).
-    const since = loc === "gone" && settling && !rebuild ? (cache.missing.get(guid) ?? deps.now()) : null;
+    // settles, a line counts as gone once this load has found it missing for the grace time (thymer-todo-d9e). So does,
+    // in delete mode, a line this load never linked: Thymer may not have delivered it yet (thymer-todo-9xv; the user's
+    // decision: flag mode parks at once, as a restore undoes a park).
+    const late = settling || (pair.deleteMode === "delete" && !cache.knownLinks.has(guid));
+    const since = loc === "gone" && late && !rebuild ? (cache.missing.get(guid) ?? deps.now()) : null;
     if (since !== null) cache.missing.set(guid, since);
     if (loc === "in-scope" || (since !== null && deps.now() - since < ORPHAN_GRACE_MS)) j.skipped++;
     else if (rebuild && loc === "gone") {

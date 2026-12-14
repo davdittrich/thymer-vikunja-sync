@@ -407,7 +407,9 @@ tombstone is unticked, a retry for the same deleted line adds no second one.
 * **flag** (default). A task deleted on one side stays on the other side and
   gets the reserved tag or label above.
 * **delete**. The deletion reaches the other side. Child task lines move up
-  one level first.
+  one level first. A Thymer line deleted while the plugin was off reaches
+  Vikunja after the plugin has found it missing for 10 minutes. Until then,
+  the line may still be on its way from another device.
 
 **Breaker.** If one run would delete or park more than
 `max(3, 10 % of the linked tasks)` tasks, the run stops before it writes.

@@ -435,8 +435,14 @@ The join gives each task the first state that matches:
     its `updated` is less than 10 minutes old (`ORPHAN_GRACE_MS`), and is
     judged again at the next full run. The line may still be on its way from
     another device. The age is measured with the device clock, so a clock
-    more than 10 minutes ahead turns the grace off. A line that sync delivers
-    later than the grace counts as deleted.
+    more than 10 minutes ahead turns the grace off. In flag mode, a line that
+    sync delivers later than the grace counts as deleted (a restore undoes the
+    park).
+
+    **Delete mode.** An old task whose line this load has not linked waits
+    longer: the run deletes it after this load has found the line missing for
+    10 minutes, at a later full run (thymer-todo-9xv). A deletion made while
+    the plugin was off reaches Vikunja up to one full interval later.
 
     **Migration.** The grace measures the task's age. It does not cover an old
     task that `migrate` on another device moves into a new note: a device that
