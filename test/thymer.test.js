@@ -2011,6 +2011,33 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     }
   });
 
+  it("thymer-todo-tgp: after a crash between creating a note and moving the line, the next load uses that note", async () => {
+    // the first move is a task line's; in the bare layout it is the claim line's, into the data collection
+    for (const w of [(await old(false)).w, legacy()]) {
+      const all = async () => (await Promise.all((await w.t.data.getAllCollections()).map((c) => c.getAllRecords()))).flat();
+      const before = (await all()).length;
+      w.t.inject("move", new Error("crash"));
+      w.t.inject("trash", new Error("crash")); // the cleanup of a caught error does not run either
+      await assert.rejects(w.store.migrate(w.pair));
+      assert.equal((await all()).filter((r) => !w.t.kids(r.guid).length).length, 1, "the crash left an empty note");
+      w.t.inject("move", undefined);
+      w.t.inject("trash", undefined);
+      await createTaskStore(/** @type {any} */ (w.t.sdk)).migrate(w.pair);
+      assert.deepEqual((await all()).filter((r) => !w.t.kids(r.guid).length).map((r) => r.getName()), []);
+      assert.ok((await all()).length >= before);
+    }
+  });
+
+  it("thymer-todo-tgp: an empty note of the same name that holds a field value of the user's is not taken", async () => {
+    const { w, a } = await old(false);
+    w.t.conf("C1").fields = [{ id: "mine", label: "Mine", type: "text", active: true, read_only: false }];
+    const card = w.t.addRecord("C1", "Alpha");
+    w.t.setValue(card, "mine", "x");
+    await w.store.migrate(w.pair);
+    assert.notEqual(w.t.raw(a).rec, card);
+    assert.deepEqual(w.t.kids(card), []);
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

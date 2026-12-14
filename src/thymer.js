@@ -500,26 +500,39 @@ export function createTaskStore(sdk) {
     return rec;
   }
   /**
-   * What a task leaves behind: a record with blank lines only goes to the trash, a role record never, and one with a
-   * field value of the user's never. The title, what Thymer writes itself and the plugin's `vs_` fields are not the
-   * user's. @param {PluginRecord} rec @returns {Promise<boolean>} true: the record stays
+   * A record that holds nothing: blank lines only, no role and no field value of the user's. The title, what Thymer
+   * writes itself and the plugin's `vs_` fields are not the user's. @param {PluginRecord} rec
    */
-  async function trashIfEmpty(rec) {
+  async function isSpare(rec) {
     const lines = await rec.getLineItems(false);
-    if (claimOf(lines) || !lines.every(isBlankLine)) return true;
+    if (claimOf(lines) || !lines.every(isBlankLine)) return false;
     const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? [])
       .filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
-    if (rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) return true;
+    return !rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0);
+  }
+  /** What a task leaves behind goes to the trash when it holds nothing. @param {PluginRecord} rec @returns {Promise<boolean>} true: the record stays */
+  async function trashIfEmpty(rec) {
+    if (!(await isSpare(rec))) return true;
     rec.trash();
     return false;
   }
-  /** Move a line, its meta and the lines below it into a new record; a failed move leaves no empty record. @param {PluginLineItem} line @param {PluginCollectionAPI} col @param {string} name */
+  /**
+   * Move a line, its meta and the lines below it into a record of its own. A spare record of that name is used first:
+   * a crash between an earlier create and its move left one (thymer-todo-tgp). A failed move leaves no new record.
+   * @param {PluginLineItem} line @param {PluginCollectionAPI} col @param {string} name
+   */
   async function moveOut(line, col, name) {
-    const rec = newRecord("migrate", col, name);
+    /** @type {PluginRecord | undefined} */ let spare;
+    for (const r of await col.getAllRecords()) {
+      if (r.getName() !== name || !(await isSpare(r))) continue;
+      spare = r;
+      break;
+    }
+    const rec = spare ?? newRecord("migrate", col, name);
     try {
       ok("migrate", [await line.move(rec, null)]);
     } catch (e) {
-      await trashIfEmpty(rec); // a line that did arrive stays
+      if (!spare) await trashIfEmpty(rec); // a line that did arrive stays
       throw e;
     }
   }

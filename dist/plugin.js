@@ -1667,21 +1667,31 @@ var plugins = (() => {
       return rec;
     }
     __name(newRecord, "newRecord");
-    async function trashIfEmpty(rec) {
+    async function isSpare(rec) {
       const lines = await rec.getLineItems(false);
-      if (claimOf(lines) || !lines.every(isBlankLine)) return true;
+      if (claimOf(lines) || !lines.every(isBlankLine)) return false;
       const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? []).filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
-      if (rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) return true;
+      return !rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0);
+    }
+    __name(isSpare, "isSpare");
+    async function trashIfEmpty(rec) {
+      if (!await isSpare(rec)) return true;
       rec.trash();
       return false;
     }
     __name(trashIfEmpty, "trashIfEmpty");
     async function moveOut(line, col, name) {
-      const rec = newRecord("migrate", col, name);
+      let spare;
+      for (const r of await col.getAllRecords()) {
+        if (r.getName() !== name || !await isSpare(r)) continue;
+        spare = r;
+        break;
+      }
+      const rec = spare ?? newRecord("migrate", col, name);
       try {
         ok("migrate", [await line.move(rec, null)]);
       } catch (e) {
-        await trashIfEmpty(rec);
+        if (!spare) await trashIfEmpty(rec);
         throw e;
       }
     }
