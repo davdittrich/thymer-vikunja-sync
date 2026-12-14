@@ -656,8 +656,8 @@ labels}`: what the fields held, read back, after the last write.
     edited, the line's value goes to the field too.
 *   A field write that does not take leaves the meant value in the stamp and,
     under `pending`, what the field still holds. That value is no edit, another
-    one is. `list` with `repair` (every run but a dry one) tries the write again
-    before it reads.
+    one is. The next `setMeta` of the task, under the pair lease, tries the write
+    again. Until then the field shows the old value. No read writes.
 *   A waiting conflict writes no meta, so `log` mirrors the task of a conflict
     it records. A later field edit then counts against that stamp.
 *   `migrate` mirrors every main task without a stamp for its record, and
@@ -1247,7 +1247,7 @@ Roles      = { target: string[], conflicts: string[], tombstones: string[],
                server: string | null } // from the same scan; run() uses it, not server()
 
 TaskStore (src/thymer.js; fake in test/fakes.js)
-  list(pair, { repair? })       → LocalTask[]       scope minus log records
+  list(pair)                    → LocalTask[]       scope minus log records
   locate(pair, guid)            → "in-scope" | "elsewhere" | "gone"
                                                      in-scope: a task line here;
                                                      gone: no line, or no task any more

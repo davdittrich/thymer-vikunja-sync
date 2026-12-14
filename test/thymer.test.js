@@ -2368,20 +2368,66 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
-  it("thymer-todo-2wn: a refused field write is tried again before the next run plans, not in a dry run", async () => {
+  it("thymer-todo-2wn: a refused field write is made by the task's next setMeta, not before", async () => {
     const s = await synced([{ title: "A", due: "2026-03-05" }]);
     const [a] = s.at;
     s.w.t.refuse("vs_due");
     s.e.remote.edit(a.id, { due: "2026-03-08" });
     await s.run();
     s.w.t.refuse();
-    s.w.t.reset();
-    await s.run({ mode: "dry" });
-    assert.deepEqual([s.w.t.calls, s.w.t.values(a.rec).vs_due], [[], date(5)]);
+    await s.quiet();
+    assert.deepEqual(s.w.t.values(a.rec).vs_due, date(5));
+    s.e.remote.edit(a.id, { title: "B" });
     await s.run();
     assert.equal(s.w.t.values(a.rec).vs_due.day, 8);
     await s.quiet();
   });
+
+  it("thymer-todo-aph: with another device holding the lease, a pending field writes nothing", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.refuse("vs_due");
+    s.e.remote.edit(a.id, { due: "2026-03-08" });
+    await s.run();
+    s.w.t.refuse();
+    await s.w.store.setLease(s.w.pair, { instance: "other", until: Date.now() + 60_000 });
+    s.w.t.reset();
+    s.e.remote.resetCounters();
+    await s.e.go();
+    assert.deepEqual([s.w.t.calls, s.e.remote.writes], [[], 0]);
+  });
+
+  it("thymer-todo-3hb: after a refused due clear, a start set in the table stays a start", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.refuse("vs_due");
+    s.e.remote.edit(a.id, { due: null });
+    await s.run();
+    s.w.t.refuse();
+    s.w.t.setValue(a.rec, "vs_start", date(3));
+    await s.run();
+    assert.deepEqual([s.remote(a.id).start, s.remote(a.id).due], ["2026-03-03", null]);
+    assert.deepEqual([s.w.t.values(a.rec).vs_start, s.w.t.values(a.rec).vs_due], [date(3), null]);
+    await s.quiet();
+  });
+
+  for (const [pending, edited, day] of /** @type {const} */ ([["due", "start", 3], ["start", "due", 11]])) {
+    it(`thymer-todo-3hb: after a refused ${pending} write, a ${edited} edit in the table keeps both dates`, async () => {
+      const s = await synced([{ title: "A", [pending]: "2026-03-05" }]);
+      const [a] = s.at;
+      s.w.t.refuse(`vs_${pending}`);
+      s.e.remote.edit(a.id, { [pending]: "2026-03-08" });
+      await s.run();
+      s.w.t.refuse();
+      s.w.t.setValue(a.rec, `vs_${edited}`, date(day));
+      await s.run();
+      const want = /** @type {Record<string, string>} */ ({ [pending]: "2026-03-08", [edited]: `2026-03-${String(day).padStart(2, "0")}` });
+      assert.deepEqual([s.remote(a.id).start, s.remote(a.id).due], [want.start, want.due]);
+      const held = s.w.t.values(a.rec);
+      assert.deepEqual([held.vs_start.day, held.vs_due.day], edited === "start" ? [3, 8] : [8, 11]);
+      await s.quiet();
+    });
+  }
 
   for (const [from, to] of /** @type {const} */ ([["start", "due"], ["due", "start"]])) {
     it(`thymer-todo-beg: a date that moves from ${from} to ${to} moves its field, and a later table edit syncs`, async () => {

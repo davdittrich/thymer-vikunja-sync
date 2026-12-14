@@ -651,7 +651,7 @@ export function createTaskStore(sdk) {
     // The stamp last: a failed line write leaves the field edit to be seen again.
     const held = /** @type {Record<string, any>} */ (readFields(rec, sdk.DateTime));
     // A write that did not take: the stamp holds the value meant, and beside it what the field still holds, so that one
-    // is no edit, another one is, and `list` tries again (thymer-todo-2wn).
+    // is no edit, another one is, and the next `setMeta`, under the lease, tries again (thymer-todo-2wn).
     const failed = tried.filter((k) => !same(held[k], to[k]));
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
@@ -772,20 +772,13 @@ export function createTaskStore(sdk) {
   }
 
   const store = /** @satisfies {TaskStore} */ ({
-    async list(pair, opts = {}) {
+    async list(pair) {
       workspace = null;
       tails.clear();
       members.clear();
       logTails.clear();
       /** @type {LocalTask[]} */ const out = [];
-      let all = await scanPair(pair);
-      // a field write refused earlier is made before this run reads and plans (thymer-todo-2wn)
-      const unwritten = !opts.repair ? [] : all.filter(inScope).filter((s) => {
-        const line = mainOf(s.lines);
-        return line && stampOn(line, s.rec)?.pending;
-      });
-      for (const s of unwritten) await mirror(s.rec);
-      if (unwritten.length) all = await scanPair(pair);
+      const all = await scanPair(pair);
       blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
       for (const s of all) {
         if (!inScope(s)) continue;

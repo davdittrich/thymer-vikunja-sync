@@ -45,7 +45,7 @@
  *   `server` (an addition, bj6.260): what `server` returns, read with the same scan.
  *
  * @typedef {{
- *   list(pair: Pair, opts?: { repair?: boolean }): Promise<LocalTask[]>,
+ *   list(pair: Pair): Promise<LocalTask[]>,
  *   locate(pair: Pair, guid: string): Promise<"in-scope" | "elsewhere" | "gone">,
  *   create(pair: Pair, task: Task, meta: Meta | RestoreMark | null, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
  *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid: string | null | undefined, pair: Pair): Promise<"done" | "stale">,
@@ -712,9 +712,8 @@ async function run(pair, deps, opts, rep) {
     if (server === null) await store.setServer(pair, deps.config.baseUrl);
   };
 
-  // 1. List both sides. A failed read ends the run: no decision rests on partial data. A run that may write lets the
-  // store finish a write of its own that was refused (thymer-todo-2wn).
-  const local = await store.list(pair, { repair: opts.mode !== "dry" });
+  // 1. List both sides. A failed read ends the run: no decision rests on partial data.
+  const local = await store.list(pair);
   if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
     rep.halted = "config";
     rep.reason = "meta version is newer than this plugin";

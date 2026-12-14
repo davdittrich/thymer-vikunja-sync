@@ -559,7 +559,7 @@ var plugins = (() => {
       if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
       if (server === null) await store.setServer(pair, deps.config.baseUrl);
     }, "setup");
-    const local = await store.list(pair, { repair: opts.mode !== "dry" });
+    const local = await store.list(pair);
     if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
       rep.halted = "config";
       rep.reason = "meta version is newer than this plugin";
@@ -1913,19 +1913,13 @@ var plugins = (() => {
     const store = (
       /** @satisfies {TaskStore} */
       {
-        async list(pair, opts = {}) {
+        async list(pair) {
           workspace = null;
           tails.clear();
           members.clear();
           logTails.clear();
           const out = [];
-          let all = await scanPair(pair);
-          const unwritten = !opts.repair ? [] : all.filter(inScope).filter((s) => {
-            const line = mainOf(s.lines);
-            return line && stampOn(line, s.rec)?.pending;
-          });
-          for (const s of unwritten) await mirror(s.rec);
-          if (unwritten.length) all = await scanPair(pair);
+          const all = await scanPair(pair);
           blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
           for (const s of all) {
             if (!inScope(s)) continue;
