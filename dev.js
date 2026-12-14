@@ -38,6 +38,7 @@ try {
 } catch (error) {
 	console.error('❌ Cannot connect to Chrome debugger');
 	console.error('Make sure Chrome is running with --remote-debugging-port=9222 and a *.thymer.com tab is open');
+	console.error(error);
 	process.exit(1);
 }
 
@@ -87,6 +88,7 @@ try {
 } catch (error) {
 	console.error('❌ App not loaded in debugger instance');
 	console.error('Please open your app in the Chrome instance with debugging enabled');
+	console.error(error);
 	process.exit(1);
 }
 
