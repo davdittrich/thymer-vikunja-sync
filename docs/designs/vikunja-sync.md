@@ -734,7 +734,8 @@ due date. A start with no due stays off the line.
     stays `v: 1` until a sync writes its meta. A build that knows only `v: 1`
     stops on a `v: 2` link.
 *   Where a link is dropped (`park`, `forgetLinks`), the meta keeps `{v, start}`,
-    which reads as no link. A restore mark holds the start the same way until the
+    which reads as no link. It keeps the priority the same way, so a restore
+    of a parked line that is not a note's main task makes the task with it. A restore mark holds the start the same way until the
     task's link replaces it.
 
 ### Conflicts

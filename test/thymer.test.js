@@ -3136,6 +3136,20 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.deepEqual([r.halted, r.errors, r.counts.conflicts, row.task.priority], [undefined, [], 0, 3]);
   });
 
+  it("thymer-todo-dar: a parked subtask keeps its priority, and a restore makes the task with it", async () => {
+    const w = await world();
+    const e = engine(w);
+    const id = e.remote.seed(1, task({ title: "P", priority: 1 }));
+    const sub = e.remote.seed(1, task({ title: "S", priority: 3, parent: id }));
+    await e.go();
+    e.remote.deleteTask(sub);
+    await e.go();
+    const [tomb] = await w.store.readLog(w.pair, "tombstone");
+    await w.store.pick(w.pair, "tombstone", /** @type {string} */ (tomb?.id));
+    await e.go();
+    assert.deepEqual(e.remote.tasks(1).map((/** @type {any} */ r) => [r.task.title, r.task.priority]), [["P", 1], ["S", 3]]);
+  });
+
   it("priority: the promoted child never takes the removed main task's", async () => {
     const s = await synced([{ title: "A", priority: 4 }]);
     const [a] = s.at;

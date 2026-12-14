@@ -189,14 +189,16 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
  * date is the start, and no date means the user removed it (thymer-todo-8x7). `moving` is set while the plugin takes
  * that date off: then only the date it names is the start, and no date means the meta's.
  * @param {Task} task @param {Meta | null} meta @param {unknown} [stored] the line's meta as stored; where it is no
- *   link, it may still hold the start the line does not state (thymer-todo-icx) @returns {Task | null}
+ *   link, it may still hold the start and the priority the line does not state (thymer-todo-icx, thymer-todo-dar)
+ *   @returns {Task | null}
  */
 function untitled(task, meta, stored) {
   const b = meta?.base;
   const old = meta?.v === 1 && startOnly(meta);
   // No line can state a priority or an assignee: they are the link's, unless the record's priority field says more
   // (`combine`).
-  let t = { ...task, ...(b?.priority === undefined ? {} : { priority: b.priority }), ...(b?.assignees === undefined ? {} : { assignees: b.assignees }) };
+  const priority = b ? b.priority : normalize({ priority: json(stored)?.priority }).priority;
+  let t = { ...task, ...(priority === undefined ? {} : { priority }), ...(b?.assignees === undefined ? {} : { assignees: b.assignees }) };
   if (t.start === null) {
     const start = b ? b.start : json(stored)?.start;
     if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
@@ -766,15 +768,16 @@ export function createTaskStore(sdk) {
     ok(op, [await line.setSegments(/** @type {any} */ (setDates(/** @type {Seg[]} */ (line.segments), null, null, sdk.DateTime)))]);
     return true;
   }
-  /** Drops a line's link. The start the line may not state stays in its meta, which then reads as no link
-   * (thymer-todo-icx). @param {string} op @param {PluginLineItem} line */
+  /** Drops a line's link. The start and the priority the line may not state stay in its meta, which then reads as no
+   * link (thymer-todo-icx, thymer-todo-dar). @param {string} op @param {PluginLineItem} line */
   async function unlink(op, line) {
     const stored = line.props?.[META_KEY];
     const read = readLine(sdk, line, []).task;
     const m = readMeta(stored);
-    const start = untitled({ ...read, title: "x" }, m, stored)?.start ?? null;
+    const { start, priority } = /** @type {Task} */ (untitled({ ...read, title: "x" }, m, stored));
     if (m?.v === 1 && startOnly(m) && read.start === null && read.due === start) await undate(op, line, start);
-    ok(op, [await line.setMetaProperty(META_KEY, start === null ? null : JSON.stringify({ v: META_VERSION, start }))]);
+    const kept = { ...(start === null ? {} : { start }), ...(priority === undefined ? {} : { priority }) };
+    ok(op, [await line.setMetaProperty(META_KEY, Object.keys(kept).length ? JSON.stringify({ v: META_VERSION, ...kept }) : null)]);
   }
   /** The task lines whose 0.1.0 start is still to move: it stands as the line's date, or a move stopped. @param {Scanned[]} all */
   const oldStarts = (all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {

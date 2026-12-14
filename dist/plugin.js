@@ -1611,7 +1611,8 @@ var plugins = (() => {
   function untitled(task, meta, stored) {
     const b = meta?.base;
     const old = meta?.v === 1 && startOnly(meta);
-    let t = { ...task, ...b?.priority === void 0 ? {} : { priority: b.priority }, ...b?.assignees === void 0 ? {} : { assignees: b.assignees } };
+    const priority = b ? b.priority : normalize({ priority: json(stored)?.priority }).priority;
+    let t = { ...task, ...priority === void 0 ? {} : { priority }, ...b?.assignees === void 0 ? {} : { assignees: b.assignees } };
     if (t.start === null) {
       const start = b ? b.start : json(stored)?.start;
       if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
@@ -2125,9 +2126,13 @@ var plugins = (() => {
       const stored = line.props?.[META_KEY];
       const read = readLine(sdk, line, []).task;
       const m = readMeta(stored);
-      const start = untitled({ ...read, title: "x" }, m, stored)?.start ?? null;
+      const { start, priority } = (
+        /** @type {Task} */
+        untitled({ ...read, title: "x" }, m, stored)
+      );
       if (m?.v === 1 && startOnly(m) && read.start === null && read.due === start) await undate(op, line, start);
-      ok(op, [await line.setMetaProperty(META_KEY, start === null ? null : JSON.stringify({ v: META_VERSION, start }))]);
+      const kept = { ...start === null ? {} : { start }, ...priority === void 0 ? {} : { priority } };
+      ok(op, [await line.setMetaProperty(META_KEY, Object.keys(kept).length ? JSON.stringify({ v: META_VERSION, ...kept }) : null)]);
     }
     __name(unlink, "unlink");
     const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
