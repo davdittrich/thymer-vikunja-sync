@@ -1384,12 +1384,13 @@ async function run(pair, deps, opts, rep) {
    */
   const files = async (title, l, listed, attachments, at) => {
     const known = knownOf(l, listed);
-    /** @param {LocalFile} f @param {Attachment} a */
-    const match = async (f, a) => {
+    /** The line holds the attachment's bytes. @param {number} vid @param {LocalFile} f @param {Attachment} a */
+    const alike = async (vid, f, a) => {
       const mine = await store.readFile(f.guid);
-      const theirs = mine && (await transfer(() => remote.download(/** @type {number} */ (listed), a.id)));
+      const theirs = mine && (await transfer(() => remote.download(vid, a.id)));
       return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
     };
+    const match = (/** @type {LocalFile} */ f, /** @type {Attachment} */ a) => alike(/** @type {number} */ (listed), f, a);
     const key = (/** @type {number | undefined} */ vid, /** @type {number} */ id) => `${vid}:${id}`;
     const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
     const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
@@ -1460,9 +1461,31 @@ async function run(pair, deps, opts, rep) {
           if (res === "stale") counts.stale++;
           return res === "done";
         };
-        for (const c of p.claim) if (still(asRead(c.file)) && done(await store.stampFile(pair, c.file.guid, c.id, /** @type {string} */ (c.file.blob)))) saw(c.id);
+        /** A stamp asks the lease first: the upload before it may have outlasted it (thymer-todo-wie). @param {LocalFile} f @param {number} id */
+        const stamp = async (f, id) => {
+          await renew();
+          return done(await store.stampFile(pair, f.guid, id, /** @type {string} */ (f.blob)));
+        };
+        for (const c of p.claim) if (still(asRead(c.file)) && (await stamp(c.file, c.id))) saw(c.id);
+        // Attachments that came since the plan: one may be a line's file, uploaded by a device that lost the lease before
+        // its stamp. Claimed, not uploaded again (thymer-todo-wie).
+        const planned = new Set(attachments.map((a) => a.id));
+        const came = p.upload.length ? await transfer(() => remote.get(vid)) : SKIPPED;
+        const late = came === SKIPPED ? [] : (came.attachments ?? []).filter((a) => !planned.has(a.id));
         for (const f of p.upload) {
           if (!still(asRead(f))) continue;
+          let claimed = null;
+          for (const a of late) {
+            if (ids.has(a.id) || a.name !== f.name || a.size !== f.size || !(await alike(vid, f, a))) continue;
+            claimed = a.id;
+            break;
+          }
+          if (claimed !== null) {
+            ids.add(claimed);
+            if (f.was !== undefined) waits.delete(f.was);
+            if (await stamp(f, claimed)) saw(claimed);
+            continue;
+          }
           const data = refused ? null : await store.readFile(f.guid);
           if (!data) continue;
           if (data.data.byteLength > MAX_FILE_BYTES) {
@@ -1479,7 +1502,7 @@ async function run(pair, deps, opts, rep) {
           }
           counts.attached++;
           if (f.was !== undefined) waits.delete(f.was);
-          if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
+          if (await stamp({ ...f, blob: data.blob }, id)) saw(id);
         }
         for (const a of p.add) {
           if (!still(!ids.has(a.id))) continue; // a line holds it now

@@ -1154,15 +1154,17 @@ var plugins = (() => {
     }, "transfer");
     const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
       const known = knownOf(l, listed);
-      const match = /* @__PURE__ */ __name(async (f, a) => {
+      const alike = /* @__PURE__ */ __name(async (vid, f, a) => {
         const mine2 = await store.readFile(f.guid);
-        const theirs2 = mine2 && await transfer(() => remote.download(
-          /** @type {number} */
-          listed,
-          a.id
-        ));
+        const theirs2 = mine2 && await transfer(() => remote.download(vid, a.id));
         return !!mine2 && theirs2 instanceof ArrayBuffer && sameBytes(mine2.data, theirs2);
-      }, "match");
+      }, "alike");
+      const match = /* @__PURE__ */ __name((f, a) => alike(
+        /** @type {number} */
+        listed,
+        f,
+        a
+      ), "match");
       const key = /* @__PURE__ */ __name((vid, id) => `${vid}:${id}`, "key");
       const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
       const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
@@ -1224,15 +1226,34 @@ var plugins = (() => {
             if (res === "stale") counts.stale++;
             return res === "done";
           }, "done");
-          for (const c of p.claim) if (still(asRead(c.file)) && done(await store.stampFile(
-            pair,
-            c.file.guid,
-            c.id,
-            /** @type {string} */
-            c.file.blob
-          ))) saw(c.id);
+          const stamp2 = /* @__PURE__ */ __name(async (f, id) => {
+            await renew();
+            return done(await store.stampFile(
+              pair,
+              f.guid,
+              id,
+              /** @type {string} */
+              f.blob
+            ));
+          }, "stamp");
+          for (const c of p.claim) if (still(asRead(c.file)) && await stamp2(c.file, c.id)) saw(c.id);
+          const planned = new Set(attachments.map((a) => a.id));
+          const came = p.upload.length ? await transfer(() => remote.get(vid)) : SKIPPED;
+          const late = came === SKIPPED ? [] : (came.attachments ?? []).filter((a) => !planned.has(a.id));
           for (const f of p.upload) {
             if (!still(asRead(f))) continue;
+            let claimed = null;
+            for (const a of late) {
+              if (ids.has(a.id) || a.name !== f.name || a.size !== f.size || !await alike(vid, f, a)) continue;
+              claimed = a.id;
+              break;
+            }
+            if (claimed !== null) {
+              ids.add(claimed);
+              if (f.was !== void 0) waits.delete(f.was);
+              if (await stamp2(f, claimed)) saw(claimed);
+              continue;
+            }
             const data = refused ? null : await store.readFile(f.guid);
             if (!data) continue;
             if (data.data.byteLength > MAX_FILE_BYTES) {
@@ -1249,7 +1270,7 @@ var plugins = (() => {
             }
             counts.attached++;
             if (f.was !== void 0) waits.delete(f.was);
-            if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
+            if (await stamp2({ ...f, blob: data.blob }, id)) saw(id);
           }
           for (const a of p.add) {
             if (!still(!ids.has(a.id))) continue;

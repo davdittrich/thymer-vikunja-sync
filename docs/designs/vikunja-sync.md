@@ -615,7 +615,7 @@ row carries `attachments`, so no run lists them per task.
 
 *   Only a row that was read in this run says an attachment is gone. A row built
     from the stored base carries none, and the run skips that task's files. A
-    task with a file line outside its known set is read once.
+    task with a file line outside its known set is read once to plan.
 *   A file line holds its stamp: the attachment's ID and the ID of the Thymer
     file it was made from. A line that holds another file now has no stamp, so
     the new file is uploaded, and a delete takes only the file the stamp names.
@@ -634,6 +634,10 @@ row carries `attachments`, so no run lists them per task.
     upload of a line whose file or stamp changed, and an add or delete of an
     attachment that a line now holds. It writes only its own changes to the
     known set read then, so the IDs another device added stay.
+*   A stamp asks the lease first: an upload may outlast it. Before an upload
+    the pass reads the task in Vikunja again and claims an attachment that came
+    since, by name, size and content. That is another device's upload whose
+    stamp a lost lease stopped, and it does not go up twice.
 *   A deleted line, or a deleted attachment: delete mode removes the other side.
     Flag mode removes nothing and keeps the ID known, so it is not added again.
     A known ID with no line is a deleted line only for a device that saw the

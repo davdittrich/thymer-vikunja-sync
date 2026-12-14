@@ -3208,7 +3208,7 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep(w.store.fileLines(a.guid), []);
   });
 
-  it("rule 1: a task with a new file line that is not listed is read once, and the file goes up", async () => {
+  it("rule 1: a task with a new file line that is not listed is read once to plan, and the file goes up", async () => {
     const w = await world({ remote: { pageSize: 1 } });
     const a = link(w, { title: "A" });
     link(w, { title: "B" });
@@ -3216,7 +3216,7 @@ describe("Attachments (thymer-todo-7r3)", () => {
     w.store.addFileLine(a.guid, "t.txt", "t");
     reset(w);
     await run(w, { kind: "incremental" });
-    deep([w.remote.calls.filter((c) => c === "get").length, names(w, a.id)], [1, ["t.txt"]]);
+    deep([w.remote.calls.filter((c) => c === "get").length, names(w, a.id)], [2, ["t.txt"]]); // and once under the lease before the upload (thymer-todo-wie)
   });
 
   it("rule 2: known ids stored for another task count for nothing, so nothing is deleted", async () => {
@@ -3426,6 +3426,58 @@ describe("Attachments (thymer-todo-7r3)", () => {
     w.store.deleteFileLine(line.guid);
     await run(w);
     deep(w.store.fileLines(a.guid).map((x) => x[0]), ["v.txt"]);
+  });
+
+  /** A promise and the call that settles it. */
+  const signal = () => {
+    /** @type {() => void} */ let fire = () => {};
+    const p = new Promise((r) => (fire = () => r(undefined)));
+    return { p, fire };
+  };
+
+  it("thymer-todo-wie: a Vikunja upload that outlasts the lease stamps no line; the next run claims it and uploads nothing again", async () => {
+    const w = await world();
+    const a = link(w);
+    w.store.addFileLine(a.guid, "t.txt", "t");
+    const [landed, wake] = [signal(), signal()];
+    const remote = Object.create(w.remote, { attach: { value: async (/** @type {any[]} */ ...x) => { const id = await w.remote.attach(...(/** @type {[any, any, any]} */ (x))); landed.fire(); await wake.p; return id; } } });
+    const done = run(w, {}, w.pair, { ...w.deps, remote });
+    await landed.p;
+    w.box.t += 200_000; // longer than the lease
+    await w.store.setLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+    wake.fire();
+    deep([(await done).halted, stamps(w, a.guid)], ["lease", [null]]);
+    w.box.t += 200_000;
+    await run(w);
+    deep([names(w, a.id), stamps(w, a.guid)], [["t.txt"], [w.remote.attachments(a.id)[0]?.[0]]]);
+  });
+
+  for (const n of [1, 2]) it(`thymer-todo-wie: a device that planned before another device's late upload landed claims that upload under the lease, for one of ${n} equal lines`, async () => {
+    const w = await world();
+    const a = link(w);
+    for (let i = 0; i < n; i++) w.store.addFileLine(a.guid, "t.txt", "t");
+    const all = Array(n).fill("t.txt");
+    const [started, go, landed, wake] = [signal(), signal(), signal(), signal()];
+    const remote = Object.create(w.remote, { attach: { value: async (/** @type {any[]} */ ...x) => {
+      started.fire();
+      await go.p;
+      const id = await w.remote.attach(...(/** @type {[any, any, any]} */ (x)));
+      landed.fire();
+      await wake.p;
+      return id;
+    } } });
+    const da = run(w, {}, w.pair, { ...w.deps, remote }); // device A holds the lease, its upload under way
+    await started.p;
+    const b = paused(w, { now: () => w.box.t + 200_000 }); // device B plans, no attachment yet; device A sleeps past its lease
+    await b.reached;
+    go.fire();
+    await landed.p;
+    b.go();
+    deep([(await b.done).halted, (await b.done).errors, names(w, a.id)], [undefined, [], all]);
+    w.box.t += 200_000;
+    wake.fire();
+    eq((await da).halted, "lease");
+    deep([names(w, a.id), stamps(w, a.guid)], [all, w.remote.attachments(a.id).map((x) => x[0])]);
   });
 
   for (const deleteMode of /** @type {const} */ (["delete", "flag"])) {
