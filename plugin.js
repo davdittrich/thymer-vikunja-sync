@@ -814,7 +814,9 @@ export class Plugin extends AppPlugin {
     return this.serial(pair, async () => {
       const deps = this.leaseDeps();
       const mine = await renewLease(pair, deps);
-      if (!mine || mine.until <= deps.now()) throw new Error(LEASED); // ran out: another device may have held it since (bj6.274)
+      // `mine` is the lease read before the renewal wrote: the second test catches one that ran out during that write,
+      // when another device may have held it since (bj6.274).
+      if (!mine || mine.until <= deps.now()) throw new Error(LEASED);
       await fn();
     });
   }
