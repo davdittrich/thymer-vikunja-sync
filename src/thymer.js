@@ -195,12 +195,14 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
 function untitled(task, meta, stored) {
   const b = meta?.base;
   const old = meta?.v === 1 && startOnly(meta);
+  // A base that a waiting conflict left without the value has the line's beside it (thymer-todo-6no).
+  const kept = json(stored);
   // No line can state a priority or an assignee: they are the link's, unless the record's priority field says more
   // (`combine`).
-  const priority = b ? b.priority : normalize({ priority: json(stored)?.priority }).priority;
+  const priority = b?.priority !== undefined ? b.priority : normalize({ priority: kept?.priority }).priority;
   let t = { ...task, ...(priority === undefined ? {} : { priority }), ...(b?.assignees === undefined ? {} : { assignees: b.assignees }) };
   if (t.start === null) {
-    const start = b ? b.start : json(stored)?.start;
+    const start = b?.start !== undefined ? b.start : kept?.start;
     if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
     else if (!(old && meta.moving === undefined) && typeof start === "string") t = { ...t, start };
   }
@@ -1116,9 +1118,18 @@ export function createTaskStore(sdk) {
         if (old.moving === undefined && shown !== meta.base.start && startOnly(meta)) meta = { ...meta, v: 1 };
         else await undate("setMeta", line, /** @type {string | null} */ (meta.base.start));
       }
-      if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
-      if (meta) ok("setMeta", [await line.setMetaProperty(META_KEY, JSON.stringify(meta))]);
-      else await unlink("setMeta", line);
+      if (!meta) return unlink("setMeta", line);
+      // The base of a waiting conflict holds no start or priority: what the line read as stays beside it, where the
+      // line cannot state it, or the next read has none (thymer-todo-6no).
+      const read = readLine(sdk, line, []).task;
+      const before = untitled({ ...read, title: "x" }, old, line.props?.[META_KEY]);
+      const aside = {
+        ...(meta.base.start === undefined && read.start === null && typeof before?.start === "string" ? { start: before.start } : {}),
+        ...(meta.base.priority === undefined && before?.priority !== undefined ? { priority: before.priority } : {}),
+      };
+      const stored = JSON.stringify({ ...meta, ...aside });
+      if (parentOf(line) === null) await mirror(rec, { guid, meta });
+      ok("setMeta", [await line.setMetaProperty(META_KEY, stored)]);
     },
 
     /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */

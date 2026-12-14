@@ -751,6 +751,11 @@ due date. A start with no due stays off the line.
     which reads as no link. It keeps the priority the same way, so a restore
     of a parked line that is not a note's main task makes the task with it. A restore mark holds the start the same way until the
     task's link replaces it.
+*   A waiting conflict leaves the link's base without the field. Where that is
+    a start the line does not state, or a priority, `setMeta` keeps the value
+    the line read as beside the base, in the same `start` and `priority` keys,
+    and reads take it from there while the base has none. Else a match after
+    `forgetLinks`, or a subtask, would lose the local value.
 
 ### Conflicts
 

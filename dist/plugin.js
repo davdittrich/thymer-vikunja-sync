@@ -1675,10 +1675,11 @@ var plugins = (() => {
   function untitled(task, meta, stored) {
     const b = meta?.base;
     const old = meta?.v === 1 && startOnly(meta);
-    const priority = b ? b.priority : normalize({ priority: json(stored)?.priority }).priority;
+    const kept = json(stored);
+    const priority = b?.priority !== void 0 ? b.priority : normalize({ priority: kept?.priority }).priority;
     let t = { ...task, ...priority === void 0 ? {} : { priority }, ...b?.assignees === void 0 ? {} : { assignees: b.assignees } };
     if (t.start === null) {
-      const start = b ? b.start : json(stored)?.start;
+      const start = b?.start !== void 0 ? b.start : kept?.start;
       if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
       else if (!(old && meta.moving === void 0) && typeof start === "string") t = { ...t, start };
     }
@@ -2510,9 +2511,16 @@ var plugins = (() => {
               meta.base.start
             );
           }
-          if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
-          if (meta) ok("setMeta", [await line.setMetaProperty(META_KEY, JSON.stringify(meta))]);
-          else await unlink("setMeta", line);
+          if (!meta) return unlink("setMeta", line);
+          const read = readLine(sdk, line, []).task;
+          const before = untitled({ ...read, title: "x" }, old, line.props?.[META_KEY]);
+          const aside = {
+            ...meta.base.start === void 0 && read.start === null && typeof before?.start === "string" ? { start: before.start } : {},
+            ...meta.base.priority === void 0 && before?.priority !== void 0 ? { priority: before.priority } : {}
+          };
+          const stored = JSON.stringify({ ...meta, ...aside });
+          if (parentOf(line) === null) await mirror(rec, { guid, meta });
+          ok("setMeta", [await line.setMetaProperty(META_KEY, stored)]);
         },
         /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
         async park(guid, kind, pair) {

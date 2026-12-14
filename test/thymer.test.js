@@ -2761,6 +2761,35 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
+  it("thymer-todo-6no: after forget links a waiting start conflict keeps the local start and its logged value", async () => {
+    const s = await synced([{ title: "A", start: "2026-03-01" }]);
+    const [a] = s.at;
+    await s.w.store.forgetLinks(s.w.pair);
+    s.e.remote.edit(a.id, { start: "2026-03-02" });
+    await s.run({ allowInitialMatch: true });
+    await s.run();
+    const rows = await s.w.store.readLog(s.w.pair, "conflict");
+    assert.deepEqual([(await cur(s.w, a.guid)).start, rows.map((r) => [r.entry.field, r.entry.local, r.entry.remote])],
+      ["2026-03-01", [["start", "2026-03-01", "2026-03-02"]]]);
+    await s.w.store.pick(s.w.pair, "conflict", /** @type {string} */ (rows[0]?.id), "local");
+    await s.run();
+    assert.deepEqual([(await cur(s.w, a.guid)).start, s.remote(a.id).start], ["2026-03-01", "2026-03-01"]);
+    await s.quiet();
+  });
+
+  it("thymer-todo-6no: after forget links a subtask's waiting priority conflict keeps the local priority", async () => {
+    const s = await synced([{ title: "A" }, { title: "B", priority: 2, parent: 1 }]);
+    const a = /** @type {any} */ (s.at[1]);
+    await s.w.store.forgetLinks(s.w.pair);
+    s.e.remote.edit(a.id, { priority: 3 });
+    await s.run({ allowInitialMatch: true });
+    await s.run();
+    const rows = await s.w.store.readLog(s.w.pair, "conflict");
+    assert.deepEqual([(await cur(s.w, a.guid)).priority, rows.map((r) => [r.entry.field, r.entry.local, r.entry.remote]), s.remote(a.id).priority],
+      [2, [["priority", 2, 3]], 3]);
+  });
+
+
   it("thymer-todo-h1o: a copy of a line that carries its meta makes a task with the start", async () => {
     const s = await synced([{ title: "A", start: "2026-03-05" }]);
     const [a] = s.at;
