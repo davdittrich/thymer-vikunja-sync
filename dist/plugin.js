@@ -481,7 +481,7 @@ var plugins = (() => {
       const loc = await store.locate(pair, guid);
       const since = loc === "gone" && settling && !rebuild ? cache.missing.get(guid) ?? deps.now() : null;
       if (since !== null) cache.missing.set(guid, since);
-      else cache.missing.delete(guid);
+      else if (loc !== "gone") cache.missing.delete(guid);
       if (loc === "in-scope" || since !== null && deps.now() - since < ORPHAN_GRACE_MS) j.skipped++;
       else if (rebuild && loc === "gone") {
         j.newRemote.push(r);

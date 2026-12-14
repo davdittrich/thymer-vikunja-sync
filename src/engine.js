@@ -682,7 +682,7 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     // settles, a line counts as gone once this load has found it missing for the grace time (thymer-todo-d9e).
     const since = loc === "gone" && settling && !rebuild ? (cache.missing.get(guid) ?? deps.now()) : null;
     if (since !== null) cache.missing.set(guid, since);
-    else cache.missing.delete(guid); // seen by `locate`: a later miss waits anew
+    else if (loc !== "gone") cache.missing.delete(guid); // seen by `locate`: a later miss waits anew; an Audit, which never settles, keeps the wait
     if (loc === "in-scope" || (since !== null && deps.now() - since < ORPHAN_GRACE_MS)) j.skipped++;
     else if (rebuild && loc === "gone") {
       // the target record was deleted and made again: damage, not a deletion; the task gets a new line (bj6.99)

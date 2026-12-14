@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createTaskStore, recordCollection } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
-import { FORGOTTEN, newCache, ORPHAN_GRACE_MS, releaseLease, sync, takeLease } from "../src/engine.js";
+import { audit, FORGOTTEN, newCache, ORPHAN_GRACE_MS, releaseLease, sync, takeLease } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
 
 /**
@@ -1248,7 +1248,7 @@ function engine(w, baseUrl = "https://v.example") {
   const go = (o = {}) => {
     return sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, ...o });
   };
-  return { remote, go, box };
+  return { remote, go, box, deps };
 }
 
 describe("Thymer adapter under the engine", () => {
@@ -1956,6 +1956,17 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     hidden = true;
     e.box.t += 2;
     assert.equal((await e.go()).counts.deleted, 0, "the first wait does not count");
+  });
+
+  it("thymer-todo-d9e: an Audit does not restart the wait", async () => {
+    const { w, e, b } = await old(false);
+    w.pair.deleteMode = "delete";
+    await /** @type {any} */ (await w.t.data.getLineItem(b))?.delete();
+    assert.equal((await e.go()).counts.deleted, 0);
+    e.box.t += ORPHAN_GRACE_MS - 1;
+    await audit(w.pair, e.deps);
+    e.box.t += 1;
+    assert.equal((await e.go()).counts.deleted, 1);
   });
 
   it("thymer-todo-d9e: an older build's claim in a collection that is no longer paired holds no deletion back", async () => {
