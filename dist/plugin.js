@@ -1286,6 +1286,7 @@ var plugins = (() => {
   var PICK_KEY = `${META_KEY}.pick`;
   var NAMED_KEY = `${META_KEY}.named`;
   var FROM_KEY = `${META_KEY}.from`;
+  var FIELDS_KEY = `${META_KEY}.fields`;
   var DATA_KEY = "vikunjaSyncData";
   var ROLES = (
     /** @type {const} */
@@ -1431,9 +1432,9 @@ var plugins = (() => {
         if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
         const choices = kids.get(l.guid) ?? [];
         const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== void 0);
-        const choice = /* @__PURE__ */ __name((side) => sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1], "choice");
-        const local = choice("local");
-        const remote = choice("remote");
+        const choice2 = /* @__PURE__ */ __name((side) => sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1], "choice");
+        const local = choice2("local");
+        const remote = choice2("remote");
         const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
         return [{ id: l.guid, entry: e.entry, picked, ...local && remote ? {} : { incomplete: true } }];
       }
@@ -1513,6 +1514,71 @@ var plugins = (() => {
   var taskSegments = /* @__PURE__ */ __name((t, DT) => setLabels(setDates([tx(t.title)], t.start, t.due, DT), t.labels), "taskSegments");
   var noteSegments = /* @__PURE__ */ __name((text) => text === "" ? [] : [tx(text)], "noteSegments");
   var noteTexts = /* @__PURE__ */ __name((d) => d === "" ? [] : d.split("\n"), "noteTexts");
+  var FIELD_KEYS = (
+    /** @type {const} */
+    ["status", "due", "start", "labels"]
+  );
+  var FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels" };
+  var choice = /* @__PURE__ */ __name((id, label, color) => ({ id, label, icon: "", color, active: true }), "choice");
+  var field = /* @__PURE__ */ __name((id, label, type, over = {}) => ({ id, label, type, icon: "ti-refresh", many: false, read_only: false, active: true, ...over }), "field");
+  var FIELDS_ADDED = [
+    field(FIELD_ID.status, "Vikunja status", "choice", { choices: [choice("open", "Open", "0"), choice("done", "Done", "1")] }),
+    field(FIELD_ID.due, "Vikunja due", "datetime"),
+    field(FIELD_ID.start, "Vikunja start", "datetime"),
+    field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true })
+  ];
+  var view = /* @__PURE__ */ __name((id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group }), "view");
+  var VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
+  var lacking = /* @__PURE__ */ __name((conf) => ({
+    fields: FIELDS_ADDED.filter((f) => !conf.fields?.some((x) => x.id === f.id)),
+    views: VIEWS_ADDED.filter((v) => !conf.views?.some((x) => x.id === v.id))
+  }), "lacking");
+  var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels }), "asFields");
+  function readFields(rec, DT) {
+    const props = new Map(rec.getAllProperties().map((p) => [p.guid, p]));
+    const out = {};
+    for (const k of FIELD_KEYS) {
+      const p = props.get(FIELD_ID[k]);
+      if (!p) continue;
+      if (k === "status") out[k] = p.choice();
+      else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
+      else {
+        const dt = p.datetime();
+        out[k] = dt ? normalize({ due: dateOf(dt) }).due : null;
+      }
+    }
+    return out;
+  }
+  __name(readFields, "readFields");
+  function writeField(rec, k, v, DT) {
+    const p = (
+      /** @type {PluginProperty} */
+      rec.getAllProperties().find((x) => x.guid === FIELD_ID[k])
+    );
+    if (k === "status") ok("setMeta", [p.setChoice(v === "done" ? "Done" : "Open")]);
+    else if (k === "labels") p.set(v);
+    else p.set(v === null ? null : stamp(DT, v).value());
+  }
+  __name(writeField, "writeField");
+  var markOf = /* @__PURE__ */ __name((line, rec) => {
+    const m = json(line.props?.[FIELDS_KEY]);
+    return m?.rec === rec.guid ? m : null;
+  }, "markOf");
+  var mainOf = /* @__PURE__ */ __name((lines) => lines.find((l) => parentOf(l) === null && l.getTaskStatus() !== null), "mainOf");
+  function combine(task, fields, mark) {
+    if (!mark) return task;
+    const line = (
+      /** @type {Record<string, any>} */
+      asFields(task)
+    );
+    const { status, ...won } = Object.fromEntries(FIELD_KEYS.filter((k) => k in fields && k in mark && !same(fields[k], mark[k]) && same(line[k], mark[k])).map((k) => [k, fields[k]]));
+    return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" } };
+  }
+  __name(combine, "combine");
+  var combined = /* @__PURE__ */ __name((task, line, rec, DT) => {
+    const mark = markOf(line, rec);
+    return mark ? combine(task, readFields(rec, DT), mark) : task;
+  }, "combined");
   async function collectionOf(data, pair) {
     const col = (await data.getAllCollections()).find((c) => c.getGuid() === pair.collectionGuid);
     if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
@@ -1603,9 +1669,11 @@ var plugins = (() => {
     __name(newRecord, "newRecord");
     async function trashIfEmpty(rec) {
       const lines = await rec.getLineItems(false);
-      if (claimOf(lines) || !lines.every(isBlankLine)) return;
+      if (claimOf(lines) || !lines.every(isBlankLine)) return true;
       const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? []).filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
-      if (!rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) rec.trash();
+      if (rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) return true;
+      rec.trash();
+      return false;
     }
     __name(trashIfEmpty, "trashIfEmpty");
     async function moveOut(line, col, name) {
@@ -1640,6 +1708,58 @@ var plugins = (() => {
       return copy;
     }
     __name(asText, "asText");
+    async function addViews(op, pair) {
+      const col = await collection(pair);
+      const conf = (
+        /** @type {any} */
+        col.getConfiguration()
+      );
+      const { fields, views } = lacking(conf);
+      if (fields.length || views.length) ok(op, [await col.saveConfiguration({ ...conf, fields: [...conf.fields ?? [], ...fields], views: [...conf.views ?? [], ...views] })]);
+    }
+    __name(addViews, "addViews");
+    async function mirror(rec, { guid, meta, anew } = {}) {
+      const lines = await rec.getLineItems(false);
+      const line = mainOf(lines);
+      if (!line || guid !== void 0 && line.guid !== guid) return;
+      const read = readLine(sdk, line, []).task;
+      const old = readMeta(line.props?.[META_KEY]);
+      const mark = anew ? null : markOf(line, rec);
+      const differs = /* @__PURE__ */ __name((v) => !!mark && FIELD_KEYS.some((k) => k in mark && !same(v[k], mark[k])), "differs");
+      let task = untitled(read, old) ?? read;
+      if (meta !== void 0 && (!mark || differs(asFields(task)))) task = untitled(read, meta) ?? read;
+      const fields = readFields(rec, sdk.DateTime);
+      if (!Object.keys(fields).length) return;
+      const want = combine(task, fields, mark);
+      const to = (
+        /** @type {Record<string, any>} */
+        asFields(want)
+      );
+      for (const k of FIELD_KEYS) if (k in fields && !same(fields[k], to[k])) writeField(rec, k, to[k], sdk.DateTime);
+      let segments = (
+        /** @type {Seg[]} */
+        line.segments
+      );
+      if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
+      if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
+      const jobs = [];
+      if (!same(segments, line.segments)) jobs.push(line.setSegments(
+        /** @type {any} */
+        segments
+      ));
+      if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
+      ok("setMeta", await Promise.all(jobs));
+      const mine = JSON.stringify({ rec: rec.guid, ...readFields(rec, sdk.DateTime) });
+      if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
+      for (const l of lines) if (l.guid !== line.guid && markOf(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
+    }
+    __name(mirror, "mirror");
+    const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {
+      const line = mainOf(s.lines);
+      if (!line) return false;
+      const mark = markOf(line, s.rec);
+      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !(k in mark));
+    }), "unfilled");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
@@ -1729,11 +1849,13 @@ var plugins = (() => {
             const parents = parentSet(s.lines);
             const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
             const kids = groupBy(s.lines, (l) => l.parent_guid);
+            const main = mainOf(s.lines);
             for (const l of s.lines) {
               if (l.getTaskStatus() === null) continue;
               const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
               const meta = readMeta(l.props?.[META_KEY]);
-              const titled = untitled(task, meta);
+              let titled = untitled(task, meta);
+              if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
               if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
             }
           }
@@ -1811,6 +1933,7 @@ var plugins = (() => {
             if (np && pair && !await inCollection(pair, home.guid)) return "stale";
             dest = { np: np ?? rec, room };
           }
+          const main = !!markOf(first, rec) && mainOf(await rec.getLineItems(false))?.guid === guid;
           let up;
           let below;
           let line;
@@ -1835,7 +1958,8 @@ var plugins = (() => {
           const parents = parentSet(below);
           const notes = kids.filter((k) => isNote(k, parents));
           const { task: read } = readLine(sdk, line, notes);
-          const now = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
+          const titled = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
+          const now = main ? combined(titled, line, rec, sdk.DateTime) : titled;
           const want = normalize(expect);
           if (!sameTask(now, want, false)) return "stale";
           let segments = (
@@ -1894,6 +2018,7 @@ var plugins = (() => {
             } catch {
             }
           }
+          if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
           ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
         },
         /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
@@ -1935,8 +2060,10 @@ var plugins = (() => {
           }
           ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
+          const wasMain = mainOf(lines)?.guid === guid;
           ok("remove", [await line.delete()]);
-          if (rec.getName() === title) await trashIfEmpty(rec);
+          const stays = rec.getName() !== title || await trashIfEmpty(rec);
+          if (wasMain && stays) await mirror(rec, { anew: true });
           return "done";
         },
         async lease(pair) {
@@ -2037,6 +2164,7 @@ ${logRole(kind)}`;
             const rec = newRecord("ensureRecords", await dataCollection(data, "ensureRecords"), `Vikunja sync: ${role === "target" ? "state" : role}`);
             ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
           }
+          if (opts.activate) await addViews("ensureRecords", pair);
           return remember(pair, await scanPair(pair));
         },
         /**
@@ -2055,9 +2183,11 @@ ${logRole(kind)}`;
             s.claim.line
           )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
           const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
-          if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
+          const { fields, views } = lacking(col.getConfiguration());
+          if (!fields.length && !views.length && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
           await hold();
           all = await scanPair(pair);
+          await addViews("migrate", pair);
           const leave = /* @__PURE__ */ __name(async (line, rec) => {
             if (rec) await trashIfEmpty(rec);
             ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
@@ -2126,6 +2256,10 @@ ${logRole(kind)}`;
                 await leave(claim.line, s.rec);
               } else ok("migrate", [await s.rec.moveToCollection(home)]);
             }
+          }
+          for (const s of unfilled(await scanPair(pair))) {
+            await hold();
+            await mirror(s.rec);
           }
           members.clear();
         },
@@ -3077,7 +3211,7 @@ ${planLines(plan)}`, "Confirm")) return;
       const cols = (await withTimeout(this.data.getAllCollections(), "getAllCollections")).filter((c) => !isDataCollection(c));
       const draft = JSON.parse(JSON.stringify(this.cfg));
       const auth = readAuth();
-      const field = /* @__PURE__ */ __name((label, input2) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input2), "field");
+      const field2 = /* @__PURE__ */ __name((label, input2) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input2), "field");
       const input = /* @__PURE__ */ __name((props, on) => {
         const el = (
           /** @type {HTMLInputElement} */
@@ -3164,11 +3298,11 @@ ${planLines(plan)}`, "Confirm")) return;
       root.replaceChildren(
         h("h3", { textContent: "Vikunja Sync" }),
         ...differs ? [differs] : [],
-        field("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => draft.baseUrl = v)),
-        field("API token", token),
+        field2("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => draft.baseUrl = v)),
+        field2("API token", token),
         clear,
-        field("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => draft.intervalMinutes = Number(v))),
-        field("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => draft.fullMinutes = Number(v))),
+        field2("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => draft.intervalMinutes = Number(v))),
+        field2("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => draft.fullMinutes = Number(v))),
         rows,
         h("button", { textContent: "Add pair", onclick: /* @__PURE__ */ __name(() => {
           draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols.find((c) => !draft.pairs.some((p) => p.collectionGuid === c.getGuid()))?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false });

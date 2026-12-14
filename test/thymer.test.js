@@ -165,10 +165,22 @@ function fakeSdk() {
       }),
       moveToCollection: async (/** @type {any} */ col) => write("moveToCollection", guid, () => { r.col = col.getGuid(); return true; }),
       // The collection's active fields; a property is read and written by its field id.
-      getAllProperties: () => (/** @type {any[]} */ (cols.find((c) => c.guid === r.col)?.conf.fields ?? [])).filter((f) => f.active !== false).map((f) => ({
-        guid: f.id, name: f.label,
-        count: () => [r.values?.[f.id] ?? []].flat().length,
-      })),
+      getAllProperties: () => (/** @type {any[]} */ (cols.find((c) => c.guid === r.col)?.conf.fields ?? [])).filter((f) => f.active !== false).map((f) => {
+        const put = (/** @type {any} */ v) => write("setValue", guid, () => { r.values = { ...r.values, [f.id]: v }; });
+        return {
+          guid: f.id, name: f.label,
+          count: () => [r.values?.[f.id] ?? []].flat().length,
+          choice: () => r.values?.[f.id] ?? null,
+          datetime: () => (r.values?.[f.id] ? new FakeDateTime(structuredClone(r.values[f.id])) : null),
+          texts: () => [r.values?.[f.id] ?? []].flat(),
+          set: put,
+          setChoice: (/** @type {string} */ label) => {
+            const c = f.choices?.find((/** @type {any} */ x) => x.label === label);
+            if (c) put(c.id);
+            return !!c;
+          },
+        };
+      }),
       getLineItems: async () => {
         reads.getLineItems++;
         const all = flat(guid);
@@ -247,6 +259,12 @@ function fakeSdk() {
         l.rec = rec;
         place(l, /** @type {string} */ (p), kidsOf(rec, /** @type {string} */ (p)).at(-1) ?? null);
       }
+    },
+    /** The user drags a line to the top of its level. @param {string} guid */ toTop(guid) {
+      const raw = /** @type {Raw} */ (lines.get(guid));
+      const sibs = kidsOf(raw.rec, raw.parent);
+      sibs.splice(sibs.indexOf(guid), 1);
+      sibs.unshift(guid);
     },
     /** @param {string} col The collection's configuration, as it is now. */ conf: (col) => /** @type {any} */ (cols.find((c) => c.guid === col)).conf,
     /** @param {string} rec @param {string} field @param {any} v The user sets a field of a record. */ setValue(rec, field, v) { const r = /** @type {any} */ (recs.get(rec)); r.values = { ...r.values, [field]: v }; },
@@ -1230,7 +1248,8 @@ describe("Thymer adapter under the engine", () => {
     const a = await run(250);
     const b = await run(500);
     assert.ok(b.snaps / a.snaps <= 2.5, `snapshots ${a.snaps} -> ${b.snaps} (${(b.snaps / a.snaps).toFixed(2)}x)`);
-    assert.ok(a.calls <= 20, `getLineItems calls ${a.calls}`);
+    // Each new task has a note of its own, and its meta write reads that note once, to mirror the record fields (go4).
+    assert.ok(a.calls <= 250 + 20, `getLineItems calls ${a.calls}`);
   });
 
   it("bj6.95: creates of one run keep order: note lines and children append after their earlier siblings", async () => {
@@ -2044,6 +2063,219 @@ describe("Thymer adapter: plugin data stays out of the user's collection (thymer
     t.inject("saveConfiguration", false);
     const pair = /** @type {Pair} */ ({ id: "p", collectionGuid: "C1", projectId: 1 });
     await assert.rejects(store.ensureRecords(pair, { activate: true }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords");
+  });
+});
+
+describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
+  const FIELDS_META = `${META}.fields`;
+  const date = (/** @type {number} */ d) => FakeDateTime.dateOnly(2026, 2, d).value(); // March
+  /** A synced pair: the Vikunja tasks each in a note of their own. @param {Array<Partial<Task>>} tasks @param {Partial<Pair>} [over] */
+  async function synced(tasks, over = {}) {
+    const w = await world();
+    Object.assign(w.pair, over);
+    const e = engine(w);
+    const ids = tasks.map((t) => e.remote.seed(1, task(t)));
+    const run = async (/** @type {any} */ o = {}) => {
+      const r = await e.go(o);
+      assert.deepEqual([r.halted, r.errors], [undefined, []]);
+    };
+    await run();
+    const listed = await w.store.list(w.pair);
+    const at = ids.map((id) => {
+      const l = /** @type {any} */ (listed.find((x) => x.meta?.vikunjaId === id));
+      return { id, guid: /** @type {string} */ (l.guid), rec: /** @type {string} */ (l.recordGuid) };
+    });
+    /** Nothing is written by a further run and load, on either side. */
+    const quiet = async () => {
+      w.t.reset();
+      e.remote.resetCounters();
+      await run();
+      await w.store.migrate(w.pair);
+      assert.deepEqual([w.t.calls, e.remote.writes], [[], 0]);
+    };
+    const remote = (/** @type {number} */ id) => /** @type {any} */ (e.remote.row(id)).task;
+    return { w, e, at, run, quiet, remote };
+  }
+
+  it("Activate adds the four fields and two views once, and leaves the user's alone", async () => {
+    const t = fakeSdk();
+    t.addCollection("C1");
+    const mine = { id: "f1", label: "Due", type: "datetime", active: true, read_only: false };
+    const view = { id: "v1", label: "Table", type: "table", field_ids: ["f1"] };
+    Object.assign(t.conf("C1"), { name: "Todo", fields: [mine], views: [view] });
+    const store = createTaskStore(/** @type {any} */ (t.sdk));
+    const pair = /** @type {Pair} */ ({ id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true });
+    await store.ensureRecords(pair, { activate: true });
+    const conf = t.conf("C1");
+    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"]]);
+    assert.deepEqual(conf.views.map((/** @type {any} */ v) => [v.id, v.type, v.group_by_field_id]), [["v1", "table", undefined], ["vs_table", "table", null], ["vs_board", "board", "vs_status"]]);
+    assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels"]]);
+    t.reset();
+    await store.ensureRecords(pair, { activate: true });
+    await store.migrate(pair);
+    assert.deepEqual(t.calls, []);
+  });
+
+  it("a synced main task fills the fields; a sub-task has none; a user field named like ours stays", async () => {
+    const w = await world();
+    w.t.conf("C1").fields.push({ id: "f1", label: "Vikunja status", type: "text", active: true, read_only: false });
+    const e = engine(w);
+    const id = e.remote.seed(1, task({ title: "A", done: true, due: "2026-03-05", start: "2026-03-01", labels: ["x"] }));
+    e.remote.seed(1, task({ title: "Sub", due: "2026-03-09", parent: id }));
+    await e.go();
+    const listed = await w.store.list(w.pair);
+    const [main, sub] = ["A", "Sub"].map((title) => /** @type {any} */ (listed.find((l) => l.task.title === title)));
+    assert.deepEqual(w.t.values(main.recordGuid), { vs_status: "done", vs_due: date(5), vs_start: date(1), vs_labels: ["x"] });
+    assert.equal(sub.recordGuid, main.recordGuid);
+    assert.equal(w.t.raw(sub.guid).props[FIELDS_META], undefined);
+  });
+
+  it("a board drag sets Vikunja done on an incremental run, and ticks the line", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    s.w.t.setValue(a.rec, "vs_status", "done");
+    await s.run({ kind: "incremental" });
+    assert.deepEqual([s.remote(a.id).done, s.w.t.raw(a.guid).status], [true, "done"]);
+    await s.quiet();
+  });
+
+  it("a ticked line moves the card; a table edit of due and labels syncs to the line and Vikunja", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.raw(a.guid).status = "done";
+    await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_status, "done");
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    s.w.t.setValue(a.rec, "vs_labels", ["#Home"]);
+    await s.run();
+    assert.deepEqual([s.remote(a.id).due, s.remote(a.id).labels], ["2026-03-09", ["home"]]);
+    assert.deepEqual([(await cur(s.w, a.guid)).due, segs(s.w, a.guid).filter((x) => x.type === "hashtag")], ["2026-03-09", [tag("#home")]]);
+    s.w.t.setValue(a.rec, "vs_due", null);
+    await s.run();
+    assert.equal(s.remote(a.id).due, null);
+    await s.quiet();
+  });
+
+  it("a value edited in both the line and the field keeps the line's, and the field follows", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    s.w.t.raw(a.guid).segments = [tx("A "), day(2026, 3, 7)];
+    await s.run();
+    assert.deepEqual([s.remote(a.id).due, s.w.t.values(a.rec).vs_due], ["2026-03-07", date(7)]);
+    s.w.t.setValue(a.rec, "vs_due", date(11));
+    await s.run();
+    assert.equal(s.remote(a.id).due, "2026-03-11", "a later table edit is not lost");
+    await s.quiet();
+  });
+
+  it("round trips write nothing: a due time, a start alone, labels with / and non-ASCII letters", async () => {
+    const s = await synced([{ title: "T", due: "2026-03-05T08:30:00Z" }, { title: "S", start: "2026-03-05" }, { title: "L", labels: ["a/b", "größe"] }]);
+    const [t, start, l] = s.at;
+    assert.deepEqual([(await cur(s.w, start.guid)).start, s.w.t.values(start.rec).vs_start, s.w.t.values(start.rec).vs_due ?? null], ["2026-03-05", date(5), null]);
+    assert.notEqual(s.w.t.values(t.rec).vs_due.hours, undefined);
+    assert.deepEqual(s.w.t.values(l.rec).vs_labels, ["a/b", "größe"]);
+    await s.quiet();
+  });
+
+  it("the first load over empty fields fills them from the lines and changes nothing in Vikunja", async () => {
+    const s = await synced([{ title: "A", done: true, due: "2026-03-05", labels: ["x"] }]);
+    const [a] = s.at;
+    const filled = s.w.t.values(a.rec);
+    for (const k of Object.keys(filled)) s.w.t.setValue(a.rec, k, null);
+    delete s.w.t.raw(a.guid).props[FIELDS_META];
+    s.e.remote.resetCounters();
+    await s.run();
+    assert.equal(s.e.remote.writes, 0, "no stamp: the line wins");
+    let holds = 0;
+    await s.w.store.migrate(s.w.pair, async () => void holds++);
+    assert.ok(holds >= 2, `${holds}`);
+    assert.deepEqual(s.w.t.values(a.rec), filled);
+    await s.quiet();
+  });
+
+  it("fields of a record whose first task has no stamp for it are ignored until migrate fills them", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    s.w.t.raw(a.guid).props[FIELDS_META] = JSON.stringify({ ...JSON.parse(s.w.t.raw(a.guid).props[FIELDS_META]), rec: "elsewhere" });
+    s.w.t.setValue(a.rec, "vs_status", "done");
+    await s.run();
+    assert.equal(s.remote(a.id).done, false);
+    await s.w.store.migrate(s.w.pair);
+    assert.equal(s.w.t.values(a.rec).vs_status, "open");
+    await s.quiet();
+  });
+
+  it("deleting the main task writes none of its values to the promoted child", async () => {
+    const s = await synced([{ title: "A", done: true, due: "2026-03-05", labels: ["x"] }]);
+    const [a] = s.at;
+    const child = await s.w.store.create(s.w.pair, task({ title: "C" }), null, a.guid);
+    s.w.t.setValue(a.rec, "vs_due", date(20));
+    await s.w.store.remove(a.guid, s.w.pair);
+    const now = await cur(s.w, child);
+    assert.deepEqual([now.done, now.due, now.labels], [false, null, []]);
+    assert.deepEqual(s.w.t.values(a.rec), { vs_status: "open", vs_due: null, vs_labels: [] }); // the start never held a value
+  });
+
+  it("a card added with + New has no task line and is not synced", async () => {
+    const s = await synced([{ title: "A" }]);
+    const rec = s.w.t.addRecord("C1", "New card");
+    s.w.t.setValue(rec, "vs_status", "done");
+    await s.quiet();
+  });
+
+  it("a table edit during a waiting due conflict rewrites the conflict row, and Keep Vikunja ends on both", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.setValue(a.rec, "vs_due", date(7));
+    s.e.remote.edit(a.id, { due: "2026-03-08" });
+    await s.run();
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    await s.run();
+    const [row] = await s.w.store.readLog(s.w.pair, "conflict");
+    assert.deepEqual([row?.entry.local, row?.entry.remote], ["2026-03-09", "2026-03-08"]);
+    await s.w.store.pick(s.w.pair, "conflict", /** @type {string} */ (row?.id), "remote");
+    await s.run();
+    assert.deepEqual([(await cur(s.w, a.guid)).due, s.w.t.values(a.rec).vs_due, s.remote(a.id).due], ["2026-03-08", date(8), "2026-03-08"]);
+    await s.quiet();
+  });
+
+  // PLAN go4 rev 2 gap: a waiting conflict writes no meta (engine.js mergeFields keeps the base), so setMeta, the one
+  // mirror point, never stamps the line edit that opened it. Line and field then both differ from the stamp: line wins.
+  it("a table edit during a conflict that a line edit opened rewrites the conflict row", { todo: "needs a plan decision" }, async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.raw(a.guid).segments = [tx("A "), day(2026, 3, 7)];
+    s.e.remote.edit(a.id, { due: "2026-03-08" });
+    await s.run();
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    await s.run();
+    const [row] = await s.w.store.readLog(s.w.pair, "conflict");
+    assert.equal(row?.entry.local, "2026-03-09");
+  });
+
+  it("a field edit that loses to the preferred Vikunja leaves no stale field behind", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }], { prefer: "vikunja" });
+    const [a] = s.at;
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    s.e.remote.edit(a.id, { due: "2026-03-08" });
+    await s.run();
+    assert.deepEqual([(await cur(s.w, a.guid)).due, s.w.t.values(a.rec).vs_due], ["2026-03-08", date(8)]);
+    s.w.t.setValue(a.rec, "vs_due", date(11));
+    await s.run();
+    assert.equal(s.remote(a.id).due, "2026-03-11");
+    await s.quiet();
+  });
+
+  it("a task added above the main one and removed again never gets the other's values", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    const above = s.w.t.addLine(a.rec, { segments: [tx("B")], status: "done" });
+    s.w.t.toTop(above);
+    await s.w.store.migrate(s.w.pair);
+    assert.equal(s.w.t.values(a.rec).vs_status, "done");
+    await (await s.w.t.data.getLineItem(above))?.delete();
+    assert.equal((await cur(s.w, a.guid)).done, false);
   });
 });
 

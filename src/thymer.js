@@ -47,6 +47,8 @@ const PICK_KEY = `${META_KEY}.pick`;
 const NAMED_KEY = `${META_KEY}.named`;
 /** The record an older build's claim line was moved out of, until that record is trashed or kept (thymer-todo-6ur). */
 const FROM_KEY = `${META_KEY}.from`;
+/** The field stamp on a main task's line: the record and what its fields held after the last write. */
+const FIELDS_KEY = `${META_KEY}.fields`;
 /** The config custom field that marks a collection as the plugin's data. */
 const DATA_KEY = "vikunjaSyncData";
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -310,6 +312,86 @@ const noteSegments = (text) => (text === "" ? [] : [tx(text)]);
 /** @param {string} d */
 const noteTexts = (d) => (d === "" ? [] : d.split("\n"));
 
+// ---------------------------------------------------------------- record fields (table and board views)
+
+// A note's main task, its first top-level task line, is mirrored into four record fields. The line meta `fields` is the
+// stamp: what the fields held, read back, after the plugin last wrote them. A field counts as edited by the user only
+// while the stamp names this record and the field differs from it; then it wins over a line that still equals the stamp.
+
+const FIELD_KEYS = /** @type {const} */ (["status", "due", "start", "labels"]);
+/** The plugin's field per key; fields are read and written by id, never by label. */
+const FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels" };
+/** @param {string} id @param {string} label @param {string} color */
+const choice = (id, label, color) => ({ id, label, icon: "", color, active: true });
+/** @param {string} id @param {string} label @param {string} type @param {object} [over] */
+const field = (id, label, type, over = {}) => ({ id, label, type, icon: "ti-refresh", many: false, read_only: false, active: true, ...over });
+const FIELDS_ADDED = [
+  field(FIELD_ID.status, "Vikunja status", "choice", { choices: [choice("open", "Open", "0"), choice("done", "Done", "1")] }),
+  field(FIELD_ID.due, "Vikunja due", "datetime"),
+  field(FIELD_ID.start, "Vikunja start", "datetime"),
+  field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
+];
+/** @param {string} id @param {string} label @param {string} type @param {string | null} group */
+const view = (id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group });
+const VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
+
+/** What a collection's configuration lacks of the plugin's fields and views, by id; the user's own are never touched. @param {any} conf */
+const lacking = (conf) => ({
+  fields: FIELDS_ADDED.filter((f) => !conf.fields?.some((/** @type {any} */ x) => x.id === f.id)),
+  views: VIEWS_ADDED.filter((v) => !conf.views?.some((/** @type {any} */ x) => x.id === v.id)),
+});
+
+/** A task's values as the fields hold them. @param {Task} t */
+const asFields = (t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels });
+
+/** @param {PluginRecord} rec @param {Sdk["DateTime"]} DT @returns {Record<string, any>} the plugin's fields by key; a field the record lacks has no entry */
+function readFields(rec, DT) {
+  const props = new Map(rec.getAllProperties().map((p) => [p.guid, p]));
+  /** @type {Record<string, any>} */ const out = {};
+  for (const k of FIELD_KEYS) {
+    const p = props.get(FIELD_ID[k]);
+    if (!p) continue;
+    if (k === "status") out[k] = p.choice();
+    else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
+    else {
+      const dt = p.datetime();
+      out[k] = dt ? normalize({ due: dateOf(dt) }).due : null;
+    }
+  }
+  return out;
+}
+
+/** Write one field; the record has it. @param {PluginRecord} rec @param {typeof FIELD_KEYS[number]} k @param {any} v @param {Sdk["DateTime"]} DT */
+function writeField(rec, k, v, DT) {
+  const p = /** @type {PluginProperty} */ (rec.getAllProperties().find((x) => x.guid === FIELD_ID[k]));
+  if (k === "status") ok("setMeta", [p.setChoice(v === "done" ? "Done" : "Open")]);
+  else if (k === "labels") p.set(v);
+  else p.set(v === null ? null : stamp(DT, v).value());
+}
+
+/** The stamp of a line, when it names this record. @param {PluginLineItem} line @param {PluginRecord} rec @returns {Record<string, any> | null} */
+const markOf = (line, rec) => {
+  const m = json(line.props?.[FIELDS_KEY]);
+  return m?.rec === rec.guid ? m : null;
+};
+
+/** @param {PluginLineItem[]} lines @returns {PluginLineItem | undefined} a record's main task */
+const mainOf = (lines) => lines.find((l) => parentOf(l) === null && l.getTaskStatus() !== null);
+
+/** The line's task with each field the user edited since the stamp, where the line did not change. @param {Task} task @param {Record<string, any>} fields @param {Record<string, any> | null} mark @returns {Task} */
+function combine(task, fields, mark) {
+  if (!mark) return task;
+  const line = /** @type {Record<string, any>} */ (asFields(task));
+  const { status, ...won } = Object.fromEntries(FIELD_KEYS.filter((k) => k in fields && k in mark && !same(fields[k], mark[k]) && same(line[k], mark[k])).map((k) => [k, fields[k]]));
+  return { ...task, ...won, ...(status === undefined ? {} : { done: status === "done" }) };
+}
+
+/** The one read of a main task, for `list` and `update`. @param {Task} task @param {PluginLineItem} line @param {PluginRecord} rec @param {Sdk["DateTime"]} DT */
+const combined = (task, line, rec, DT) => {
+  const mark = markOf(line, rec);
+  return mark ? combine(task, readFields(rec, DT), mark) : task;
+};
+
 // ---------------------------------------------------------------- records
 
 /** @param {DataAPI} data @param {Pair} pair */
@@ -420,14 +502,16 @@ export function createTaskStore(sdk) {
   /**
    * What a task leaves behind: a record with blank lines only goes to the trash, a role record never, and one with a
    * field value of the user's never. The title, what Thymer writes itself and the plugin's `vs_` fields are not the
-   * user's. @param {PluginRecord} rec
+   * user's. @param {PluginRecord} rec @returns {Promise<boolean>} true: the record stays
    */
   async function trashIfEmpty(rec) {
     const lines = await rec.getLineItems(false);
-    if (claimOf(lines) || !lines.every(isBlankLine)) return;
+    if (claimOf(lines) || !lines.every(isBlankLine)) return true;
     const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? [])
       .filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
-    if (!rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) rec.trash();
+    if (rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0)) return true;
+    rec.trash();
+    return false;
   }
   /** Move a line, its meta and the lines below it into a new record; a failed move leaves no empty record. @param {PluginLineItem} line @param {PluginCollectionAPI} col @param {string} name */
   async function moveOut(line, col, name) {
@@ -456,6 +540,56 @@ export function createTaskStore(sdk) {
     ok("migrate", [await line.delete()]);
     return copy;
   }
+  /** Add the plugin's fields and views to the pair's collection. The configuration is read just before the save. @param {string} op @param {Pair} pair */
+  async function addViews(op, pair) {
+    const col = await collection(pair);
+    const conf = /** @type {any} */ (col.getConfiguration());
+    const { fields, views } = lacking(conf);
+    if (fields.length || views.length) ok(op, [await col.saveConfiguration({ ...conf, fields: [...(conf.fields ?? []), ...fields], views: [...(conf.views ?? []), ...views] })]);
+  }
+  /**
+   * The one place fields and stamp are written: the main task's line and fields get one value, a field the user edited
+   * over an unchanged line, else the line's. `meta` is the one the line is about to get. `guid` names the line it must
+   * be; `anew` ignores the stamp, so the line wins.
+   * @param {PluginRecord} rec @param {{ guid?: string, meta?: Meta | null, anew?: boolean }} [o]
+   */
+  async function mirror(rec, { guid, meta, anew } = {}) {
+    const lines = await rec.getLineItems(false);
+    const line = mainOf(lines);
+    if (!line || (guid !== undefined && line.guid !== guid)) return;
+    // From here: compare and start every setter in one synchronous run, as `update`.
+    const read = readLine(sdk, line, []).task;
+    const old = readMeta(line.props?.[META_KEY]);
+    const mark = anew ? null : markOf(line, rec);
+    const differs = (/** @type {Record<string, any>} */ v) => !!mark && FIELD_KEYS.some((k) => k in mark && !same(v[k], mark[k]));
+    // The stamp was made of the line as the old meta reads it; a line written since reads by the new one.
+    let task = untitled(read, old) ?? read;
+    if (meta !== undefined && (!mark || differs(asFields(task)))) task = untitled(read, meta) ?? read;
+    const fields = readFields(rec, sdk.DateTime);
+    if (!Object.keys(fields).length) return;
+    const want = combine(task, fields, mark);
+    const to = /** @type {Record<string, any>} */ (asFields(want));
+    for (const k of FIELD_KEYS) if (k in fields && !same(fields[k], to[k])) writeField(rec, k, to[k], sdk.DateTime);
+    let segments = /** @type {Seg[]} */ (line.segments);
+    if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
+    if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
+    /** @type {Promise<unknown>[]} */ const jobs = [];
+    if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
+    if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
+    ok("setMeta", await Promise.all(jobs));
+    // The stamp last: a failed line write leaves the field edit to be seen again.
+    const mine = JSON.stringify({ rec: rec.guid, ...readFields(rec, sdk.DateTime) });
+    if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
+    // Another line's stamp is of values the fields no longer hold.
+    for (const l of lines) if (l.guid !== line.guid && markOf(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
+  }
+  /** The records of the pair's collection whose main task has no stamp for the fields it sits in. @param {Scanned[]} all */
+  const unfilled = (all) => all.filter(inScope).filter((s) => {
+    const line = mainOf(s.lines);
+    if (!line) return false;
+    const mark = markOf(line, s.rec);
+    return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !(k in mark));
+  });
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
     const line = await lineOf(data, guid);
@@ -563,11 +697,13 @@ export function createTaskStore(sdk) {
         const parents = parentSet(s.lines);
         const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
         const kids = groupBy(s.lines, (l) => l.parent_guid);
+        const main = mainOf(s.lines);
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
           const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
           const meta = readMeta(l.props?.[META_KEY]);
-          const titled = untitled(task, meta);
+          let titled = untitled(task, meta);
+          if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
           if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
         }
       }
@@ -645,6 +781,8 @@ export function createTaskStore(sdk) {
         if (np && pair && !(await inCollection(pair, home.guid))) return "stale";
         dest = { np: np ?? rec, room };
       }
+      // Only a line with a stamp for this record can be read with its fields: is it still the record's main task?
+      const main = !!markOf(first, rec) && mainOf(await rec.getLineItems(false))?.guid === guid;
       // One fresh read of the line's own tree, not of its record (bj6.100), then the line itself again: the compare sees
       // the line as it is now, not the snapshot fetched before these awaits (bj6.199). A line getLineItem misses (bj6.16)
       // reads its record, as before, and takes the line from that read.
@@ -669,7 +807,8 @@ export function createTaskStore(sdk) {
       const parents = parentSet(below);
       const notes = kids.filter((k) => isNote(k, parents));
       const { task: read } = readLine(sdk, line, notes);
-      const now = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
+      const titled = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
+      const now = main ? combined(titled, line, rec, sdk.DateTime) : titled;
       const want = normalize(expect);
       if (!sameTask(now, want, false)) return "stale";
       let segments = /** @type {Seg[]} */ (line.segments);
@@ -722,6 +861,7 @@ export function createTaskStore(sdk) {
           // the name stays: the link's meta must not wait for it (thymer-todo-4ne)
         }
       }
+      if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
       ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },
 
@@ -765,8 +905,11 @@ export function createTaskStore(sdk) {
       ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
       // Last look: delete() is refused for a line with children, and must never be tried.
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
+      const wasMain = mainOf(lines)?.guid === guid;
       ok("remove", [await line.delete()]);
-      if (rec.getName() === title) await trashIfEmpty(rec);
+      const stays = rec.getName() !== title || (await trashIfEmpty(rec));
+      // the promoted task takes the fields over with its own values, never the removed one's
+      if (wasMain && stays) await mirror(rec, { anew: true });
       return "done";
     },
 
@@ -872,6 +1015,7 @@ export function createTaskStore(sdk) {
         const rec = newRecord("ensureRecords", await dataCollection(data, "ensureRecords"), `Vikunja sync: ${role === "target" ? "state" : role}`);
         ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
       }
+      if (opts.activate) await addViews("ensureRecords", pair);
       return remember(pair, await scanPair(pair));
     },
 
@@ -889,10 +1033,12 @@ export function createTaskStore(sdk) {
       const left = (/** @type {Scanned[]} */ from) => claims(from, pair, "target").map((s) => /** @type {Claim} */ (s.claim).line).filter((l) => l.props?.[FROM_KEY] !== undefined);
       // An older build's records may sit in the data collection already, their lines still tasks.
       const logRecords = (/** @type {Scanned[]} */ from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")];
-      // Nothing an older build left: no hold, so a load writes no lease.
-      if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
+      const { fields, views } = lacking(col.getConfiguration());
+      // Nothing an older build left and every field filled: no hold, so a load writes no lease.
+      if (!fields.length && !views.length && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
+      await addViews("migrate", pair);
       /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
       const leave = async (line, rec) => {
         if (rec) await trashIfEmpty(rec); // the user's own lines keep it
@@ -961,6 +1107,11 @@ export function createTaskStore(sdk) {
             await leave(claim.line, s.rec);
           } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
+      }
+      // every main task without a stamp for its record gets its fields filled from the line
+      for (const s of unfilled(await scanPair(pair))) {
+        await hold();
+        await mirror(s.rec);
       }
       members.clear();
     },

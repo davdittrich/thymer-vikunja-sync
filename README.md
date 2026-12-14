@@ -59,6 +59,27 @@ On load, the plugin moves each top-level task line of the old target record
 into a note of its own. It also moves its old state and log records out of
 your collection.
 
+## Table and board views
+
+Activate pair, and each load after an upgrade, add to the collection the fields
+"Vikunja status", "Vikunja due", "Vikunja start" and "Vikunja labels". They
+also add the views "Table" and "Board", with the board grouped by status. Your
+own fields and views stay as they are.
+
+The fields show the first top-level task of each note. An edit in a field, for
+example a card that you drag to Done, goes to the task line and to Vikunja on
+the next run. Subtasks and other tasks in a note have no fields.
+
+Known limits:
+
+* If you change a value on the task line and in the field between two runs,
+  the line wins.
+* While a conflict that started on the task line waits, an edit in the field
+  of that value has no effect. Pick a side in the settings panel.
+* A new title typed in a table cell renames the note and does not sync.
+* A card that you add with "+ New" has no task line and does not sync.
+* These views have not run in a live Thymer workspace yet.
+
 ## Plugin data
 
 The plugin keeps its own data in a collection named "Vikunja Sync data",

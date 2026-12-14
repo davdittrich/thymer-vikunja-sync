@@ -619,6 +619,29 @@ address.
     lease only when it has something to move, reads again, renews it between
     moves and stops when another device holds it. It is idempotent.
 
+### Record fields (table and board views)
+
+`ensureRecords(activate)` and `migrate` add four fields and two views to the
+pair's collection, each only when its ID is missing. The fields are
+`vs_status` (choice: Open or Done), `vs_due`, `vs_start` and `vs_labels`. The
+views are `vs_table` and `vs_board`. The user's own fields and views never
+change.
+
+A record's *main task* is its first top-level task line. Its line meta
+`davdittrich.vikunja-sync.fields` holds the stamp `{rec, status, due, start,
+labels}`: what the fields held, read back, after the last write.
+
+*   `list` and `update` read a main task the same way: a field that differs from
+    a stamp of this record wins while the line still equals that stamp. Else the
+    line wins. Without a stamp for the record, fields are ignored.
+*   `setMeta` is the mirror point: it gives line and fields that one value and
+    writes the stamp. `create` and `update` write no fields.
+*   `migrate` mirrors every main task without a stamp for its record, and
+    `remove` mirrors a promoted task from its line alone.
+
+Known gap: a waiting conflict writes no meta, so a line edit that opened one is
+not stamped. A later field edit of that value then loses to the line.
+
 ### Conflicts
 
 The conflict log is the only conflict state. Each open conflict is a line in
@@ -1232,6 +1255,7 @@ TaskStore (src/thymer.js; fake in test/fakes.js)
   dropLog(pair, kind, ids: string[])                 children first; one read of the
                                                       log record per call
   pick(pair, "conflict" | "tombstone", id, side?)    the user's choice on a log entry
+                                                      (setMeta also mirrors a main task's fields)
   roles(pair)                   → Roles
   ensureRecords(pair, { activate?: boolean }?) → Roles
                                 creates a missing log record; creates the target
