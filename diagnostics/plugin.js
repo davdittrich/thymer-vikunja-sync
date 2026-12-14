@@ -499,6 +499,7 @@ async function testLine(ctx, rec, after, text, type, props, parent) {
 // How a line's meta property is read is itself Q2: try each candidate, say which answered.
 function readMeta(obj, key) {
 	if (!obj) return { value: undefined, via: "no object" };
+	/** @type {Array<[string, () => any]>} */
 	const tries = [
 		["props", () => (obj.props ? obj.props[key] : undefined)],
 		["props.__mp", () => (obj.props && obj.props.__mp ? obj.props.__mp[key] : undefined)],
@@ -716,7 +717,7 @@ PROBES.Q13 = {
 		const p = ctx.plugin;
 		const out = [];
 		// Each UI call gets 15 s; a call that never answers is recorded and cannot stall the run.
-		const t = async (name, f) => {
+		const t = async (/** @type {string} */ name, /** @type {() => any} */ f) => {
 			try {
 				const v = await Promise.race([Promise.resolve().then(f), sleep(15000).then(() => { throw new Error("no answer in 15 s"); })]);
 				out.push(name + ": " + (v === false ? "returned false" : "ok"));
@@ -952,7 +953,7 @@ class Plugin extends AppPlugin {
 
 	onUnload() {
 		for (const t of this._timers.splice(0)) clearTimeout(t);
-		for (const c of [...this._commands.splice(0), this._q13item]) if (c && c.remove) c.remove();
+		for (const c of [...this._commands.splice(0), /** @type {any} */ (this)._q13item]) if (c && c.remove) c.remove();
 	}
 
 	// Desktop only: thymer://<host>/plugin-action?workspaceGuid=<guid>&action=vs-diag.<name>
@@ -1018,7 +1019,7 @@ class Plugin extends AppPlugin {
 	// Q13 fallback: this SDK has no prompt dialog (types.d.ts, commit b77b884),
 	// so address, token and collection come from plugin.json custom fields.
 	inputs() {
-		const cfg = this.getConfiguration() || {};
+		const cfg = /** @type {any} */ (this.getConfiguration() || {});
 		const c = cfg.custom || (cfg.json && cfg.json.custom) || {};
 		return {
 			baseUrl: String(c.baseUrl || "").trim().replace(/\/+$/, ""),
@@ -1083,7 +1084,7 @@ class Plugin extends AppPlugin {
 	async findLine(recordGuid, lineGuid) {
 		const rec = await this.findRecord(recordGuid);
 		if (!rec) return null;
-		return (await rec.getLineItems(false)).find((l) => l.guid === lineGuid || (l.getGuid && l.getGuid() === lineGuid)) || null;
+		return (await rec.getLineItems(false)).find((/** @type {any} */ l) => l.guid === lineGuid || (l.getGuid && l.getGuid() === lineGuid)) || null;
 	}
 
 	// ---- Vikunja access -------------------------------------------------
@@ -1317,7 +1318,7 @@ class Plugin extends AppPlugin {
 	async blankToken() {
 		try {
 			const me = await this.data.getPluginByGuid(this.getGuid());
-			const conf = me.getConfiguration() || {};
+			const conf = /** @type {any} */ (me.getConfiguration() || {});
 			if (!(conf.custom && conf.custom.token)) return;
 			await this.writeLine("Blanking custom.token in the plugin configuration. Paste it again before the next run.");
 			if (!(await me.saveConfiguration({ ...conf, custom: { ...conf.custom, token: "" } }))) throw new Error("saveConfiguration returned false");

@@ -1,0 +1,16 @@
+{
+    "extends": "./jsconfig.json",
+    "compilerOptions": {
+        "strict": false
+    },
+    "include": [
+        "dev.js",
+        "scripts/**/*.mjs",
+        "diagnostics/plugin.js",
+        "types.d.ts"
+    ],
+    "exclude": [
+        "dist",
+        "node_modules"
+    ]
+}

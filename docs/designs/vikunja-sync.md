@@ -1415,7 +1415,7 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
 *   **Type / Scope**: Build and test configuration.
 *   **Proposed Changes**: `type: module`; `"engines": { "node": ">=20.19" }`;
     scripts `dev`, `build` (`node dev.js --once`), `test`
-    (`node --test test/ scripts/test-diagnostics-budget.mjs`), `check` (`tsc -p jsconfig.json --noEmit`).
+    (`node --test test/ scripts/test-diagnostics-budget.mjs`), `check` (`tsc --noEmit` over `jsconfig.json`, then over `jsconfig.tools.json`).
     esbuild, chokidar, chrome-remote-interface, typescript and @types/node
     are added with `npm install --save-dev --save-exact`.
 
@@ -1434,6 +1434,8 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
     `checkJs: true`, `types: ["node"]`, `maxNodeModuleJsDepth: 0`,
     `include: ["types.d.ts", "plugin.js", "src/**/*.js", "test/**/*.js"]`,
     `exclude: ["dist", "diagnostics", "node_modules"]`.
+    `jsconfig.tools.json` extends it with `strict: false` for `dev.js`,
+    `scripts/**/*.mjs` and `diagnostics/plugin.js`.
 
 #### 7. `./dist/plugin.js` (Create, generated)
 

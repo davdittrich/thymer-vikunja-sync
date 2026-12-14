@@ -354,7 +354,7 @@ const fakeCtx = (answer) => {
       if (method !== "GET") return null;
       const one = /^\/api\/v1\/tasks\/(\d+)$/.exec(path);
       if (one) {
-        const t = tasks[one[1] - 1];
+        const t = tasks[Number(one[1]) - 1];
         const json = one[1] === "1" ? { ...t, related_tasks: { parenttask: [parentOnGet] } } : t;
         return { status: t ? 200 : 404, ok: !!t, json: json || null, headers: new Map() };
       }
