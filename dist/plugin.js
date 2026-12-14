@@ -1772,25 +1772,22 @@ var plugins = (() => {
       const read = readLine(sdk, line, []).task;
       const old = readMeta(line.props?.[META_KEY]);
       const mark = anew ? null : markOf(line, rec);
-      const differs = /* @__PURE__ */ __name((v) => !!mark && FIELD_KEYS.some((k) => k in mark && !same(v[k], mark[k])), "differs");
-      let task = untitled(read, old) ?? read;
-      if (meta) {
-        const next = untitled(read, meta) ?? read;
-        if (!mark || differs(asFields(task)) || next.start === meta.base.start && next.due === meta.base.due) task = next;
-      }
       const fields = readFields(rec, sdk.DateTime);
       if (!Object.keys(fields).length) return;
+      let task = untitled(read, old) ?? read;
+      if (meta) {
+        const b = meta.base;
+        const d = read.start === null ? read.due : null;
+        const start = d !== null && b.due !== d && (b.start === d || fields.start === d || task.start === d && (b.start === old?.base.start || mark?.start === d));
+        task = { ...untitled(read, meta) ?? read, ...d === null ? {} : start ? { start: d, due: null } : { start: null, due: d } };
+      }
       const want = combine(task, fields, mark);
       const to = (
         /** @type {Record<string, any>} */
         asFields(want)
       );
-      const unheld = want.start !== null && want.due === null && untitled({ ...want, start: null, due: want.start }, meta ?? old)?.start !== want.start;
-      const dates = (
-        /** @type {readonly string[]} */
-        unheld ? ["start", "due"] : []
-      );
-      const tried = FIELD_KEYS.filter((k) => !dates.includes(k) && k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
+      const unheld = want.start === null !== (want.due === null) && (untitled({ ...want, start: null, due: want.start ?? want.due }, meta ?? old)?.start ?? null) !== want.start;
+      const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
       for (const k of tried) {
         try {
           writeField(rec, k, to[k], sdk.DateTime);
@@ -1817,21 +1814,14 @@ var plugins = (() => {
         readFields(rec, sdk.DateTime)
       );
       const failed = tried.filter((k) => !same(held[k], to[k]));
-      const pending = Object.fromEntries([
-        ...Object.entries(mark?.pending ?? {}).filter(([k]) => dates.includes(k)),
-        ...failed.map((k) => [k, held[k]])
-      ]);
+      const shown2 = unheld ? untitled(read, meta ?? old) ?? read : null;
       const mine = JSON.stringify({
         rec: rec.guid,
         ...held,
         ...userStatus(held.status) ? { status: "open" } : {},
-        ...Object.fromEntries(dates.map((k) => [
-          k,
-          /** @type {Record<string, any>} */
-          mark[k]
-        ])),
+        ...shown2 ? { start: shown2.start, due: shown2.due } : {},
         ...Object.fromEntries(failed.map((k) => [k, to[k]])),
-        ...Object.keys(pending).length ? { pending } : {}
+        ...failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}
       });
       if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
       for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);

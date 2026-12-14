@@ -2644,6 +2644,79 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     });
   }
 
+  it("thymer-todo-wy8: a due date set in the table is not read as a start while it conflicts", async () => {
+    const s = await synced([{ title: "A", start: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.setValue(a.rec, "vs_start", null);
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    s.e.remote.edit(a.id, { start: "2026-03-06", due: "2026-03-10" });
+    await s.run();
+    await s.run();
+    const task = await cur(s.w, a.guid);
+    assert.deepEqual([task.start, task.due, s.remote(a.id).start, s.remote(a.id).due], [null, "2026-03-09", "2026-03-06", "2026-03-10"]);
+  });
+
+  /** @typedef {{ start: string | null, due: string | null }} Dates */
+  const iso = (/** @type {number} */ d) => `2026-03-0${d}`;
+  const pairOf = (/** @type {number | null} */ a, /** @type {number | null} */ b) => ({ start: a === null ? null : iso(a), due: b === null ? null : iso(b) });
+  const BASES = { none: pairOf(null, null), start: pairOf(4, null), due: pairOf(null, 5), both: pairOf(4, 5) };
+  for (const [name, b] of Object.entries(BASES)) {
+    it(`thymer-todo-wy8: with a ${name} base, no line, table or Vikunja date edit changes a date's role or loses a value`, async () => {
+      /** @type {string[]} */ const bad = [];
+      const remotes = { same: b, moved: pairOf(1, 6), cleared: pairOf(null, null), start: pairOf(1, null), due: pairOf(null, 6) };
+      for (const line of ["keep", "none", "lone", "range"]) {
+        for (const fs of ["keep", "clear", "set"]) for (const fd of ["keep", "clear", "set"]) {
+          for (const [rn, r] of Object.entries(remotes)) for (const side of /** @type {const} */ (["local", "remote"])) {
+            const s = await synced([{ title: "A", ...b }]);
+            const [a] = s.at;
+            if (line !== "keep") {
+              const d = line === "range" ? seg("datetime", FakeDateTime.dateOnly(2026, 2, 7).setRangeEnd(FakeDateTime.dateOnly(2026, 2, 8)).value()) : day(2026, 3, 7);
+              s.w.t.raw(a.guid).segments = line === "none" ? [tx("A")] : [tx("A "), d];
+            }
+            const lone = name === "start" ? pairOf(7, null) : pairOf(null, 7);
+            const read = { keep: b, none: pairOf(null, null), lone, range: pairOf(7, 8) }[/** @type {"keep"} */ (line)];
+            if (fs !== "keep") s.w.t.setValue(a.rec, "vs_start", fs === "set" ? date(2) : null);
+            if (fd !== "keep") s.w.t.setValue(a.rec, "vs_due", fd === "set" ? date(9) : null);
+            const field = { start: fs === "keep" ? b.start : fs === "set" ? iso(2) : null, due: fd === "keep" ? b.due : fd === "set" ? iso(9) : null };
+            s.e.remote.edit(a.id, r);
+            await s.run();
+            await s.run();
+            const mine = /** @type {Dates} */ ({});
+            const want = /** @type {{ line: any, remote: any, rows: string[] }} */ ({ line: {}, remote: {}, rows: [] });
+            for (const k of /** @type {const} */ (["start", "due"])) {
+              mine[k] = read[k] === b[k] && field[k] !== b[k] ? field[k] : read[k];
+              const clash = mine[k] !== b[k] && r[k] !== b[k] && mine[k] !== r[k];
+              if (clash) want.rows.push(k);
+              want.line[k] = clash || mine[k] !== b[k] ? mine[k] : r[k];
+              want.remote[k] = clash ? r[k] : want.line[k];
+            }
+            const seen = async () => {
+              const t = await cur(s.w, a.guid);
+              const v = s.w.t.values(a.rec);
+              const held = (/** @type {any} */ x) => (x ? iso(x.day) : null);
+              const rows = (await s.w.store.readLog(s.w.pair, "conflict")).map((x) => x.entry.field).filter((f) => f === "start" || f === "due").sort().reverse();
+              return { line: { start: t.start, due: t.due }, field: { start: held(v.vs_start), due: held(v.vs_due) }, remote: { start: s.remote(a.id).start, due: s.remote(a.id).due }, rows };
+            };
+            const at = `line=${line} field=${fs}/${fd} remote=${rn}`;
+            const first = await seen();
+            const expected = { line: want.line, field: want.line, remote: want.remote, rows: want.rows };
+            if (JSON.stringify(first) !== JSON.stringify(expected)) { bad.push(`${at}: ${JSON.stringify(first)} want ${JSON.stringify(expected)}`); continue; }
+            if (!want.rows.length) continue;
+            for (const row of await s.w.store.readLog(s.w.pair, "conflict")) await s.w.store.pick(s.w.pair, "conflict", row.id, side);
+            await s.run();
+            await s.run();
+            const chosen = { ...want.line };
+            if (side === "remote") for (const k of want.rows) chosen[k] = want.remote[k];
+            const after = await seen();
+            const done = { line: chosen, field: chosen, remote: chosen, rows: [] };
+            if (JSON.stringify(after) !== JSON.stringify(done)) bad.push(`${at} pick=${side}: ${JSON.stringify(after)} want ${JSON.stringify(done)}`);
+          }
+        }
+      }
+      assert.deepEqual([bad.length, bad.slice(0, 40)], [0, []]);
+    });
+  }
+
   it("a field edit that loses to the preferred Vikunja leaves no stale field behind", async () => {
     const s = await synced([{ title: "A", due: "2026-03-05" }], { prefer: "vikunja" });
     const [a] = s.at;

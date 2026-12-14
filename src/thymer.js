@@ -618,24 +618,24 @@ export function createTaskStore(sdk) {
     const read = readLine(sdk, line, []).task;
     const old = readMeta(line.props?.[META_KEY]);
     const mark = anew ? null : markOf(line, rec);
-    const differs = (/** @type {Record<string, any>} */ v) => !!mark && FIELD_KEYS.some((k) => k in mark && !same(v[k], mark[k]));
-    // The stamp was made of the line as the old meta reads it; a line written since reads by the new one. So does a line
-    // that already holds the new meta's dates: a lone date that moved between start and due writes no segment
-    // (thymer-todo-beg).
-    let task = untitled(read, old) ?? read;
-    if (meta) {
-      const next = untitled(read, meta) ?? read;
-      if (!mark || differs(asFields(task)) || (next.start === meta.base.start && next.due === meta.base.due)) task = next;
-    }
     const fields = readFields(rec, sdk.DateTime);
     if (!Object.keys(fields).length) return;
+    let task = untitled(read, old) ?? read;
+    if (meta) {
+      // A lone date is a start where the new meta holds it as one (thymer-todo-beg), where the start field does, or
+      // where it was one and the base start stayed. A date the meta holds as due is due (thymer-todo-wy8).
+      const b = meta.base;
+      const d = read.start === null ? read.due : null;
+      const start = d !== null && b.due !== d && (b.start === d || fields.start === d || (task.start === d && (b.start === old?.base.start || mark?.start === d)));
+      task = { ...(untitled(read, meta) ?? read), ...(d === null ? {} : start ? { start: d, due: null } : { start: null, due: d }) };
+    }
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
-    // A line shows a lone date as a due date, unless the meta says start. A start the line cannot show stays in its
-    // field, and stays an edit there (thymer-todo-3y2).
-    const unheld = want.start !== null && want.due === null && untitled({ ...want, start: null, due: want.start }, meta ?? old)?.start !== want.start;
-    const dates = /** @type {readonly string[]} */ (unheld ? ["start", "due"] : []);
-    const tried = FIELD_KEYS.filter((k) => !dates.includes(k) && k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
+    // The meta says which role a lone date in a line has. A lone date it would read as the other role is not written:
+    // the fields take it, and the stamp holds what the line does show, so it is an edit there (thymer-todo-3y2, wy8).
+    const unheld = (want.start === null) !== (want.due === null)
+      && (untitled({ ...want, start: null, due: want.start ?? want.due }, meta ?? old)?.start ?? null) !== want.start;
+    const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
     for (const k of tried) {
       try {
         writeField(rec, k, to[k], sdk.DateTime);
@@ -657,15 +657,12 @@ export function createTaskStore(sdk) {
     // A write that did not take: the stamp holds the value meant, and beside it what the field still holds, so that one
     // is no edit, another one is, and the next `setMeta`, under the lease, tries again (thymer-todo-2wn).
     const failed = tried.filter((k) => !same(held[k], to[k]));
-    const pending = Object.fromEntries([
-      ...Object.entries(mark?.pending ?? {}).filter(([k]) => dates.includes(k)),
-      ...failed.map((k) => [k, held[k]]),
-    ]);
+    const shown = unheld ? untitled(read, meta ?? old) ?? read : null;
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
-      ...Object.fromEntries(dates.map((k) => [k, /** @type {Record<string, any>} */ (mark)[k]])),
+      ...(shown ? { start: shown.start, due: shown.due } : {}),
       ...Object.fromEntries(failed.map((k) => [k, to[k]])),
-      ...(Object.keys(pending).length ? { pending } : {}),
+      ...(failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}),
     });
     if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
     // Another line's stamp is of values the fields no longer hold.
