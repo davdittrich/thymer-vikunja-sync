@@ -2174,6 +2174,30 @@ describe("engine", () => {
     eq(ats.filter((t) => t >= 10_000).length, 300);
   });
 
+  it("dr1: a forbidden task write skips that task and halts nothing", async () => {
+    for (const op of ["update", "create", "remove"]) {
+      const w = await world({ pair: { deleteMode: "delete", prefer: "thymer" } });
+      const a = link(w, { title: "A" });
+      const b = link(w, { title: "B" });
+      if (op === "update") {
+        w.store.edit(a.guid, { title: "A2" });
+        w.remote.edit(a.id, { title: "A3" }); // prefer thymer: a history row is logged before the refused write
+      }
+      if (op === "create") w.store.seed(w.target, task({ title: "N" }));
+      if (op === "remove") w.store.deleteLine(a.guid);
+      w.store.edit(b.guid, { title: "B2" });
+      w.remote.fault({ op, error: "forbidden", to: 1 }); // A's write, or N's create: the first of its kind
+      const r = await run(w);
+      eq(r.halted, undefined, op);
+      deep(r.errors, [], op);
+      eq(r.counts.skipped, 1, op);
+      eq(rt(w, b.id).title, "B2", `${op}: the other task still syncs`);
+      eq(r.warnings?.filter((t) => /may only read project 1/.test(t)).length, 1, op);
+      eq(w.store.entries(w.pair, "history").length, 0, `${op}: no history row for an unwritten loser`);
+      eq(w.store.entries(w.pair, "tombstone").length, 0, `${op}: no tombstone for a task not removed`);
+    }
+  });
+
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
     w.store.seed(w.target, task({ title: "A" }));

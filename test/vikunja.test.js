@@ -359,6 +359,14 @@ describe("Vikunja adapter: token and origin", () => {
     deep(s.log.map((e) => `${e.method} ${e.path}`), Array(3).fill("GET /tasks/1"));
   });
 
+  it("dr1: a 403 on a task write is forbidden, not auth; a 403 on a read stays auth", async () => {
+    const s = fakeServer({ onRequest: (/** @type {{ path: string, method: string }} */ e) => (e.path === "/tasks/1" && e.method === "POST") || e.path === "/projects" ? new Response(JSON.stringify({ message: "x" }), { status: 403 }) : undefined });
+    const { remote } = make(s);
+    s.seed(1, { title: "a" });
+    await assert.rejects(remote.update(1, { title: "x" }, task({ title: "a" })), (/** @type {any} */ e) => e.class === "forbidden" && e.status === 403);
+    await assert.rejects(remote.projects(), (/** @type {any} */ e) => e.class === "auth" && e.status === 403);
+  });
+
   it("bj6.110: an empty token leaves the error text readable", async () => {
     const s = fakeServer({ onRequest: statusOn("/projects", 401, {}, "bad token") });
     await assert.rejects(make(s, { extra: { token: "" } }).remote.projects(), (/** @type {any} */ e) => e.message === "GET /projects: HTTP 401: bad token");

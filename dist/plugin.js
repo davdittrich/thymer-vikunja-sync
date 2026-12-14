@@ -30,6 +30,7 @@ var plugins = (() => {
   var BREAKER = /* @__PURE__ */ __name((links) => Math.max(3, Math.ceil(0.1 * links)), "BREAKER");
   var TOMBSTONE_KEEP = 500;
   var HISTORY_KEEP = 500;
+  var forbiddenText = /* @__PURE__ */ __name((pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`, "forbiddenText");
   var TRIM_CHUNK = 50;
   var LEASE_MS = 12e4;
   var LEASE_RENEW_MS = 3e4;
@@ -850,6 +851,7 @@ var plugins = (() => {
                 await unlog();
                 return;
               }
+              if (isTyped(e) && e.class === "forbidden") await unlog();
               throw e;
             }
             if (res === "stale") {
@@ -1123,7 +1125,14 @@ var plugins = (() => {
             return;
           }
           const tomb = await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
-          if (await (del ? remove() : park("deleted")) === "stale") {
+          let res;
+          try {
+            res = await (del ? remove() : park("deleted"));
+          } catch (e) {
+            if (isTyped(e) && e.class === "forbidden") await store.dropLog(pair, "tombstone", [tomb]);
+            throw e;
+          }
+          if (res === "stale") {
             await store.dropLog(pair, "tombstone", [tomb]);
             counts.stale++;
             return;
@@ -1197,6 +1206,7 @@ var plugins = (() => {
           /** @type {RemoteError} */
           e.status === 413
         ) warn("413", "Attachments: the server or a proxy refused a file as too large.");
+        else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
         else if (e.class !== "missing") throw e;
         return SKIPPED;
       }
@@ -1504,7 +1514,16 @@ var plugins = (() => {
         }
         for (const s of steps) {
           await renew();
-          await s.run(renew);
+          try {
+            await s.run(renew);
+          } catch (e) {
+            if (!(isTyped(e) && e.class === "forbidden")) throw e;
+            rep.counts.skipped++;
+            if (!deps.cache.told.has("forbidden")) {
+              deps.cache.told.add("forbidden");
+              (rep.warnings ??= []).push(forbiddenText(pair));
+            }
+          }
         }
         if (opts.kind === "full" && held) {
           const trim = /* @__PURE__ */ __name(async (kind, rows) => {
@@ -3198,7 +3217,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       }
       if (res.ok) return { ok: true, body: data, headers: res.headers };
       const s = res.status;
-      const cls = s === 401 || s === 403 ? "auth" : s === 404 ? "missing" : s === 429 ? "rate" : "server";
+      const cls = s === 403 && method !== "GET" ? "forbidden" : s === 401 || s === 403 ? "auth" : s === 404 ? "missing" : s === 429 ? "rate" : "server";
       const detail = typeof data?.message === "string" ? `: ${data.message.slice(0, 200)}` : "";
       const after = res.headers.get("retry-after");
       const ms = after === null ? NaN : /^\d+$/.test(after.trim()) ? Number(after) * 1e3 : Date.parse(after) - now();
@@ -3308,12 +3327,13 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
           return { ...out("ok"), ...typeof v === "string" ? { version: v } : {}, ...older ? { warning: `Vikunja ${v} is older than ${TESTED_VERSION}, the newest version this plugin was tested with.` } : {} };
         } catch (e) {
           if (!isTyped(e)) throw e;
-          const re = (
+          const c = (
             /** @type {RemoteError} */
-            e
+            e.class
           );
-          const fix = re.class === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Or, only when that setting is off, let the proxy in front of /api/ send Access-Control-Allow-Origin: ${origin}, Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS and Access-Control-Expose-Headers: X-Pagination-Total-Pages, Retry-After, and answer OPTIONS with 204. Snippets for nginx and Caddy: the README, CORS.` : FIX[re.class];
-          return out(re.class, fix);
+          const cls = c === "forbidden" ? "auth" : c;
+          const fix = cls === "network" ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Or, only when that setting is off, let the proxy in front of /api/ send Access-Control-Allow-Origin: ${origin}, Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS and Access-Control-Expose-Headers: X-Pagination-Total-Pages, Retry-After, and answer OPTIONS with 204. Snippets for nginx and Caddy: the README, CORS.` : FIX[cls];
+          return out(cls, fix);
         }
       },
       async list(projectId, o = {}) {

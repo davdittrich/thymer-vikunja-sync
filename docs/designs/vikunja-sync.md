@@ -968,8 +968,10 @@ A refused configuration save shows "Thymer did not save the configuration."
     before any request. Request starts are at least 334 ms apart
     (`MIN_GAP_MS`), about 3 per second.
 *   Errors have one typed form: network (a `fetch` TypeError, or an answer
-    from another origin), auth (401 or 403: syncing stops until the token
-    changes), rate (429), missing (404), server (every other status, such as
+    from another origin), auth (401, or 403 on a read: syncing stops until the
+    token changes), forbidden (403 on a write: the task's project is shared
+    read-only; that task is skipped with one warning, and the run goes on),
+    rate (429), missing (404), server (every other status, such as
     400, 409, 422 or 5xx; a timeout; an answer of the wrong shape). A rejection
     of a token that is replaced by now stops nothing. One
     exception: a 403 on a per-task read (get, update, park, remove) means the

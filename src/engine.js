@@ -39,8 +39,10 @@
  *   of a deleted Thymer line needs the record the line lived in. `seen` ("vid:id"): the attachments this device saw a
  *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu). `oversize` ("v:vid:id", "t:blob"): the
  *   files found over MAX_FILE_BYTES only when moved, though their stated size is less; not read again (thymer-todo-dow).
- * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing", status?: number,
+ * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden", status?: number,
  *   message: string }} RemoteError
+ *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
+ *   skipped with one warning, and the run goes on.
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
@@ -163,6 +165,8 @@
 export const BREAKER = (/** @type {number} */ links) => Math.max(3, Math.ceil(0.1 * links));
 const TOMBSTONE_KEEP = 500;
 const HISTORY_KEEP = 500;
+/** The one warning for writes a read-only project refuses (thymer-todo-dr1). @param {Pair} pair */
+const forbiddenText = (pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`;
 const TRIM_CHUNK = 50; // one log read per chunk; a chunk must end within LEASE_MS - LEASE_RENEW_MS (90 s)
 const LEASE_MS = 120_000;
 // Renewed at most this long ago before each request: the longest gap between two checks, one request with a 60 s
@@ -1069,6 +1073,7 @@ async function run(pair, deps, opts, rep) {
               await unlog();
               return;
             }
+            if (isTyped(e) && e.class === "forbidden") await unlog(); // the loser stays unwritten; execute skips the step
             throw e;
           }
           if (res === "stale") {
@@ -1362,7 +1367,14 @@ async function run(pair, deps, opts, rep) {
           return;
         }
         const tomb = await tombOnce({ ...lost, reason: pair.deleteMode === "delete" ? "delete-mode" : "deleted" });
-        if ((await (del ? remove() : park("deleted"))) === "stale") {
+        let res;
+        try {
+          res = await (del ? remove() : park("deleted"));
+        } catch (e) {
+          if (isTyped(e) && e.class === "forbidden") await store.dropLog(pair, "tombstone", [tomb]); // nothing was removed: as on stale
+          throw e;
+        }
+        if (res === "stale") {
           // Nothing was deleted or parked: drop the tombstone, or a restore would link a line to another project's task.
           // The link is forgotten as for a task that moved before the listing; the next run writes nothing for it.
           await store.dropLog(pair, "tombstone", [tomb]);
@@ -1436,6 +1448,7 @@ async function run(pair, deps, opts, rep) {
         refused = true;
         warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
       } else if (/** @type {RemoteError} */ (e).status === 413) warn("413", "Attachments: the server or a proxy refused a file as too large.");
+      else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
       else if (e.class !== "missing") throw e;
       return SKIPPED;
     }
@@ -1784,7 +1797,17 @@ async function execute(pair, deps, opts, rep, steps, setup, finish) {
       }
       for (const s of steps) {
         await renew();
-        await s.run(renew);
+        try {
+          await s.run(renew);
+        } catch (e) {
+          if (!(isTyped(e) && e.class === "forbidden")) throw e;
+          // a project shared read-only refuses this write only: the task is skipped, the run and the other pairs go on (thymer-todo-dr1)
+          rep.counts.skipped++;
+          if (!deps.cache.told.has("forbidden")) {
+            deps.cache.told.add("forbidden");
+            (rep.warnings ??= []).push(forbiddenText(pair));
+          }
+        }
       }
       // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no
       // lease, skips it (bj6.135), and each chunk renews a due lease (bj6.194, bj6.290).
