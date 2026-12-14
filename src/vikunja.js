@@ -524,7 +524,9 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const raw = await getRaw(id);
       if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: the next run's join reads it as moved
       const cur = toRemote(raw);
-      if (!sameTask(comparable(cur.task, expect), expect)) return "stale";
+      // A marker write alone depends on no field, only on the task not being parked (thymer-todo-jdj). "unmatched" is
+      // the one parking a match marks, then lifts.
+      if (Object.keys(changed).length === 0 ? cur.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(cur.task, expect), expect)) return "stale";
       // The full task goes back (Q5): everything the API returned, with only the changed fields replaced.
       const body = { ...raw };
       /** @param {string} key @param {unknown} value */

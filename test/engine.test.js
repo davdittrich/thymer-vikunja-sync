@@ -1489,10 +1489,26 @@ describe("engine", () => {
     await gate.reached(1);
     w.remote.edit(id, { done: false });
     gate.resolve();
-    eq((await first).counts.stale, 1);
+    eq((await first).counts.stale, 0); // the marker write depends on no field (thymer-todo-jdj): the base says done
     await run(w);
     eq(w.remote.row(id)?.task.done, false);
     eq(w.store.tasks(w.pair)[0]?.task.done, false);
+    await settle(w);
+  });
+
+  it("jdj: a Vikunja edit between listing and the marker write still marks the task", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "V", description: "a" }));
+    const gate = w.remote.barrier("update");
+    const first = run(w);
+    await gate.reached(1);
+    w.remote.edit(id, { description: "a2" });
+    gate.resolve();
+    eq((await first).counts.stale, 0);
+    const [line] = w.store.tasks(w.pair);
+    eq(w.remote.row(id)?.markerGuid, line?.guid); // marked: another device reads the task as linked, not as new
+    await run(w);
+    eq(lt(w, /** @type {string} */ (line?.guid)).description, "a2");
     await settle(w);
   });
 
@@ -2788,10 +2804,11 @@ describe("engine", () => {
         const gate = w.remote.barrier("update");
         const p = run(w, { allowInitialMatch: true });
         await gate.reached(1);
-        w.remote.edit(id, { description: "edited meanwhile" });
+        w.remote.setReserved(id, ["deleted"]); // parked meanwhile: the marker write alone depends on no field (thymer-todo-jdj)
         gate.resolve();
         const r = await p;
         deep([r.halted, r.counts.stale, r.errors], ["incomplete", 1, []], `forgotten ${forgotten}`);
+        w.remote.setReserved(id, []); // the user un-parks it
         assert.match(r.reason ?? "", /run Activate pair again/);
         if (forgotten) eq(await w.store.server(w.pair), engine.FORGOTTEN);
         eq(await w.store.lease(w.pair), null, "released");
@@ -2954,7 +2971,7 @@ describe("engine", () => {
       const gate = w.remote.barrier("update");
       const done = run(w);
       await gate.reached(1);
-      w.remote.edit(s.id, { title: "V" }); // edited while the marker write waits
+      w.remote.setReserved(s.id, ["deleted"]); // parked again while the marker write waits (a field edit no longer makes it stale: thymer-todo-jdj)
       gate.resolve();
       const r = await done;
       eq(r.counts.stale, 1);

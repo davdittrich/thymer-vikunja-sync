@@ -367,6 +367,16 @@ describe("Vikunja adapter: token and origin", () => {
     await assert.rejects(remote.projects(), (/** @type {any} */ e) => e.class === "auth" && e.status === 403);
   });
 
+  it("jdj: a marker write alone ignores a field edit, and is stale on a parked task", async () => {
+    const s = fakeServer();
+    const { remote } = make(s);
+    const id = s.seed(1, { title: "a" });
+    eq(await remote.update(id, {}, task({ title: "old" }), "g1", 1), "done");
+    eq((await remote.get(id)).markerGuid, "g1");
+    await remote.park(id, "deleted", 1);
+    eq(await remote.update(id, {}, task({ title: "a" }), "g2", 1), "stale");
+  });
+
   it("bj6.110: an empty token leaves the error text readable", async () => {
     const s = fakeServer({ onRequest: statusOn("/projects", 401, {}, "bad token") });
     await assert.rejects(make(s, { extra: { token: "" } }).remote.projects(), (/** @type {any} */ e) => e.message === "GET /projects: HTTP 401: bad token");

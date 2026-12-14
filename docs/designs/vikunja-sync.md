@@ -1520,7 +1520,8 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
         | `remove` | `DELETE /api/v1/tasks/{id}` |
 
     *   **Update sequence.** `update` re-reads, compares with `expect` (returns `"stale"` on a
-        difference), sends the full task with the changed fields (Q5;
+        difference; a marker write with no changed field compares nothing and is `"stale"` only
+        on a task parked other than `unmatched`), sends the full task with the changed fields (Q5;
         conditionally if Q11 passes), then labels, then the parent. Labels
         that are not valid hashtags (Q14) are kept as they are.
     *   **Conversions** (Q6, Q8, Q12). Date-only ↔ 12:00:00 UTC; Vikunja's

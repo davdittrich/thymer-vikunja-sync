@@ -3403,7 +3403,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         const raw = await getRaw(id);
         if (!raw || outside(raw, projectId)) return "stale";
         const cur = toRemote(raw);
-        if (!sameTask(comparable(cur.task, expect), expect)) return "stale";
+        if (Object.keys(changed).length === 0 ? cur.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(cur.task, expect), expect)) return "stale";
         const body = { ...raw };
         const put2 = /* @__PURE__ */ __name((key, value) => void (body[key] = value), "put");
         if (changed.title !== void 0 && changed.title !== cur.task.title) put2("title", changed.title);

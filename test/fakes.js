@@ -676,7 +676,9 @@ export function fakeRemote(opts = {}) {
       requests++;
       const r = rows.get(id);
       if (!r) throw remoteError("missing");
-      if ((projectId !== undefined && r.projectId !== projectId) || !sameTask(comparable(view(r).task, expect), expect, true)) return "stale"; // bj6.201
+      if (projectId !== undefined && r.projectId !== projectId) return "stale"; // bj6.201
+      // as the adapter: a marker write alone depends on no field, only on the task not being parked (thymer-todo-jdj)
+      if (Object.keys(changed).length === 0 ? r.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(view(r).task, expect), expect, true)) return "stale";
       for (const f of ["title", "done", "due", "start", "description", "priority"]) {
         if (!(f in changed)) continue;
         /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
