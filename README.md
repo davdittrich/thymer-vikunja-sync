@@ -581,11 +581,11 @@ The build uses the Thymer plugin SDK files from commit
 
 ## Known limits
 
-* **Not run live.** Nothing ran on iOS or Android. Two SDK calls are still
-  marked or partly verified in `plugin.js`: reading the open collection is
-  marked "unverified SDK call", and of the focus and visibility events one fired
-  live, which one is not recorded. See the Milestone 0 results in the
-  [design](docs/designs/vikunja-sync.md).
+* **Not run live.** Nothing ran on iOS or Android. Three SDK uses are still
+  unverified or partly verified: reading the open collection and setting the
+  calendar view's date field are marked "unverified SDK call", and of the focus
+  and visibility events one fired live, which one is not recorded. See the
+  Milestone 0 results in the [design](docs/designs/vikunja-sync.md).
 * **Stale-write window.** Vikunja accepts an update that carries an outdated
   `updated` value (Q11 failed). An edit made on one side between the plugin's
   read and its write can be overwritten.
