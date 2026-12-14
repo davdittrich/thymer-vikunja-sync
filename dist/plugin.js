@@ -3093,7 +3093,7 @@ ${planLines(plan)}`, "Confirm")) return;
       if (!this.unloaded && root.isConnected) draw();
     }
     /**
-     * The open conflicts and deleted tasks of a saved pair. A button stores the pick and syncs, which applies it.
+     * The open conflicts, deleted tasks and history of a saved pair. A button stores the pick and syncs, which applies it.
      * @param {Pair} pair @param {string} name
      * @param {(key: string, label: string, fn: (button: HTMLButtonElement) => Promise<unknown>) => HTMLButtonElement} once
      * @param {() => Promise<void>} redraw
@@ -3103,7 +3103,9 @@ ${planLines(plan)}`, "Confirm")) return;
       try {
         const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
         const deleted = (await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true).reverse();
-        const titles = new Map(conflicts.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+        const history = (await this.store.readLog(pair, "history")).reverse();
+        const titles = new Map(conflicts.length || history.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+        const both = /* @__PURE__ */ __name((r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`, "both");
         const pick = /* @__PURE__ */ __name((label, kind, id, side) => once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
           try {
             await this.store.pick(pair, kind, id, side);
@@ -3116,7 +3118,7 @@ ${planLines(plan)}`, "Confirm")) return;
         section("Conflicts", conflicts.map((r) => h(
           "div",
           {},
-          h("span", { textContent: `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)} ` }),
+          h("span", { textContent: `${both(r)} ` }),
           pick("Keep Thymer", "conflict", r.id, "local"),
           pick("Keep Vikunja", "conflict", r.id, "remote")
         )));
@@ -3126,6 +3128,7 @@ ${planLines(plan)}`, "Confirm")) return;
           h("span", { textContent: `${r.entry.survivor.title}, deleted in ${r.entry.side === "thymer" ? "Thymer" : "Vikunja"} (${r.entry.reason}) ` }),
           pick("Restore", "tombstone", r.id, void 0)
         )));
+        section("History", history.map((r) => h("div", {}, h("span", { textContent: both(r) }))));
       } catch (e) {
         box.append(h("p", { textContent: redactText(describe(e)) }));
       }

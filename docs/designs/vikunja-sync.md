@@ -637,10 +637,11 @@ newest 500 per pair. An open conflict leaves the log only when you pick a side,
 when the two sides agree, or when a preferred side settles it (the history keeps
 both values).
 
-The settings panel lists two things per pair. Open conflicts show the task
+The settings panel lists three things per pair. Open conflicts show the task
 title, the field and both values, with "Keep Thymer" and "Keep Vikunja". Deleted
 tasks show the title and the reason, with "Restore". A button stores the pick
-and starts a sync. "Open conflict log" and
+and starts a sync. "History" shows each overwritten field with both values,
+newest first. "Open conflict log" and
 "Restore deleted task" open the panel.
 
 ### Plugin data

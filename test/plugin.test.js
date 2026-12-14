@@ -202,7 +202,7 @@ describe("the Settings panel lists conflicts and deleted tasks (thymer-todo-ywe)
     const button = (/** @type {string} */ label) => nodes(root).find((n) => n.tag === "button" && n.textContent === label);
     const text = () => nodes(root).map((n) => n.textContent ?? "").join("\n");
     const picked = (/** @type {string} */ kind) => st.entries(pr, kind)[0]?.picked;
-    return { st, root, button, text, picked, synced };
+    return { p, st, root, button, text, picked, synced };
   }
 
   test("a conflict shows the task, the field and both values; Keep Vikunja picks it and syncs", async () => {
@@ -212,6 +212,18 @@ describe("the Settings panel lists conflicts and deleted tasks (thymer-todo-ywe)
     r.button("Keep Vikunja").onclick();
     await flush();
     assert.deepEqual([r.picked("conflict"), r.synced, r.button("Keep Vikunja"), toasts], ["remote", ["a"], undefined, []]);
+  });
+
+  test("thymer-todo-53a: History shows the overwritten values with the task, newest first and without buttons", async () => {
+    const r = await render();
+    const guid = r.st.entries(pair("a"), "conflict")[0].entry.guid;
+    for (const [local, remote] of [["older T", "older V"], ["newer T", "newer V"]]) await r.st.log(pair("a"), "history", { guid, vikunjaId: 1, field: "title", local, remote });
+    const before = nodes(r.root).filter((n) => n.tag === "button").length;
+    const root = settingsRoot();
+    await r.p.renderSettings({ getElement: () => root, setTitle() {} });
+    const text = nodes(root).map((n) => n.textContent ?? "").join("\n");
+    assert.match(text, /History\n[^]*Buy milk, title: Thymer newer T, Vikunja newer V[^]*Buy milk, title: Thymer older T, Vikunja older V/);
+    assert.equal(nodes(root).filter((n) => n.tag === "button").length, before);
   });
 
   test("Keep Thymer picks the local side", async () => {

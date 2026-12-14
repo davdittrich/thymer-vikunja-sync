@@ -332,8 +332,8 @@ plugin never decides by clock time.
   and both values. Choose **Keep Thymer** or **Keep Vikunja**. A sync starts
   and applies the value to both sides.
 * With a preferred side, that side wins. The other value goes to the log as a
-  history line. The newest 500 per pair are kept. The panel does not list
-  history lines.
+  history line. The newest 500 per pair are kept. The settings panel lists
+  them under **History**, newest first.
 
 A parent pick that would make a cycle of subtasks is not applied. It stays in
 the conflict log, and the status bar warns about the parent cycle.

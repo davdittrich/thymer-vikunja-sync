@@ -600,7 +600,7 @@ export class Plugin extends AppPlugin {
   }
 
   /**
-   * The open conflicts and deleted tasks of a saved pair. A button stores the pick and syncs, which applies it.
+   * The open conflicts, deleted tasks and history of a saved pair. A button stores the pick and syncs, which applies it.
    * @param {Pair} pair @param {string} name
    * @param {(key: string, label: string, fn: (button: HTMLButtonElement) => Promise<unknown>) => HTMLButtonElement} once
    * @param {() => Promise<void>} redraw
@@ -610,7 +610,10 @@ export class Plugin extends AppPlugin {
     try {
       const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
       const deleted = (await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true).reverse(); // newest first
-      const titles = new Map(conflicts.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+      const history = (await this.store.readLog(pair, "history")).reverse(); // newest first
+      const titles = new Map(conflicts.length || history.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+      /** @param {import("./src/engine.js").LogRow} r Both values of one field of one task. */
+      const both = (r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`;
       const pick = (/** @type {string} */ label, /** @type {"conflict" | "tombstone"} */ kind, /** @type {string} */ id, /** @type {"local" | "remote" | undefined} */ side) =>
         once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
           try {
@@ -622,11 +625,12 @@ export class Plugin extends AppPlugin {
         }, button));
       const section = (/** @type {string} */ title, /** @type {Node[]} */ rows) => box.append(h("h5", { textContent: title }), ...(rows.length ? rows : [h("p", { textContent: "None" })]));
       section("Conflicts", conflicts.map((r) => h("div", {},
-        h("span", { textContent: `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)} ` }),
+        h("span", { textContent: `${both(r)} ` }),
         pick("Keep Thymer", "conflict", r.id, "local"), pick("Keep Vikunja", "conflict", r.id, "remote"))));
       section("Deleted tasks", deleted.map((r) => h("div", {},
         h("span", { textContent: `${r.entry.survivor.title}, deleted in ${r.entry.side === "thymer" ? "Thymer" : "Vikunja"} (${r.entry.reason}) ` }),
         pick("Restore", "tombstone", r.id, undefined))));
+      section("History", history.map((r) => h("div", {}, h("span", { textContent: both(r) }))));
     } catch (e) {
       box.append(h("p", { textContent: redactText(describe(e)) }));
     }
