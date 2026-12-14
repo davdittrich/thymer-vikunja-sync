@@ -2718,6 +2718,16 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
 
   it("thymer-todo-e3n: a restore stopped after its tombstone is dropped keeps the start", () => stoppedRestore((s) => s.e.remote, "create"));
 
+  it("thymer-todo-h1o: a copy of a line that carries its meta makes a task with the start", async () => {
+    const s = await synced([{ title: "A", start: "2026-03-05" }]);
+    const [a] = s.at;
+    const raw = s.w.t.raw(a.guid);
+    s.w.t.addLine(a.rec, { segments: raw.segments, props: { [META]: raw.props[META] } });
+    await s.run();
+    assert.deepEqual(made(s), [["2026-03-05", null], ["2026-03-05", null]]);
+    await s.quiet();
+  });
+
   it("thymer-todo-icx: a parked line keeps its start, and a restore makes the task with it", async () => {
     const s = await ticked();
     assert.equal((await cur(s.w, s.a.guid)).start, "2026-03-05");
