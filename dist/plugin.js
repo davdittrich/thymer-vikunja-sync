@@ -2082,7 +2082,6 @@ var plugins = (() => {
       let prev = null;
       for (const k of kids.get(line.guid) ?? []) prev = await asText(rec, kids, k, copy, prev, k.props);
       await flip?.(copy);
-      ok("migrate", [await line.delete()]);
       return copy;
     }
     __name(asText, "asText");
@@ -2740,6 +2739,7 @@ ${logRole(kind)}`;
               if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
               props[WAS_KEY] = JSON.stringify(old.guid);
               await hold();
+              await dropEntries(s.lines, s.lines.filter((l) => !entryOf(l) && json(l.props?.[WAS_KEY]) === old.guid).map((l) => l.guid), "migrate");
               await asText(s.rec, kids, old, null, old, props, async (copy) => {
                 ok("migrate", [await copy.setMetaProperty(
                   ENTRY_KEY,
@@ -2749,6 +2749,7 @@ ${logRole(kind)}`;
                 await repoint(old.guid, copy.guid);
                 ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
               });
+              await dropEntries(s.lines, [old.guid], "migrate");
             }
           }
           for (const role of ROLES) {

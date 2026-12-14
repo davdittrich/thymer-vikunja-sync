@@ -677,8 +677,8 @@ export function createTaskStore(sdk) {
     }
   }
   /**
-   * Write a log line and the lines below it again as text lines, after it, and delete it (thymer-todo-33l: a line's type
-   * cannot be changed). `flip` runs when the copy is whole and the old one still there.
+   * Write a log line and the lines below it again as text lines, after it (thymer-todo-33l: a line's type cannot be
+   * changed). `flip` runs when the copy is whole; the old lines are the caller's to delete, after it (thymer-todo-65i).
    * @param {PluginRecord} rec @param {Map<string | null, PluginLineItem[]>} kids @param {PluginLineItem} line
    * @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemProps | null} props
    * @param {(copy: PluginLineItem) => Promise<void>} [flip] @returns {Promise<PluginLineItem>}
@@ -690,7 +690,6 @@ export function createTaskStore(sdk) {
     /** @type {PluginLineItem | null} */ let prev = null;
     for (const k of kids.get(line.guid) ?? []) prev = await asText(rec, kids, k, copy, prev, k.props);
     await flip?.(copy);
-    ok("migrate", [await line.delete()]);
     return copy;
   }
   /** Add the plugin's fields and views to the pair's collection. The configuration is read just before the save. @param {string} op @param {Pair} pair @param {boolean} [upgrade] */
@@ -1369,12 +1368,16 @@ export function createTaskStore(sdk) {
           if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
           props[WAS_KEY] = JSON.stringify(old.guid);
           await hold();
-          // The old line gives up the entry last: until then a crash leaves both, and `twins` tells them apart.
+          // A copy a crash left before it took the entry may lack lines: it goes, and the old lines are written again.
+          await dropEntries(s.lines, s.lines.filter((l) => !entryOf(l) && json(l.props?.[WAS_KEY]) === old.guid).map((l) => l.guid), "migrate");
+          // The old line gives up the entry last: until then a crash leaves both, and `twins` tells them apart. Its lines
+          // go after that, so no crash leaves an entry without them (thymer-todo-65i).
           await asText(s.rec, kids, old, null, old, props, async (copy) => {
             ok("migrate", [await copy.setMetaProperty(ENTRY_KEY, /** @type {string} */ (entry))]);
             await repoint(old.guid, copy.guid);
             ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
           });
+          await dropEntries(s.lines, [old.guid], "migrate");
         }
       }
       for (const role of ROLES) {

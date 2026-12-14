@@ -2162,6 +2162,22 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     }
   });
 
+  it("thymer-todo-65i: a crash while an entry's choice lines are written again keeps both choices and the pick, and leaves no copy", async () => {
+    const { w, entry } = await old(false);
+    const rec = w.t.raw(entry).rec;
+    for (const g of [entry, ...w.t.kids(rec, entry)]) Object.assign(w.t.raw(g), { type: "task", status: "none" });
+    w.t.raw(/** @type {string} */ (w.t.kids(rec, entry)[1])).status = "done"; // the Vikunja choice
+    const before = await w.store.readLog(w.pair, "conflict");
+    let made = 0;
+    w.t.inject("createLineItem", () => { if (++made === 3) throw new Error("crash"); }); // the entry, its first choice, then the second
+    await assert.rejects(w.store.migrate(w.pair));
+    w.t.inject("createLineItem", undefined);
+    await createTaskStore(/** @type {any} */ (w.t.sdk)).migrate(w.pair);
+    const rows = await w.store.readLog(w.pair, "conflict");
+    assert.deepEqual(rows.map(({ id, ...r }) => r), before.map(({ id, ...r }) => ({ ...r, picked: "remote" })));
+    assert.equal(w.t.kids(w.t.raw(/** @type {string} */ (rows[0]?.id)).rec).length, 2, "the claim line and the entry");
+  });
+
   for (const deleteMode of /** @type {const} */ (["flag", "delete"])) {
     it(`thymer-todo-s41: a migration on another device during this one's listing deletes nothing (${deleteMode})`, async () => {
       const { w, e, a, b, sub } = await old(); // a line of the user's own keeps the old record
