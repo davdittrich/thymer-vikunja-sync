@@ -1265,6 +1265,17 @@ describe("Thymer adapter under the engine", () => {
     assert.ok(w.t.reads.getLineItems <= 250, `getLineItems ${w.t.reads.getLineItems}`);
   });
 
+  it("6oa: an idle sync run scans the pair once: roles and lines come from one read", async () => {
+    const w = await world();
+    const e = engine(w);
+    for (let i = 0; i < 3; i++) w.t.addLine(w.target, { segments: [tx(`T${i}`)] });
+    await e.go();
+    w.t.reads.getAllRecords = 0;
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.counts.created, r.counts.updated], [undefined, 0, 0]);
+    assert.equal(w.t.reads.getAllRecords, 2); // one scan: the pair's collection and the data collection
+  });
+
   it("bj6.95: first-sync creates read line snapshots linearly: 2x tasks cost <= 2.5x, and 250 creates read the record <= 20 times", async () => {
     /** @param {number} n */
     const run = async (n) => {
@@ -2270,8 +2281,8 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
         })),
       };
       const store = createTaskStore(/** @type {any} */ ({ ...w.t.sdk, data: stale }));
-      const list = store.list;
-      store.list = (pair) => ((armed = true), list(pair));
+      const read = store.read; // the run's one scan of the pair (thymer-todo-6oa)
+      store.read = (pair) => ((armed = true), read(pair));
       w.pair.deleteMode = deleteMode;
       const box = { t: 1_800_000_000_000 };
       const config = { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [w.pair] };

@@ -1578,6 +1578,7 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
     | `lease`, `setLease` | `setMetaProperty("davdittrich.vikunja-sync.lease", json)` on the reserved first line of the target record (Q2: records take no meta) |
     | `server`, `setServer`, `forgetLinks` | `setMetaProperty("davdittrich.vikunja-sync.server", json)` on the same line; `forgetLinks` also clears line meta, rewrites tombstone entries and deletes conflict entries |
     | `roles`, `ensureRecords` | scan of the pair's and the data collections for the role property of each reserved line; `createRecord` in the data collection, then `createLineItem` for the reserved line with `davdittrich.vikunja-sync.role` |
+    | `read` | one scan answers `roles` and `list` together, so a run reads the pair once (thymer-todo-6oa); a scan with no target claim, as another device's migration can leave it, takes its roles from a second scan |
     | `log`, `readLog`, `pick`, `dropLog` | `createLineItem`, `setMetaProperty` for the pick and `getTaskStatus` for an old tick in the log records; `delete()` children first *(unverified: Q2 for entry meta)* |
 
 #### 11. `./test/fakes.js` (Create)

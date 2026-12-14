@@ -108,6 +108,13 @@ export function storeContract(label, make) {
       assert.equal(await store.locate(pair, a), "gone");
     });
 
+    it("6oa: read answers what roles and list answer", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A" });
+      await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+      assert.deepEqual(await store.read(pair), { roles: await store.roles(pair), lines: await store.list(pair) });
+    });
+
     it("lease and log round trips", async () => {
       const { store, pair } = await make();
       assert.equal(await store.lease(pair), null);

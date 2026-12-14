@@ -394,6 +394,10 @@ export function fakeStore() {
       await hooks.enter("roles", false);
       return roles(pair);
     },
+    /** As the adapter: `roles`, then `list`; `this`, so a test's override of either still counts. @param {Pair} pair */
+    async read(pair) {
+      return { roles: await this.roles(pair), lines: await this.list(pair) };
+    },
     async ensureRecords(pair, opts = {}) {
       await hooks.enter("ensureRecords", true);
       for (const role of RECORD_ROLES) {

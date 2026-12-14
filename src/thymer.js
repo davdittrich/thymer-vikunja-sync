@@ -959,33 +959,51 @@ export function createTaskStore(sdk) {
     }
   }
 
+  /** A scan of the pair for `list` and `read`: what this load cached of it goes first. @param {Pair} pair */
+  async function rescanPair(pair) {
+    workspace = null;
+    tails.clear();
+    members.clear();
+    logTails.clear();
+    return scanPair(pair);
+  }
+  /** The task lines of a scan, as `list` returns them. @param {Awaited<ReturnType<typeof scanPair>>} all */
+  async function linesOf(all) {
+    /** @type {LocalTask[]} */ const out = [];
+    blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
+    for (const s of all) {
+      if (!inScope(s)) continue;
+      const parents = parentSet(s.lines);
+      const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
+      const kids = groupBy(s.lines, (l) => l.parent_guid);
+      const main = mainOf(s.lines);
+      const filesOf = groupBy(s.lines.filter((l) => l.type === "file"), (l) => taskAncestor(l, byGuid));
+      for (const l of s.lines) {
+        if (l.getTaskStatus() === null) continue;
+        const files = await Promise.all((filesOf.get(l.guid) ?? []).map(fileOf));
+        const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
+        const meta = readMeta(l.props?.[META_KEY]);
+        let titled = untitled(task, meta, l.props?.[META_KEY]);
+        if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
+        if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]), ...(files.length ? { files } : {}), ...knownOn(l) });
+      }
+    }
+    return out;
+  }
+
   const store = /** @satisfies {TaskStore} */ ({
     async list(pair) {
-      workspace = null;
-      tails.clear();
-      members.clear();
-      logTails.clear();
-      /** @type {LocalTask[]} */ const out = [];
-      const all = await scanPair(pair);
-      blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
-      for (const s of all) {
-        if (!inScope(s)) continue;
-        const parents = parentSet(s.lines);
-        const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
-        const kids = groupBy(s.lines, (l) => l.parent_guid);
-        const main = mainOf(s.lines);
-        const filesOf = groupBy(s.lines.filter((l) => l.type === "file"), (l) => taskAncestor(l, byGuid));
-        for (const l of s.lines) {
-          if (l.getTaskStatus() === null) continue;
-          const files = await Promise.all((filesOf.get(l.guid) ?? []).map(fileOf));
-          const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
-          const meta = readMeta(l.props?.[META_KEY]);
-          let titled = untitled(task, meta, l.props?.[META_KEY]);
-          if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
-          if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]), ...(files.length ? { files } : {}), ...knownOn(l) });
-        }
-      }
-      return out;
+      return linesOf(await rescanPair(pair));
+    },
+
+    /** The roles and the lines from one scan: a run reads the pair once (thymer-todo-6oa). */
+    async read(pair) {
+      const all = await rescanPair(pair);
+      const roles = remember(pair, all);
+      const lines = await linesOf(all);
+      // A scan another device's migration tore can miss the target's claim: its roles are read again, and a missing
+      // target is never reported from a torn scan (thymer-todo-s41).
+      return { roles: roles.target.length ? roles : remember(pair, await scanPair(pair)), lines };
     },
 
     async locate(pair, guid) {

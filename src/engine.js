@@ -87,6 +87,7 @@
  *   dropLog(pair: Pair, kind: LogKind, ids: string[]): Promise<void>,
  *   pick(pair: Pair, kind: "conflict" | "tombstone", id: string, side?: "local" | "remote"): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
+ *   read(pair: Pair): Promise<{ roles: Roles, lines: LocalTask[] }>,
  *   ensureRecords(pair: Pair, opts?: { activate?: boolean }): Promise<Roles>,
  *   migrate(pair: Pair, hold?: () => Promise<void>, now?: () => number): Promise<void>,
  *   clearRebuild(pair: Pair): Promise<void>,
@@ -113,6 +114,7 @@
  *   server first and FORGOTTEN last (bj6.242, bj6.267). A restore mark
  *   (RestoreMark) stays: it names a tombstone row, not a task (bj6.250). `lease` also returns the stored server, read
  *   from the same claim line (an addition, bj6.247): a run that holds the lease halts "server" once it changes.
+ *   `read` (an addition, thymer-todo-6oa) answers `roles` and `list` from one scan: a run reads the pair once.
  *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
  *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer
  *   data, and the engine must see them to halt on a missing target or report two claims. `migrate` (an addition) moves
@@ -1091,7 +1093,8 @@ async function run(pair, deps, opts, rep) {
     rep.halted = "inactive";
     return;
   }
-  const roles = await store.roles(pair);
+  // 1. List the Thymer side: one scan gives the roles and the lines (thymer-todo-6oa). A failed read ends the run.
+  const { roles, lines: local } = await store.read(pair);
   if (!roles.target.length) {
     rep.halted = "target-missing";
     return;
@@ -1109,8 +1112,7 @@ async function run(pair, deps, opts, rep) {
     if (server === null) await store.setServer(pair, deps.config.baseUrl);
   };
 
-  // 1. List both sides. A failed read ends the run: no decision rests on partial data.
-  const local = await store.list(pair);
+  // List Vikunja. A failed read ends the run: no decision rests on partial data.
   if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
     rep.halted = "config";
     rep.reason = "meta version is newer than this plugin";
