@@ -20,8 +20,9 @@
  * @typedef {{ guid: string, name: string | null, size: number, id: number | null, blob: string | null }} LocalFile A
  *   "file" line under a task. `id` is its stamp: the attachment it holds, null where the line holds another file since
  *   (thymer-todo-ce9). `name` and `blob` (the file's own ID in Thymer) are null where Thymer gives no file.
- * @typedef {{ vid: number, ids: number[] }} Known The attachments of Vikunja task `vid` that had a line: one of them
- *   with no line was deleted in Thymer.
+ * @typedef {{ vid: number, ids: number[], at?: number }} Known The attachments of Vikunja task `vid` that had a line:
+ *   one of them with no line was deleted in Thymer. `at`: when the set was written; a device that never saw the line
+ *   may lack it still, so it deletes only after ORPHAN_GRACE_MS (thymer-todo-mmu).
  * @typedef {{ id: number, name: string, mime: string, size: number }} Attachment
  * @typedef {{ name: string, mime: string, data: ArrayBuffer }} FileData
  * @typedef {{ id: number, projectId: number, updated: string, task: Task,
@@ -29,9 +30,11 @@
  *   `attachments` is absent where the task was not read in this run: then nothing is known about them.
  * @typedef {{ local: Task, remote: Task }} Expect
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
- *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string> }} Cache
+ *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
+ *   seen: Set<string> }} Cache
  *   `knownRecords` (guid to record GUID) is an addition to the design's Cache: a tombstone
- *   of a deleted Thymer line needs the record the line lived in.
+ *   of a deleted Thymer line needs the record the line lived in. `seen` ("vid:id"): the attachments this device saw a
+ *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing", status?: number,
  *   message: string }} RemoteError
  * @typedef {{ class: "store", op: string, message: string }} StoreError
@@ -274,7 +277,7 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set() });
 }
 
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
@@ -408,11 +411,12 @@ function newFiles(l, vid) {
  * The attachment writes of one task that was read (design: Attachments). A stamp counts only where its ID is known or
  * among the task's attachments; every other file line is new. New lines claim an attachment of the same name, size and
  * bytes first (`match`: a name and a size say nothing of the content, thymer-todo-bm8), then the missing lines are
- * added, then the deletions are named. `keep` is what stays known if nothing is written.
+ * added, then the deletions are named. `keep` is what stays known if nothing is written. `sure`: the known IDs whose
+ * line this device saw, or whose known set is old enough that every device has its lines (thymer-todo-mmu).
  * @param {LocalFile[]} files @param {Set<number>} known @param {Attachment[]} attachments @param {Pair["deleteMode"]} mode
- * @param {(f: LocalFile, a: Attachment) => Promise<boolean>} match
+ * @param {(f: LocalFile, a: Attachment) => Promise<boolean>} match @param {Set<number>} sure
  */
-async function filePlan(files, known, attachments, mode, match) {
+async function filePlan(files, known, attachments, mode, match, sure) {
   const there = new Set(attachments.map((a) => a.id));
   const stamped = files.filter((f) => f.id !== null && (known.has(f.id) || there.has(f.id)));
   const held = new Set(stamped.map((f) => /** @type {number} */ (f.id)));
@@ -444,7 +448,7 @@ async function filePlan(files, known, attachments, mode, match) {
     if (held.has(a.id)) continue;
     if (known.has(a.id)) {
       keep.add(a.id); // its line is gone: not added again, and in delete mode removed
-      if (mode === "delete") detach.push(a);
+      if (mode === "delete" && sure.has(a.id)) detach.push(a);
     } else if (a.size > MAX_FILE_BYTES) big.push(a.name);
     else add.push(a);
   }
@@ -1369,7 +1373,11 @@ async function run(pair, deps, opts, rep) {
       const theirs = mine && (await transfer(() => remote.download(/** @type {number} */ (listed), a.id)));
       return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
     };
-    const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match);
+    const key = (/** @type {number | undefined} */ vid, /** @type {number} */ id) => `${vid}:${id}`;
+    const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
+    const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
+    for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
+    const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match, sure);
     p.big.forEach(tooBig);
     /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
     const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
@@ -1392,12 +1400,17 @@ async function run(pair, deps, opts, rep) {
         const { guid, vid } = at();
         if (guid === undefined || vid === undefined) return; // no task or no line this run
         const next = new Set(p.keep);
+        /** A line holds attachment `id` now. @param {number} id */
+        const saw = (id) => {
+          next.add(id);
+          cache.seen.add(key(vid, id));
+        };
         /** @param {"done" | "stale"} res */
         const done = (res) => {
           if (res === "stale") counts.stale++;
           return res === "done";
         };
-        for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id, /** @type {string} */ (c.file.blob)))) next.add(c.id);
+        for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id, /** @type {string} */ (c.file.blob)))) saw(c.id);
         for (const f of p.upload) {
           const data = refused ? null : await store.readFile(f.guid);
           if (!data) continue;
@@ -1413,14 +1426,14 @@ async function run(pair, deps, opts, rep) {
             continue;
           }
           counts.attached++;
-          if (done(await store.stampFile(pair, f.guid, id, data.blob))) next.add(id);
+          if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
         }
         for (const a of p.add) {
           const data = await transfer(() => remote.download(vid, a.id));
           if (data === SKIPPED) continue;
           if (data.byteLength > MAX_FILE_BYTES) tooBig(a.name);
           else if (done(await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }))) {
-            next.add(a.id);
+            saw(a.id);
             counts.attached++;
           }
         }
@@ -1436,7 +1449,7 @@ async function run(pair, deps, opts, rep) {
           else left.add(f.id);
         }
         for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));
-        if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next) });
+        if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
       },
     });
   };

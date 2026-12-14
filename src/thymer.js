@@ -273,10 +273,10 @@ function taskEntries(lines) {
 
 // ---------------------------------------------------------------- attachments
 
-/** A line's known attachments as stored. @param {PluginLineItem} line @returns {{ known?: { vid: number, ids: number[] } }} */
+/** A line's known attachments as stored. @param {PluginLineItem} line @returns {{ known?: { vid: number, ids: number[], at?: number } }} */
 function knownOn(line) {
   const k = json(line.props?.[KNOWN_KEY]);
-  return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger) } } : {};
+  return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger), ...(typeof k.at === "number" ? { at: k.at } : {}) } } : {};
 }
 
 /** A file line's stamp: the attachment and the blob it was made from. @param {PluginLineItem} line @returns {{ id: number, blob: string } | null} */

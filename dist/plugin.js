@@ -126,7 +126,7 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set() }
     );
   }
   __name(newCache, "newCache");
@@ -227,7 +227,7 @@ var plugins = (() => {
     return (l.files ?? []).some((f) => f.name !== null && f.size <= MAX_FILE_BYTES && !(f.id !== null && ids.has(f.id)));
   }
   __name(newFiles, "newFiles");
-  async function filePlan(files, known, attachments, mode, match) {
+  async function filePlan(files, known, attachments, mode, match, sure) {
     const there = new Set(attachments.map((a) => a.id));
     const stamped = files.filter((f) => f.id !== null && (known.has(f.id) || there.has(f.id)));
     const held = new Set(stamped.map((f) => (
@@ -262,7 +262,7 @@ var plugins = (() => {
       if (held.has(a.id)) continue;
       if (known.has(a.id)) {
         keep.add(a.id);
-        if (mode === "delete") detach.push(a);
+        if (mode === "delete" && sure.has(a.id)) detach.push(a);
       } else if (a.size > MAX_FILE_BYTES) big.push(a.name);
       else add.push(a);
     }
@@ -1157,7 +1157,11 @@ var plugins = (() => {
         ));
         return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
       }, "match");
-      const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match);
+      const key = /* @__PURE__ */ __name((vid, id) => `${vid}:${id}`, "key");
+      const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
+      const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
+      for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
+      const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match, sure);
       p.big.forEach(tooBig);
       const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
       const writes = [
@@ -1179,6 +1183,10 @@ var plugins = (() => {
           const { guid, vid } = at();
           if (guid === void 0 || vid === void 0) return;
           const next = new Set(p.keep);
+          const saw = /* @__PURE__ */ __name((id) => {
+            next.add(id);
+            cache.seen.add(key(vid, id));
+          }, "saw");
           const done = /* @__PURE__ */ __name((res) => {
             if (res === "stale") counts.stale++;
             return res === "done";
@@ -1189,7 +1197,7 @@ var plugins = (() => {
             c.id,
             /** @type {string} */
             c.file.blob
-          ))) next.add(c.id);
+          ))) saw(c.id);
           for (const f of p.upload) {
             const data = refused ? null : await store.readFile(f.guid);
             if (!data) continue;
@@ -1205,14 +1213,14 @@ var plugins = (() => {
               continue;
             }
             counts.attached++;
-            if (done(await store.stampFile(pair, f.guid, id, data.blob))) next.add(id);
+            if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
           }
           for (const a of p.add) {
             const data = await transfer(() => remote.download(vid, a.id));
             if (data === SKIPPED) continue;
             if (data.byteLength > MAX_FILE_BYTES) tooBig(a.name);
             else if (done(await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }))) {
-              next.add(a.id);
+              saw(a.id);
               counts.attached++;
             }
           }
@@ -1236,7 +1244,7 @@ var plugins = (() => {
             /** @type {number} */
             f.id
           );
-          if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next) });
+          if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
         }
       });
     }, "files");
@@ -1670,7 +1678,7 @@ var plugins = (() => {
   __name(taskEntries, "taskEntries");
   function knownOn(line) {
     const k = json(line.props?.[KNOWN_KEY]);
-    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger) } } : {};
+    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger), ...typeof k.at === "number" ? { at: k.at } : {} } } : {};
   }
   __name(knownOn, "knownOn");
   function stampOf(line) {

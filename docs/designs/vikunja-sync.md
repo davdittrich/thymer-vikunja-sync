@@ -629,6 +629,9 @@ row carries `attachments`, so no run lists them per task.
     possible claim: two files with one name and size but other bytes stay two.
 *   A deleted line, or a deleted attachment: delete mode removes the other side.
     Flag mode removes nothing and keeps the ID known, so it is not added again.
+    A known ID with no line is a deleted line only for a device that saw the
+    line in this load, or once the known set is 10 minutes old: another device
+    may have the set before the line.
 *   The writes are planned writes. Deletions count for the breaker. Vikunja's
     attachment calls name no project, so each upload and delete reads its task
     first and writes nothing to a task in another project.

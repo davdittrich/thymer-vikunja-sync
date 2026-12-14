@@ -3264,8 +3264,8 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
   it("forgetLinks forgets the stamps and the known ids", async () => {
     const s = await setup();
     await s.w.store.stampFile(s.w.pair, s.file, 4, s.w.t.raw(s.file).blob.guid);
-    await s.w.store.setKnown(s.main, { vid: 3, ids: [4] });
-    assert.deepEqual((await row(s.w, s.main)).known, { vid: 3, ids: [4] });
+    await s.w.store.setKnown(s.main, { vid: 3, ids: [4], at: 5 });
+    assert.deepEqual((await row(s.w, s.main)).known, { vid: 3, ids: [4], at: 5 });
     await s.w.store.forgetLinks(s.w.pair);
     assert.deepEqual([s.w.t.raw(s.file).props[ATT], s.w.t.raw(s.main).props[KNOWN]], [undefined, undefined]);
   });

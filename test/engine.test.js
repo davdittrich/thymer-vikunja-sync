@@ -3175,7 +3175,7 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep(names(w, a.id), ["v.txt", "t.txt"]);
     const own = /** @type {number} */ (w.remote.attachments(a.id)[1]?.[0]);
     deep(w.store.fileLines(a.guid), [["t.txt", own], ["v.txt", up]]);
-    deep(w.store.line(a.guid)?.known, { vid: a.id, ids: [up, own].sort((x, y) => x - y) });
+    deep(w.store.line(a.guid)?.known, { vid: a.id, ids: [up, own].sort((x, y) => x - y), at: w.box.t });
     await settle(w);
   });
 
@@ -3264,6 +3264,30 @@ describe("Attachments (thymer-todo-7r3)", () => {
     reset(w);
     await run(w);
     deep([names(w, a.id), stamps(w, a.guid), w.remote.calls.filter((c) => c === "attach" || c === "detach")], [["v.txt"], [f], []]);
+  });
+
+  it("thymer-todo-mmu: a device that has the known set but not yet the file line deletes nothing; after the grace time it does", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    const f = w.remote.addAttachment(a.id, "v.txt", "v");
+    await run(w); // device A makes the line and the known set
+    const line = /** @type {any} */ (w.store.line(a.guid));
+    const lines = line.files;
+    const b = { ...w.deps, cache: newCache(), instance: "B" };
+    line.files = []; // device B: the known set has arrived, the line not yet
+    const early = await run(w, {}, w.pair, b);
+    deep([early.errors, names(w, a.id)], [[], ["v.txt"]]);
+    line.files = lines; // the line arrives
+    await run(w);
+    await run(w, {}, w.pair, b);
+    deep([names(w, a.id), stamps(w, a.guid)], [["v.txt"], [f]]);
+    line.files = []; // deleted, and device B never saw it go
+    const c = { ...w.deps, cache: newCache(), instance: "C" };
+    await run(w, {}, w.pair, c);
+    deep(names(w, a.id), ["v.txt"]);
+    w.box.t += ORPHAN_GRACE_MS;
+    await run(w, {}, w.pair, c);
+    deep(names(w, a.id), []);
   });
 
   it("thymer-todo-bm8: a file of the same name and size but other content is no claim: both files reach both sides", async () => {
