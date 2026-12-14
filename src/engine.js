@@ -82,7 +82,7 @@
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
  *   forgetLinks(pair: Pair): Promise<void>,
- *   files(pair: Pair, taskGuid: string): Promise<LocalFile[] | null>,
+ *   files(pair: Pair, taskGuid: string): Promise<{ files: LocalFile[], known?: Known } | null>,
  *   readFile(guid: string): Promise<(FileData & { blob: string }) | null>,
  *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }, held?: () => Promise<boolean>): Promise<"done" | "stale">,
  *   stampFile(pair: Pair, guid: string, id: number, blob: string): Promise<"done" | "stale">,
@@ -94,7 +94,7 @@
  *   deleted or parked, and "stale" says nothing was written. `dropLog` takes the IDs of one kind (bj6.290): one read
  *   of the log record per call. `stampFile` stamps a line only while it still holds the file `blob`; `removeFile`
  *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9). `files` reads a task's file lines
- *   as `list` does, null for a task gone or out of the pair (thymer-todo-zr8). `addFile` asks `held` after its
+ *   and known set as `list` does, null for a task gone or out of the pair (thymer-todo-zr8, thymer-todo-57b). `addFile` asks `held` after its
  *   upload, which can outlast the lease, and before the line: false answers "stale" with no line (thymer-todo-awh).
  *   `server`, `setServer` and `forgetLinks` are additions (bj6.196): the server address the links belong to, null
  *   when none is stored or no target exists; `forgetLinks` clears the sync meta of every line of the pair, gives every
@@ -410,7 +410,7 @@ function mergeFields(Lv, Rv, B) {
  *   `depth` orders the steps of one stage, parents first (bj6.287).
  */
 
-/** The stored known attachments of a line, none where they are another task's. @param {LocalTask | undefined} l @param {number | undefined} vid */
+/** The stored known attachments of a line, none where they are another task's. @param {{ known?: Known } | undefined} l @param {number | undefined} vid */
 const knownOf = (l, vid) => new Set(l?.known && l.known.vid === vid ? l.known.ids : []);
 
 /** A file line the known set does not account for: the task must be read before the line can be judged. @param {LocalTask} l @param {number} vid */
@@ -1421,13 +1421,14 @@ async function run(pair, deps, opts, rep) {
         const { guid, vid } = at();
         if (guid === undefined || vid === undefined) return; // no task or no line this run
         // Read again under the lease: another device may have moved these files since this run read them (thymer-todo-zr8).
-        const now = await store.files(pair, guid);
-        if (!now) {
+        const read = await store.files(pair, guid);
+        if (!read) {
           counts.stale++;
           return;
         }
-        const lines = new Map(now.map((f) => [f.guid, f]));
-        const ids = new Set(now.map((f) => f.id));
+        const lines = new Map(read.files.map((f) => [f.guid, f]));
+        const ids = new Set(read.files.map((f) => f.id));
+        const stored = knownOf(read, vid);
         /** false counts a write left out: what it was planned on changed. @param {boolean} ok */
         const still = (ok) => {
           if (!ok) counts.stale++;
@@ -1447,7 +1448,8 @@ async function run(pair, deps, opts, rep) {
             return false;
           }
         };
-        const next = new Set(p.keep);
+        // the plan's changes laid over the set stored now: IDs another device added since stay (thymer-todo-57b)
+        const next = new Set([...[...stored].filter((id) => p.keep.has(id) || !known.has(id)), ...[...p.keep].filter((id) => !known.has(id))]);
         /** A line holds attachment `id` now. @param {number} id */
         const saw = (id) => {
           next.add(id);
@@ -1507,7 +1509,7 @@ async function run(pair, deps, opts, rep) {
           else left.add(f.id);
         }
         for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));
-        if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
+        if (!same(sorted(stored), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
       },
     });
   };

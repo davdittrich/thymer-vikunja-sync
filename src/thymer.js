@@ -1417,7 +1417,7 @@ export function createTaskStore(sdk) {
       if (!task || task.getTaskStatus() === null || (await outside(pair, task.getRecord().guid))) return null;
       const lines = await task.getRecord().getLineItems(false);
       const byGuid = new Map(lines.map((l) => [l.guid, l]));
-      return Promise.all(lines.filter((l) => l.type === "file" && taskAncestor(l, byGuid) === taskGuid).map(fileOf));
+      return { files: await Promise.all(lines.filter((l) => l.type === "file" && taskAncestor(l, byGuid) === taskGuid).map(fileOf)), ...knownOn(task) };
     },
 
     async readFile(guid) {

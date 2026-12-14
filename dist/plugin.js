@@ -1191,13 +1191,14 @@ var plugins = (() => {
         async run(renew) {
           const { guid, vid } = at();
           if (guid === void 0 || vid === void 0) return;
-          const now = await store.files(pair, guid);
-          if (!now) {
+          const read = await store.files(pair, guid);
+          if (!read) {
             counts.stale++;
             return;
           }
-          const lines = new Map(now.map((f) => [f.guid, f]));
-          const ids = new Set(now.map((f) => f.id));
+          const lines = new Map(read.files.map((f) => [f.guid, f]));
+          const ids = new Set(read.files.map((f) => f.id));
+          const stored = knownOf(read, vid);
           const still = /* @__PURE__ */ __name((ok2) => {
             if (!ok2) counts.stale++;
             return ok2;
@@ -1214,7 +1215,7 @@ var plugins = (() => {
               return false;
             }
           }, "held");
-          const next = new Set(p.keep);
+          const next = /* @__PURE__ */ new Set([...[...stored].filter((id) => p.keep.has(id) || !known.has(id)), ...[...p.keep].filter((id) => !known.has(id))]);
           const saw = /* @__PURE__ */ __name((id) => {
             next.add(id);
             cache.seen.add(key(vid, id));
@@ -1286,7 +1287,7 @@ var plugins = (() => {
             /** @type {number} */
             f.id
           );
-          if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
+          if (!same(sorted(stored), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
         }
       });
     }, "files");
@@ -2774,7 +2775,7 @@ ${logRole(kind)}`;
           if (!task || task.getTaskStatus() === null || await outside(pair, task.getRecord().guid)) return null;
           const lines = await task.getRecord().getLineItems(false);
           const byGuid = new Map(lines.map((l) => [l.guid, l]));
-          return Promise.all(lines.filter((l) => l.type === "file" && taskAncestor(l, byGuid) === taskGuid).map(fileOf));
+          return { files: await Promise.all(lines.filter((l) => l.type === "file" && taskAncestor(l, byGuid) === taskGuid).map(fileOf)), ...knownOn(task) };
         },
         async readFile(guid) {
           const blob = await (await fresh("readFile", guid)).getBlob();

@@ -632,7 +632,8 @@ row carries `attachments`, so no run lists them per task.
 *   The pass reads the task's file lines again under the lease, as another
     device may have written since the plan. It leaves out as stale a claim or
     upload of a line whose file or stamp changed, and an add or delete of an
-    attachment that a line now holds.
+    attachment that a line now holds. It writes only its own changes to the
+    known set read then, so the IDs another device added stay.
 *   A deleted line, or a deleted attachment: delete mode removes the other side.
     Flag mode removes nothing and keeps the ID known, so it is not added again.
     A known ID with no line is a deleted line only for a device that saw the

@@ -3410,6 +3410,24 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep([names(w, a.id), stamps(w, a.guid)], [["v.txt"], [f]]);
   });
 
+  it("thymer-todo-57b: a known set planned before another device wrote keeps that device's IDs, so a deleted line stays deleted", async () => {
+    const w = await world();
+    const a = link(w);
+    const f = w.remote.addAttachment(a.id, "v.txt", "v");
+    await run(w);
+    /** @type {any} */ (w.store.line(a.guid)).known = { vid: a.id, ids: [f, 999], at: w.box.t }; // 999: gone, so device B's plan drops it
+    w.remote.addAttachment(a.id, "w.txt", "w");
+    const b = paused(w);
+    await b.reached;
+    await run(w); // device A makes the line of w.txt and remembers it
+    b.go();
+    eq((await b.done).errors.length, 0);
+    const line = /** @type {any} */ (w.store.line(a.guid)).files.find((/** @type {any} */ x) => x.name === "w.txt");
+    w.store.deleteFileLine(line.guid);
+    await run(w);
+    deep(w.store.fileLines(a.guid).map((x) => x[0]), ["v.txt"]);
+  });
+
   for (const deleteMode of /** @type {const} */ (["delete", "flag"])) {
     it(`rule 5: a deleted file line, ${deleteMode} mode`, async () => {
       const w = await world({ pair: { deleteMode } });
