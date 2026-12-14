@@ -2656,6 +2656,23 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.deepEqual([task.start, task.due, s.remote(a.id).start, s.remote(a.id).due], [null, "2026-03-09", "2026-03-06", "2026-03-10"]);
   });
 
+  for (const [from, to] of /** @type {const} */ ([["start", "due"], ["due", "start"], ["none", "start"]])) {
+    it(`thymer-todo-r94: a stop between update and setMeta keeps a date Vikunja moved from ${from} to ${to}`, async () => {
+      const s = await synced([{ title: "A", ...(from === "none" ? {} : { [from]: "2026-03-05" }) }]);
+      const [a] = s.at;
+      s.e.remote.edit(a.id, { ...(from === "none" ? {} : { [from]: null }), [to]: "2026-03-06" });
+      const setMeta = s.w.store.setMeta;
+      s.w.store.setMeta = async () => { throw new Error("stopped"); };
+      await assert.rejects(s.e.go(), /stopped/);
+      s.w.store.setMeta = setMeta;
+      await s.run();
+      const task = await cur(s.w, a.guid);
+      const want = { start: null, due: null, [to]: "2026-03-06" };
+      assert.deepEqual([task.start, task.due, s.remote(a.id).start, s.remote(a.id).due], [want.start, want.due, want.start, want.due]);
+      assert.deepEqual(await s.w.store.readLog(s.w.pair, "conflict"), []);
+    });
+  }
+
   /** @typedef {{ start: string | null, due: string | null }} Dates */
   const iso = (/** @type {number} */ d) => `2026-03-0${d}`;
   const pairOf = (/** @type {number | null} */ a, /** @type {number | null} */ b) => ({ start: a === null ? null : iso(a), due: b === null ? null : iso(b) });

@@ -7,7 +7,8 @@
  *   labels: string[], description: string, parent: number | null }} Task
  *   `parent` is the parent's Vikunja ID. The store leaves it null; the engine fills it.
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
- * @typedef {{ v: number, vikunjaId: number, base: Task }} Meta
+ * @typedef {{ v: number, vikunjaId: number, base: Task, lone?: { date: string, role: "start" | "due" } }} Meta
+ *   `lone` says which date the line's lone one is, from `update` until `setMeta` (thymer-todo-r94).
  * @typedef {{ v: number, restores: string }} RestoreMark
  *   The meta of a line a restore created before its task exists: the tombstone row it restores (bj6.186). No
  *   `vikunjaId`, so it reads as no Meta and the line stays new; the meta write of its task replaces it.

@@ -1234,7 +1234,11 @@ LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
                restores?: string }      // tombstone entry ID of a RestoreMark
 RemoteTask = { id, projectId, updated: string, task: Task,
                markerGuid: string | null, reserved: ReservedKind[] }
-Meta       = { v: 1, vikunjaId: number, base: Task }
+Meta       = { v: 1, vikunjaId: number, base: Task,
+               lone?: { date, role: "start" | "due" } }   // the role of the
+               // line's lone date where `base` says the other one. `update`
+               // writes it with the line, since a run can stop before
+               // `setMeta`; `setMeta` drops it. It counts only for that date.
 RestoreMark= { v: 1, restores: string }  // reads as no Meta
 Expect     = { local: Task, remote: Task }
 Cache      = { knownLinks: Map<string, number>,

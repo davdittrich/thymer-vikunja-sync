@@ -161,7 +161,7 @@ export function readMeta(stored) {
   const base = /** @type {Record<string, unknown>} */ (normalize(m.base));
   // A field the engine left unknown (a waiting conflict) is absent from the JSON and stays unknown, never a default (bj6.33).
   for (const f of Object.keys(base)) if (!(f in m.base)) base[f] = undefined;
-  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base) };
+  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base), ...(m.lone ? { lone: m.lone } : {}) };
 }
 
 /** A restore line's mark (bj6.186), as a LocalTask field; exported for the fake store. @param {unknown} meta the stored meta, parsed or not @returns {{ restores?: string }} */
@@ -177,12 +177,15 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
  * The line read against its meta. A blank line is no task yet (null). A linked one keeps its last synced title:
  * Vikunja takes no empty title, and a blank line is no deletion. An undo can leave one (live run, bj6.17).
  * Thymer has no start without a due date, so a start alone is written as one date: a lone date of a task
- * whose base is start-only reads as its start (bj6.22).
- * @param {Task} task @param {{ base: Task } | null} meta @returns {Task | null}
+ * whose base is start-only reads as its start (bj6.22). `lone` says it for the date `update` wrote, until
+ * `setMeta` gives the base that says it too (thymer-todo-r94).
+ * @param {Task} task @param {{ base: Task, lone?: Meta["lone"] } | null} meta @returns {Task | null}
  */
 function untitled(task, meta) {
   const b = meta?.base;
-  const t = b && task.start === null && task.due !== null && typeof b.start === "string" && b.due === null ? { ...task, start: task.due, due: null } : task;
+  const d = task.start === null ? task.due : null;
+  const isStart = !!b && d !== null && (meta.lone?.date === d ? meta.lone.role === "start" : typeof b.start === "string" && b.due === null);
+  const t = isStart ? { ...task, start: d, due: null } : task;
   return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
 }
 
@@ -914,6 +917,17 @@ export function createTaskStore(sdk) {
       if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
       if (move || changed.description !== undefined) tails.clear(); // moves and note edits reshape the cached tails
       /** @type {Promise<unknown>[]} */ const jobs = [];
+      // Which date a lone one is goes into the meta with the line: a run can stop before `setMeta` (thymer-todo-r94).
+      const b = readMeta(line.props?.[META_KEY])?.base;
+      if (b && (changed.start !== undefined || changed.due !== undefined)) {
+        const start = changed.start !== undefined ? changed.start : now.start;
+        const role = start === null ? "due" : "start";
+        const when = segments[dateAt(segments, sdk.DateTime)];
+        const differs = (start === null) !== ((changed.due !== undefined ? changed.due : now.due) === null) && role !== (typeof b.start === "string" && b.due === null ? "start" : "due");
+        const lone = differs && when ? { date: dateOf(new sdk.DateTime(when.text)), role } : undefined;
+        const meta = json(line.props?.[META_KEY]);
+        if (!same(lone, meta.lone)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...meta, lone })));
+      }
       if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
       const status = line.getTaskStatus();
       const finished = status === "done" || status === "canceled";

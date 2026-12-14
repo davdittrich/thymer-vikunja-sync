@@ -1392,7 +1392,7 @@ var plugins = (() => {
     return { v: m.v, vikunjaId: m.vikunjaId, base: (
       /** @type {Task} */
       base
-    ) };
+    ), ...m.lone ? { lone: m.lone } : {} };
   }
   __name(readMeta, "readMeta");
   function restoresOf(meta) {
@@ -1403,7 +1403,9 @@ var plugins = (() => {
   var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
   function untitled(task, meta) {
     const b = meta?.base;
-    const t = b && task.start === null && task.due !== null && typeof b.start === "string" && b.due === null ? { ...task, start: task.due, due: null } : task;
+    const d = task.start === null ? task.due : null;
+    const isStart = !!b && d !== null && (meta.lone?.date === d ? meta.lone.role === "start" : typeof b.start === "string" && b.due === null);
+    const t = isStart ? { ...task, start: d, due: null } : task;
     return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
   }
   __name(untitled, "untitled");
@@ -2054,6 +2056,16 @@ var plugins = (() => {
           if (changed.labels !== void 0) segments = setLabels(segments, changed.labels);
           if (move || changed.description !== void 0) tails.clear();
           const jobs = [];
+          const b = readMeta(line.props?.[META_KEY])?.base;
+          if (b && (changed.start !== void 0 || changed.due !== void 0)) {
+            const start = changed.start !== void 0 ? changed.start : now.start;
+            const role = start === null ? "due" : "start";
+            const when = segments[dateAt(segments, sdk.DateTime)];
+            const differs = start === null !== ((changed.due !== void 0 ? changed.due : now.due) === null) && role !== (typeof b.start === "string" && b.due === null ? "start" : "due");
+            const lone = differs && when ? { date: dateOf(new sdk.DateTime(when.text)), role } : void 0;
+            const meta = json(line.props?.[META_KEY]);
+            if (!same(lone, meta.lone)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...meta, lone })));
+          }
           if (!same(segments, line.segments)) jobs.push(line.setSegments(
             /** @type {any} */
             segments
