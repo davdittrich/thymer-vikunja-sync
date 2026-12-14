@@ -2009,7 +2009,8 @@ ${logRole(kind)}`;
          * record of its own; the claim line, with lease and server, into a record of the data collection; the log records
          * move there whole. One move per claim, so there are never zero or two of them.
          */
-        async migrate(pair) {
+        async migrate(pair, hold = async () => {
+        }) {
           tails.clear();
           logTails.clear();
           const col = await collection(pair);
@@ -2024,9 +2025,12 @@ ${logRole(kind)}`;
                 for (const l of s.lines) {
                   if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
                   const title = titleOf(l);
-                  if (title !== null) await moveOut(l, col, title);
+                  if (title === null) continue;
+                  await hold();
+                  await moveOut(l, col, title);
                 }
               }
+              await hold();
               const home = await dataCollection(data, "migrate");
               ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
               if (role === "target") {
@@ -3264,14 +3268,19 @@ ${planLines(plan)}`, "Confirm")) return;
         if (this.unloaded || !(await this.store.roles(p)).target.length) return;
         const deps = this.leaseDeps();
         if (!await takeLease(p, deps)) return this.setStatus(LEASED);
+        let renewed = deps.now();
         try {
-          await this.store.migrate(p);
+          await this.store.migrate(p, async () => {
+            if (deps.now() - renewed < LEASE_RENEW_MS) return;
+            if (!await renewLease(p, deps)) throw new Error(LEASED);
+            renewed = deps.now();
+          });
         } finally {
           await releaseLease(p, deps);
         }
       }).catch((e) => {
         this.setStatus(describe(e));
-        if (describe(e) !== BUSY) this.show(describe(e));
+        if (describe(e) !== BUSY && describe(e) !== LEASED) this.show(describe(e));
       })));
     }
     /** The engine's lease rules for plugin.js's own writes (bj6.266), under their own owner ID (bj6.269). */

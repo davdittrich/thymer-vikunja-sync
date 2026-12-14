@@ -1858,6 +1858,18 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal(w.t.raw(claim).props[LEASE], undefined);
   });
 
+  it("thymer-todo-f59: migrate calls the hold hook before each move, and a refusal stops the moves", async () => {
+    const { w, a, b } = await old(false);
+    let calls = 0;
+    await assert.rejects(w.store.migrate(w.pair, async () => {
+      if (++calls === 2) throw new Error("lost");
+    }), (/** @type {any} */ e) => isStore(e) && e.message === "lost");
+    assert.deepEqual([w.t.raw(a).rec === w.target, w.t.raw(b).rec === w.target], [false, true]);
+    calls = 0;
+    await w.store.migrate(w.pair, async () => void calls++);
+    assert.ok(calls >= 4, `${calls}`); // one line, the claim line and two log records are left to move
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

@@ -334,21 +334,26 @@ export function fakeStore() {
       }
       return roles(pair);
     },
-    async migrate(pair) {
+    async migrate(pair, hold = async () => {}) {
       await hooks.enter("migrate", true);
       for (const role of RECORD_ROLES) {
         for (const old of roleRecords(pair, role).filter((r) => r.collectionGuid === pair.collectionGuid)) {
           if (role === "target") {
             for (const l of [...lines.values()]) {
               if (l.recordGuid !== old.guid || l.parentGuid !== null || !l.isTask) continue;
+              await hold();
               moveTree(l, newRecord(pair.collectionGuid, null, l.task.title));
               hooks.wrote();
             }
+            await hold();
             // the claim moves with its lease and server; the old record is a plain one now
             const state = newRecord(DATA, role, "Vikunja sync: state");
             Object.assign(/** @type {Rec} */ (records.get(state)), { claim: pair.collectionGuid, lease: old.lease, server: old.server, rebuild: old.rebuild });
             old.role = null;
-          } else Object.assign(old, { collectionGuid: DATA, claim: pair.collectionGuid });
+          } else {
+            await hold();
+            Object.assign(old, { collectionGuid: DATA, claim: pair.collectionGuid });
+          }
           hooks.wrote();
         }
       }

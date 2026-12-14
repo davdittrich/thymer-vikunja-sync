@@ -1072,6 +1072,29 @@ describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
     assert.match(r.p.lastText, /Another window or device/);
   });
 
+  test("thymer-todo-f59: a move longer than the lease renews it, and stops when another device holds it", async (/** @type {any} */ t) => {
+    let now = 1_000_000;
+    t.mock.method(Date, "now", () => now);
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    /** @type {number[]} */ const left = [];
+    let moves = 0;
+    st.migrate = async (/** @type {Pair} */ _p, /** @type {() => Promise<void>} */ hold) => {
+      for (; moves < 6; moves++) {
+        if (moves === 4) st.pokeLease(pr, { instance: "B", until: now + 120_000 });
+        await hold();
+        left.push(/** @type {number} */ ((await st.lease(pr))?.until) - now);
+        now += 50_000; // one move
+      }
+    };
+    const p = make([pr]);
+    p.store = st;
+    await p.migrate();
+    assert.deepEqual([left, (await st.lease(pr))?.instance, toasts], [[120_000, 120_000, 120_000, 120_000], "B", []]);
+    assert.match(p.lastText, /Another window or device/);
+  });
+
   test("a failed migration is told and releases the lease", async () => {
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const st = fakeStore();

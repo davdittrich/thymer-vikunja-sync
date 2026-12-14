@@ -840,7 +840,7 @@ export function createTaskStore(sdk) {
      * record of its own; the claim line, with lease and server, into a record of the data collection; the log records
      * move there whole. One move per claim, so there are never zero or two of them.
      */
-    async migrate(pair) {
+    async migrate(pair, hold = async () => {}) {
       tails.clear();
       logTails.clear();
       const col = await collection(pair);
@@ -852,9 +852,12 @@ export function createTaskStore(sdk) {
             for (const l of s.lines) {
               if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
               const title = titleOf(l);
-              if (title !== null) await moveOut(l, col, title);
+              if (title === null) continue;
+              await hold();
+              await moveOut(l, col, title);
             }
           }
+          await hold();
           const home = await dataCollection(data, "migrate");
           // the claim names its collection before it leaves it
           ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);

@@ -4,7 +4,7 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
 import { createTaskStore, isDataCollection, recordCollection, shown } from "./src/thymer.js";
 import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
@@ -773,14 +773,19 @@ export class Plugin extends AppPlugin {
       if (this.unloaded || !(await this.store.roles(p)).target.length) return;
       const deps = this.leaseDeps();
       if (!(await takeLease(p, deps))) return this.setStatus(LEASED);
+      let renewed = deps.now();
       try {
-        await this.store.migrate(p); // shortcut: not renewed, a move of more than the 2 minute lease needs a renew hook
+        await this.store.migrate(p, async () => {
+          if (deps.now() - renewed < LEASE_RENEW_MS) return;
+          if (!(await renewLease(p, deps))) throw new Error(LEASED);
+          renewed = deps.now();
+        });
       } finally {
         await releaseLease(p, deps);
       }
     }).catch((e) => {
       this.setStatus(describe(e));
-      if (describe(e) !== BUSY) this.show(describe(e));
+      if (describe(e) !== BUSY && describe(e) !== LEASED) this.show(describe(e));
     })));
   }
 

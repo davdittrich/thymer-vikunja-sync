@@ -60,7 +60,7 @@
  *   pick(pair: Pair, kind: "conflict" | "tombstone", id: string, side?: "local" | "remote"): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
  *   ensureRecords(pair: Pair, opts?: { activate?: boolean }): Promise<Roles>,
- *   migrate(pair: Pair): Promise<void>,
+ *   migrate(pair: Pair, hold?: () => Promise<void>): Promise<void>,
  *   clearRebuild(pair: Pair): Promise<void>,
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
@@ -128,7 +128,7 @@ const TRIM_CHUNK = 50; // one log read per chunk; a chunk must end within LEASE_
 const LEASE_MS = 120_000;
 // Renewed at most this long ago before each request: the longest gap between two checks, one request with a 60 s
 // Retry-After wait and a 20 s timeout (80 s), stays below LEASE_MS - LEASE_RENEW_MS (bj6.150).
-const LEASE_RENEW_MS = 30_000;
+export const LEASE_RENEW_MS = 30_000;
 const LEASE_CONFIRM_MS = 2_000;
 const LEASE_FUTURE_CAP_MS = 240_000;
 export const ORPHAN_GRACE_MS = 10 * 60_000;
