@@ -650,8 +650,9 @@ row carries `attachments`, so no run lists them per task.
     line in this load, or once the known set is 10 minutes old: another device
     may have the set before the line.
 *   The writes are planned writes. Deletions count for the breaker. Vikunja's
-    attachment calls name no project, so each upload and delete reads its task
-    first and writes nothing to a task in another project.
+    attachment calls name no project, so each upload, delete and import reads
+    its task first. It writes nothing to a task in another project, and imports
+    no file of one.
 *   A refused token stops the attachment calls of the run, not the task sync. A
     file over 20 MB is neither moved nor remembered. Each is told once per load.
 *   A stated size is only a hint. A download stops once the body passes 20 MB.
@@ -1440,7 +1441,7 @@ TaskRemote (src/vikunja.js; fake in test/fakes.js)
   onRequest(hook | null)                              hook runs before every request
                                                       attempt; its throw stops the
                                                       request unsent
-  download(id, fileId)          → ArrayBuffer
+  download(id, fileId, projectId?) → ArrayBuffer | null | "stale"
   attach(id, { name, mime, data }) → fileId | null   null: the server did not take it
   detach(id, fileId)
 

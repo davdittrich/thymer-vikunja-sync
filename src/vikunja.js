@@ -595,7 +595,12 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return "done";
     },
 
-    async download(taskId, fileId) {
+    async download(taskId, fileId, projectId) {
+      if (projectId !== undefined) {
+        // a file of a task moved out of the pair's project is not the pair's to import (thymer-todo-7y1)
+        const raw = await getRaw(taskId);
+        if (!raw || outside(raw, projectId)) return "stale";
+      }
       return (await request("GET", `/tasks/${taskId}/attachments/${fileId}`, { binary: true })).body;
     },
 

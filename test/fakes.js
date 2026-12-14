@@ -568,9 +568,10 @@ export function fakeRemote(opts = {}) {
   });
   let nextFile = 1;
   const api = /** @satisfies {TaskRemote} */ ({
-    async download(id, fileId) {
+    async download(id, fileId, projectId) {
       await hooks.enter("download", false);
       requests++;
+      if (projectId !== undefined && rows.get(id) && rows.get(id)?.projectId !== projectId) return "stale"; // thymer-todo-7y1
       const f = rows.get(id)?.files?.find((x) => x.id === fileId);
       if (!f) throw remoteError("missing");
       return f.data.byteLength > MAX_FILE_BYTES ? null : f.data.slice(0); // the adapter reads no further

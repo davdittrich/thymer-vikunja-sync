@@ -3194,6 +3194,19 @@ describe("Attachments (thymer-todo-7r3)", () => {
     await settle(w);
   });
 
+  it("thymer-todo-7y1: no file comes down from a task moved to another project since the plan", async () => {
+    const w = await world();
+    const a = link(w);
+    w.remote.addAttachment(a.id, "v.txt", "from vikunja");
+    const download = w.remote.download;
+    w.remote.download = async (taskId, fileId, projectId) => {
+      /** @type {any} */ (w.remote.row(a.id)).projectId = 2;
+      return download(taskId, fileId, projectId);
+    };
+    const r = await run(w);
+    deep([r.errors, r.counts.attached, r.counts.stale, w.store.fileLines(a.guid)], [[], 0, 1, []]);
+  });
+
   it("rule 1: a task that was not read keeps its lines; only a read says an attachment is gone", async () => {
     const w = await world({ pair: { deleteMode: "delete" }, remote: { pageSize: 1 } }); // more than a page: incremental runs list changes only
     const a = link(w, { title: "A" });

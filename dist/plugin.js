@@ -1274,8 +1274,9 @@ var plugins = (() => {
           }
           for (const a of p.add) {
             if (!still(!ids.has(a.id))) continue;
-            const data = await transfer(() => remote.download(vid, a.id));
-            if (data === SKIPPED) continue;
+            const data = await transfer(() => remote.download(vid, a.id, pair.projectId));
+            if (data === "stale") counts.stale++;
+            if (data === SKIPPED || data === "stale") continue;
             if (data === null) {
               tooBig(a.name);
               cache.oversize.add(`v:${vid}:${a.id}`);
@@ -3381,7 +3382,11 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         await request("DELETE", `/tasks/${id}`);
         return "done";
       },
-      async download(taskId, fileId) {
+      async download(taskId, fileId, projectId) {
+        if (projectId !== void 0) {
+          const raw = await getRaw(taskId);
+          if (!raw || outside(raw, projectId)) return "stale";
+        }
         return (await request("GET", `/tasks/${taskId}/attachments/${fileId}`, { binary: true })).body;
       },
       async attach(taskId, file, projectId) {

@@ -118,13 +118,14 @@
  *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<"done" | "stale">,
  *   remove(id: number, projectId?: number): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
- *   download(taskId: number, fileId: number): Promise<ArrayBuffer | null>,
+ *   download(taskId: number, fileId: number, projectId?: number): Promise<ArrayBuffer | null | "stale">,
  *   attach(taskId: number, file: FileData, projectId: number): Promise<number | null | "stale">,
  *   detach(taskId: number, fileId: number, projectId: number): Promise<"done" | "stale">,
  * }} TaskRemote
  *   `download` answers null for a file over MAX_FILE_BYTES and reads no further (thymer-todo-dow).
  *   `attach` answers the new attachment's ID, null where the server did not take the file. `attach` and `detach`
- *   answer "stale" with no write for a task in another project (thymer-todo-x56).
+ *   answer "stale" with no write for a task in another project (thymer-todo-x56); `download` with a `projectId` too,
+ *   reading no file (thymer-todo-7y1).
  *   `onRequest` is an addition: the hook runs before every request attempt, so the engine can renew its lease or stop
  *   the run inside a slow step (bj6.150); its throw ends the request unsent. `null` removes it.
  *   `projectId` of `update`, `park` and `remove` (an addition, bj6.201, bj6.239): a task in another project is not the
@@ -1506,8 +1507,9 @@ async function run(pair, deps, opts, rep) {
         }
         for (const a of p.add) {
           if (!still(!ids.has(a.id))) continue; // a line holds it now
-          const data = await transfer(() => remote.download(vid, a.id));
-          if (data === SKIPPED) continue;
+          const data = await transfer(() => remote.download(vid, a.id, pair.projectId));
+          if (data === "stale") counts.stale++; // moved to another project since the plan
+          if (data === SKIPPED || data === "stale") continue;
           if (data === null) {
             tooBig(a.name); // the size the task row states is no limit on the body
             cache.oversize.add(`v:${vid}:${a.id}`);

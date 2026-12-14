@@ -870,8 +870,8 @@ describe("Vikunja adapter: attachments", () => {
     const made = /** @type {number} */ (await remote.attach(id, file(), 1));
     s.move(id, 2);
     s.log.length = 0;
-    deep([await remote.detach(id, made, 1), await remote.attach(id, file(), 1)], ["stale", "stale"]);
-    deep([s.raw(id).attachments.map((/** @type {any} */ a) => a.id), s.log.map((e) => e.method)], [[made], ["GET", "GET"]]);
+    deep([await remote.detach(id, made, 1), await remote.attach(id, file(), 1), await remote.download(id, made, 1)], ["stale", "stale", "stale"]);
+    deep([s.raw(id).attachments.map((/** @type {any} */ a) => a.id), s.log.map((e) => e.method + e.path)], [[made], ["GET/tasks/1", "GET/tasks/1", "GET/tasks/1"]]); // thymer-todo-7y1: no file is read
   });
 
   it("an upload the server does not take answers null", async () => {
