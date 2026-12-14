@@ -688,9 +688,9 @@ row carries `attachments`, so no run lists them per task.
     by another window or device is told to the user and tried again after two
     minutes, until it runs.
 
-### Record fields (table and board views)
+### Record fields (table, board and calendar views)
 
-`ensureRecords(activate)` adds the fields and two views to the pair's
+`ensureRecords(activate)` adds the fields and three views to the pair's
 collection, each only when its ID is missing. `migrate` does so for a
 collection with none of the fields. A collection with the older fields gets
 `vs_priority` and `vs_assignees`, once: the collection's custom key
@@ -698,7 +698,8 @@ collection with none of the fields. A collection with the older fields gets
 `vs_status` (choice: Open or Done), `vs_due`, `vs_start`, `vs_labels` and
 `vs_priority` (choice: IDs 0 to 5) and `vs_assignees` (text).
 
-The views are `vs_table` and `vs_board`; the newer field IDs are added to them
+The views are `vs_table`, `vs_board` and `vs_calendar`, whose
+`group_by_field_id` is `vs_due` (not checked live); the newer field IDs are added to them
 where missing. The user's own fields and views never change. One more field,
 `vs_line`, is in no view: it names the line whose values the others hold. A stamp counts only while that token names its line, so a
 line that left the record and returned reads as unmirrored.

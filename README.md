@@ -62,7 +62,7 @@ On load, the plugin moves each top-level task line of the old target record
 into a note of its own. It also moves its old state and log records out of
 your collection.
 
-## Table and board views
+## Table, board and calendar views
 
 Activate pair adds these fields to the collection:
 
@@ -71,10 +71,11 @@ Activate pair adds these fields to the collection:
 * "Vikunja labels";
 * "Vikunja priority" and "Vikunja assignees".
 
-It also adds the views "Table" and "Board", with the board grouped by status.
+It also adds the views "Table", "Board" and "Calendar", with the board grouped
+by status and the calendar set to "Vikunja due".
 After an upgrade, a load does the same for a collection that has none of these
 fields. A collection that has the older fields gets the newer two, once, also
-in those two views. Your own fields and views stay as they are. A view or field
+in those views. Your own fields and views stay as they are. A view or field
 of the plugin that you delete stays deleted at the next load.
 
 One more field, "Vikunja line", stands in no view: it records which task the
@@ -326,7 +327,7 @@ Both ways:
   you change that text in Thymer;
 * subtasks (task lines under task lines);
 * attachments ([file lines](#attachments));
-* priority, in the field "Vikunja priority" ([views](#table-and-board-views)).
+* priority, in the field "Vikunja priority" ([views](#table-board-and-calendar-views)).
   An empty field changes nothing.
 
 From Vikunja to Thymer only:

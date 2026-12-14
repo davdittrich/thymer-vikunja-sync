@@ -381,7 +381,7 @@ const noteSegments = (text) => (text === "" ? [] : [tx(text)]);
 /** @param {string} d */
 const noteTexts = (d) => (d === "" ? [] : d.split("\n"));
 
-// ---------------------------------------------------------------- record fields (table and board views)
+// ---------------------------------------------------------------- record fields (table, board and calendar views)
 
 // A note's main task, its first top-level task line, is mirrored into record fields. The line meta `fields` is the
 // stamp: what the line read as, after the plugin last wrote the fields. A field counts as edited by the user only
@@ -415,9 +415,10 @@ const FIELDS_ADDED = [
   field(FIELD_ID.assignees, "Vikunja assignees", "text"),
   field(LINE_FIELD, "Vikunja line", "text"), // in no view: the line the other four hold the values of
 ];
-/** @param {string} id @param {string} label @param {string} type @param {string | null} group */
-const view = (id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group });
-const VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
+/** @param {string} id @param {string} label @param {string} type @param {string | null} group @param {string} icon */
+const view = (id, label, type, group, icon) => ({ id, label, description: "", type, icon, shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group });
+// The calendar's date field: the SDK's view schema has no key of its own for it (not checked live, thymer-todo-go4).
+const VIEWS_ADDED = [view("vs_table", "Table", "table", null, "ti-table"), view("vs_board", "Board", "board", FIELD_ID.status, "ti-layout-kanban"), view("vs_calendar", "Calendar", "calendar", FIELD_ID.due, "ti-calendar")];
 
 /** The configuration with the plugin's fields and views added by id, null when it has them all; the user's own are
  * never touched. `upgrade`: only the newer fields, and no view the user deleted comes back. @param {any} conf @param {boolean} upgrade */

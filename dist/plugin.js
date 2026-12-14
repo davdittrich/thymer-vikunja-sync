@@ -1899,8 +1899,8 @@ var plugins = (() => {
     field(LINE_FIELD, "Vikunja line", "text")
     // in no view: the line the other four hold the values of
   ];
-  var view = /* @__PURE__ */ __name((id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group }), "view");
-  var VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
+  var view = /* @__PURE__ */ __name((id, label, type, group, icon) => ({ id, label, description: "", type, icon, shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group }), "view");
+  var VIEWS_ADDED = [view("vs_table", "Table", "table", null, "ti-table"), view("vs_board", "Board", "board", FIELD_ID.status, "ti-layout-kanban"), view("vs_calendar", "Calendar", "calendar", FIELD_ID.due, "ti-calendar")];
   function completed(conf, upgrade) {
     const has2 = /* @__PURE__ */ __name((xs, id) => !!xs?.some((x) => x.id === id), "has");
     const fields = FIELDS_ADDED.filter((f) => (!upgrade || NEWER_IDS.includes(f.id)) && !has2(conf.fields, f.id));

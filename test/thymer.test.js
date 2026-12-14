@@ -2489,7 +2489,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     return { w, e, at, run, quiet, remote };
   }
 
-  it("Activate adds the plugin's fields and two views once, and leaves the user's alone", async () => {
+  it("Activate adds the plugin's fields and three views once, and leaves the user's alone", async () => {
     const t = fakeSdk();
     t.addCollection("C1");
     const mine = { id: "f1", label: "Due", type: "datetime", active: true, read_only: false };
@@ -2500,7 +2500,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await store.ensureRecords(pair, { activate: true });
     const conf = t.conf("C1");
     assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"], ["vs_priority", "Vikunja priority", "choice"], ["vs_assignees", "Vikunja assignees", "text"], ["vs_line", "Vikunja line", "text"]]);
-    assert.deepEqual(conf.views.map((/** @type {any} */ v) => [v.id, v.type, v.group_by_field_id]), [["v1", "table", undefined], ["vs_table", "table", null], ["vs_board", "board", "vs_status"]]);
+    assert.deepEqual(conf.views.map((/** @type {any} */ v) => [v.id, v.type, v.group_by_field_id]), [["v1", "table", undefined], ["vs_table", "table", null], ["vs_board", "board", "vs_status"], ["vs_calendar", "calendar", "vs_due"]]);
     assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels", "vs_priority", "vs_assignees"]]);
     assert.deepEqual(conf.fields.find((/** @type {any} */ f) => f.id === "vs_priority").choices.map((/** @type {any} */ c) => [c.id, c.label]), [["0", "None"], ["1", "Low"], ["2", "Medium"], ["3", "High"], ["4", "Urgent"], ["5", "Do now"]]);
     t.reset();
@@ -2526,7 +2526,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const s = await synced([{ title: "A" }]);
     Object.assign(s.w.t.conf("C1"), { fields: [], views: [] });
     await s.w.store.migrate(s.w.pair);
-    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [7, 2]);
+    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [7, 3]);
   });
 
   it("a synced main task fills the fields; a sub-task has none; a user field named like ours stays", async () => {
@@ -3389,7 +3389,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.w.store.migrate(s.w.pair);
     const now = () => s.w.t.conf("C1");
     assert.ok(now().fields.some((/** @type {any} */ f) => f.id === "vs_priority"));
-    assert.deepEqual(now().views.map((/** @type {any} */ v) => [v.id, v.field_ids.includes("vs_priority")]), [["vs_table", true], ["mine", false]]);
+    assert.deepEqual(now().views.map((/** @type {any} */ v) => [v.id, v.field_ids.includes("vs_priority")]), [["vs_table", true], ["vs_calendar", true], ["mine", false]]);
     now().fields = now().fields.filter((/** @type {any} */ f) => f.id !== "vs_priority");
     await s.quiet();
     assert.ok(!now().fields.some((/** @type {any} */ f) => f.id === "vs_priority"), "deleted by the user: stays deleted");
