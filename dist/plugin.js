@@ -1358,6 +1358,9 @@ var plugins = (() => {
     for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
     for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g);
+    const linked = new Set(cache.knownLinks.values());
+    for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
+    for (const k of cache.oversize) if (k.startsWith("v:") && !linked.has(Number(k.split(":")[1]))) cache.oversize.delete(k);
     if (isComplete) cache.onePage = listing.onePage;
     cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
     if (listing.maxUpdated !== null && !retry) {

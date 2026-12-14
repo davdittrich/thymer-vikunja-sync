@@ -3206,6 +3206,21 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep([...stamps(w, a.guid)].sort((x, y) => /** @type {number} */ (x) - /** @type {number} */ (y)), ids);
   });
 
+  it("thymer-todo-5ce: the attachments seen of a task whose link is gone leave the cache", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    const b = link(w, { title: "B" });
+    w.remote.addAttachment(a.id, "a.txt", "a");
+    w.remote.addAttachment(b.id, "b.txt", "b");
+    await run(w);
+    const vids = () => [...w.deps.cache.seen].map((k) => Number(k.split(":")[0])).sort();
+    deep(vids(), [a.id, b.id].sort());
+    for (const k of [`v:${a.id}:9`, `v:${b.id}:9`, "t:blob"]) w.deps.cache.oversize.add(k); // found too big when moved
+    w.remote.deleteTask(a.id);
+    await run(w);
+    deep([vids(), [...w.deps.cache.oversize]], [[b.id], [`v:${b.id}:9`, "t:blob"]]);
+  });
+
   it("thymer-todo-hrm: a file and an attachment that cannot be read are not alike", async () => {
     const w = await world();
     const a = link(w);
