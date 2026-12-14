@@ -502,8 +502,17 @@ function combine(task, fields, mark, own) {
   return { ...task, ...won, ...(status === undefined ? {} : { done: status === "done" }), ...(set ? { priority } : {}) };
 }
 
-/** The one read of a main task, for `list` and `update`. @param {Task} task @param {PluginLineItem} line @param {PluginRecord} rec @param {Sdk["DateTime"]} DT */
-const combined = (task, line, rec, DT) => combine(task, readFields(rec, DT), markOf(line, rec), ownFields(line, rec));
+/**
+ * The one read of a main task, for `list` and `update`. Its assignees are what the field shows, where the link states
+ * them: an edit there then differs from Vikunja's, and the engine writes Vikunja's over it (thymer-todo-6sa).
+ * @param {Task} task @param {PluginLineItem} line @param {PluginRecord} rec @param {Sdk["DateTime"]} DT
+ */
+const combined = (task, line, rec, DT) => {
+  const fields = readFields(rec, DT);
+  const own = ownFields(line, rec);
+  const t = combine(task, fields, markOf(line, rec), own);
+  return own && task.assignees !== undefined && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
+};
 
 // ---------------------------------------------------------------- records
 
@@ -1001,7 +1010,7 @@ export function createTaskStore(sdk) {
         dest = { np: np ?? rec, room };
       }
       // Only a line with a stamp for this record, or one a priority concerns, is read with its fields: is it still the record's main task?
-      const main = (!!markOf(first, rec) || changed.priority !== undefined || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && mainOf(await rec.getLineItems(false))?.guid === guid;
+      const main = (!!markOf(first, rec) || changed.priority !== undefined || changed.assignees !== undefined || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && mainOf(await rec.getLineItems(false))?.guid === guid;
       // One fresh read of the line's own tree, not of its record (bj6.100), then the line itself again: the compare sees
       // the line as it is now, not the snapshot fetched before these awaits (bj6.199). A line getLineItem misses (bj6.16)
       // reads its record, as before, and takes the line from that read.
@@ -1057,6 +1066,8 @@ export function createTaskStore(sdk) {
       if (changed.done === false && finished) jobs.push(line.setTaskStatus("none"));
       // The line states no priority: its field takes it here, or the old value would read as an edit.
       if (main && changed.priority !== undefined && "priority" in readFields(rec, sdk.DateTime)) writeField(rec, "priority", String(changed.priority), sdk.DateTime);
+      // so are the assignees: an edit in their field is written over (thymer-todo-6sa)
+      if (main && changed.assignees !== undefined && "assignees" in readFields(rec, sdk.DateTime)) writeField(rec, "assignees", changed.assignees, sdk.DateTime);
       /** @type {string[]} */ let more = [];
       if (changed.description !== undefined) {
         const texts = noteTexts(changed.description);

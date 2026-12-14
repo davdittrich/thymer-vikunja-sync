@@ -344,7 +344,7 @@ form, so a value that converts the same way on both sides never looks changed.
 | description | plain leaf note lines directly under the task | `description` as plain text, marker removed | trimmed, line breaks as `\n`, no trailing blank on a line; blank characters as below |
 | parent | nearest ancestor task line in scope | the parent relation to a task in the pair | the parent's Vikunja ID, or none |
 | priority | the `vs_priority` field of a note's main task; every other line takes the link's | `priority` | 0 to 5, or not stated; never a default |
-| assignees | the link's; the `vs_assignees` field only shows it | `assignees` names, else usernames | sorted, comma separated, or not stated |
+| assignees | the link's; a main task's is the `vs_assignees` field's, and Vikunja's value always wins, so an edit there is written over at the next run | `assignees` names, else usernames | sorted, comma separated, or not stated |
 
 **Blank characters.** A live probe of every code point in planes 0 and 1 (and
 the tag characters) showed what Thymer drops from a line: `00`-`1F`, `7F`-`A0`,

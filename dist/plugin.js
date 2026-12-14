@@ -200,7 +200,10 @@ var plugins = (() => {
     for (const f of FIELDS) {
       const lv = Lv[f];
       const rv = Rv[f];
-      if (same(lv, rv)) {
+      if (f === "assignees" && rv !== void 0) {
+        put(nb, f, rv);
+        if (!same(lv, rv)) put(toLocal, f, rv);
+      } else if (same(lv, rv)) {
         if (lv !== void 0) put(nb, f, lv);
       } else if (rv === void 0) {
         if (B?.[f] !== void 0) put(nb, f, B[f]);
@@ -1878,7 +1881,12 @@ var plugins = (() => {
     return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" }, ...set ? { priority } : {} };
   }
   __name(combine, "combine");
-  var combined = /* @__PURE__ */ __name((task, line, rec, DT) => combine(task, readFields(rec, DT), markOf(line, rec), ownFields(line, rec)), "combined");
+  var combined = /* @__PURE__ */ __name((task, line, rec, DT) => {
+    const fields = readFields(rec, DT);
+    const own = ownFields(line, rec);
+    const t = combine(task, fields, markOf(line, rec), own);
+    return own && task.assignees !== void 0 && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
+  }, "combined");
   async function collectionOf(data, pair) {
     const col = (await data.getAllCollections()).find((c) => c.getGuid() === pair.collectionGuid);
     if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
@@ -2351,7 +2359,7 @@ var plugins = (() => {
             if (np && pair && !await inCollection(pair, home.guid)) return "stale";
             dest = { np: np ?? rec, room };
           }
-          const main = (!!markOf(first, rec) || changed.priority !== void 0 || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && mainOf(await rec.getLineItems(false))?.guid === guid;
+          const main = (!!markOf(first, rec) || changed.priority !== void 0 || changed.assignees !== void 0 || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && mainOf(await rec.getLineItems(false))?.guid === guid;
           let up;
           let below;
           let line;
@@ -2409,6 +2417,7 @@ var plugins = (() => {
           if (changed.done === true && !finished) jobs.push(line.setTaskStatus("done"));
           if (changed.done === false && finished) jobs.push(line.setTaskStatus("none"));
           if (main && changed.priority !== void 0 && "priority" in readFields(rec, sdk.DateTime)) writeField(rec, "priority", String(changed.priority), sdk.DateTime);
+          if (main && changed.assignees !== void 0 && "assignees" in readFields(rec, sdk.DateTime)) writeField(rec, "assignees", changed.assignees, sdk.DateTime);
           let more = [];
           if (changed.description !== void 0) {
             const texts = noteTexts(changed.description);

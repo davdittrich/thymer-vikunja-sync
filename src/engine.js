@@ -7,7 +7,8 @@
  *   labels: string[], description: string, parent: number | null, priority?: number, assignees?: string }} Task
  *   `parent` is the parent's Vikunja ID. The store leaves it null; the engine fills it. `priority` (0-5) is absent
  *   where nothing states it: a base of an older build, a new line with an empty field. `assignees` (names, comma
- *   separated) goes from Vikunja to Thymer only: a line's value is always its link's.
+ *   separated) goes from Vikunja to Thymer only: a line's value is its link's, a note's main task's the field's, and
+ *   Vikunja's value always wins (`mergeFields`).
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
  * @typedef {{ v: number, vikunjaId: number, base: Task, moving?: string }} Meta
  *   `moving`: a 0.1.0 start date is coming off the line (thymer-todo-8x7).
@@ -367,7 +368,11 @@ function mergeFields(Lv, Rv, B) {
   for (const f of FIELDS) {
     const lv = Lv[f];
     const rv = Rv[f];
-    if (same(lv, rv)) {
+    if (f === "assignees" && rv !== undefined) {
+      // Vikunja's alone: a different local value is an edit in the field that shows it, and is overwritten (thymer-todo-6sa)
+      put(nb, f, rv);
+      if (!same(lv, rv)) put(toLocal, f, rv);
+    } else if (same(lv, rv)) {
       if (lv !== undefined) put(nb, f, lv);
     } else if (rv === undefined) {
       if (B?.[f] !== undefined) put(nb, f, B[f]); // the task was read without it: no edit

@@ -3197,6 +3197,19 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
+  it("thymer-todo-6sa: an edit in the assignees field is overwritten at the next run, incremental too, with nothing sent", async () => {
+    for (const kind of ["full", "incremental"]) {
+      const s = await synced([{ title: "A", assignees: "ann, bob" }]);
+      const [a] = s.at;
+      s.w.t.setValue(a.rec, "vs_assignees", "me");
+      s.e.remote.resetCounters();
+      await s.run({ kind });
+      assert.deepEqual([s.w.t.values(a.rec).vs_assignees, s.e.remote.writes], ["ann, bob", 0], kind);
+      assert.deepEqual(await s.w.store.readLog(s.w.pair, "conflict"), []);
+      await s.quiet();
+    }
+  });
+
   it("assignees: only a note's main task has the field", async () => {
     const w = await world();
     const e = engine(w);

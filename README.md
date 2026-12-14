@@ -333,8 +333,8 @@ From Vikunja to Thymer only:
 
 * assignees, in the text field "Vikunja assignees" of a note's first top-level
   task. The field shows each name, or the username where there is no name.
-  The plugin does not send an edit in this field, and overwrites it when it
-  next writes that task.
+  The plugin does not send an edit in this field, and overwrites it at the
+  next run.
 
 Not synced:
 
