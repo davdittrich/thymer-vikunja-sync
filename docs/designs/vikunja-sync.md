@@ -721,6 +721,11 @@ The role records live in a *data collection*, marked by the configuration field
 (`data.createCollection`, `saveConfiguration`) as "Vikunja Sync data", hidden
 from the sidebar and the command palette. No pair can select it.
 
+The marker can reach a second device after the collection. Where no collection
+is marked, one that holds a role record whose claim names another collection
+counts as plugin data, so the device makes no second one. A device that sees
+the collection before its claim lines still makes one.
+
 A scan reads the pair's records and the plugin data. Only the pair's own records
 hold tasks. A role claim names its pair (`collectionGuid`). A claim that an
 older build wrote has no such field and counts only in the pair's records.

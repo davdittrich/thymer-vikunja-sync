@@ -1643,7 +1643,24 @@ var plugins = (() => {
   }
   __name(rescan, "rescan");
   var isDataCollection = /* @__PURE__ */ __name((c) => c.getConfiguration()?.custom?.[DATA_KEY] === true, "isDataCollection");
-  var dataCollections = /* @__PURE__ */ __name(async (data) => (await data.getAllCollections()).filter(isDataCollection).sort((a, b) => cmp(a.getGuid(), b.getGuid())), "dataCollections");
+  async function holdsClaim(c) {
+    for (const rec of await c.getAllRecords()) {
+      if (!rec.getName().startsWith("Vikunja sync: ")) continue;
+      const of = claimOf(await rec.getLineItems(false))?.collectionGuid;
+      if (of !== void 0 && of !== c.getGuid()) return true;
+    }
+    return false;
+  }
+  __name(holdsClaim, "holdsClaim");
+  async function dataCollections(data) {
+    const all = await data.getAllCollections();
+    let found = all.filter(isDataCollection);
+    if (!found.length) {
+      for (const c of all) if (await holdsClaim(c)) found.push(c);
+    }
+    return found.sort((a, b) => cmp(a.getGuid(), b.getGuid()));
+  }
+  __name(dataCollections, "dataCollections");
   async function dataCollection(data, op) {
     const [found] = await dataCollections(data);
     if (found) return found;

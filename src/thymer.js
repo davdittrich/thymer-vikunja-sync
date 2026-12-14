@@ -472,8 +472,23 @@ async function rescan(data, guid) {
 }
 /** @param {PluginCollectionAPI} c The plugin's own collection, never a pair's (for `plugin.js` too). */
 export const isDataCollection = (c) => c.getConfiguration()?.custom?.[DATA_KEY] === true;
-/** @param {DataAPI} data The data collections, lowest GUID first: two devices can each have made one. */
-const dataCollections = async (data) => (await data.getAllCollections()).filter(isDataCollection).sort((a, b) => cmp(a.getGuid(), b.getGuid()));
+/** @param {PluginCollectionAPI} c A data collection by what it holds: a role claim that names another collection. */
+async function holdsClaim(c) {
+  for (const rec of await c.getAllRecords()) {
+    if (!rec.getName().startsWith("Vikunja sync: ")) continue; // the names the role records are made with
+    const of = claimOf(await rec.getLineItems(false))?.collectionGuid;
+    if (of !== undefined && of !== c.getGuid()) return true;
+  }
+  return false;
+}
+/** @param {DataAPI} data The data collections, lowest GUID first: two devices can each have made one. Where none is marked,
+ * one that synced before its marker is known by its records, so no second one is made (thymer-todo-ctv). */
+async function dataCollections(data) {
+  const all = await data.getAllCollections();
+  let found = all.filter(isDataCollection);
+  if (!found.length) for (const c of all) if (await holdsClaim(c)) found.push(c);
+  return found.sort((a, b) => cmp(a.getGuid(), b.getGuid()));
+}
 /** The data collection, made on first use: hidden from the sidebar and the command palette. @param {DataAPI} data @param {string} op */
 async function dataCollection(data, op) {
   const [found] = await dataCollections(data);

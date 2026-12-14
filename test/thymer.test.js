@@ -2226,6 +2226,17 @@ describe("Thymer adapter: plugin data stays out of the user's collection (thymer
     assert.deepEqual([w.state, w.conflicts, w.tombstones].map((r) => w.t.colOf(r)), Array(3).fill(marked[0]?.guid));
   });
 
+  it("thymer-todo-ctv: a data collection seen before its marker is known by its role claims", async () => {
+    const w = await world();
+    const [data] = w.t.dataCollections();
+    Object.assign(/** @type {any} */ (data), { name: "New collection", conf: { custom: {} } });
+    const second = createTaskStore(/** @type {any} */ (w.t.sdk)); // another device
+    w.t.reset();
+    assert.deepEqual((await second.roles(w.pair)).target, [w.state]);
+    await second.ensureRecords(w.pair, { activate: true });
+    assert.deepEqual(w.t.calls.filter((c) => c.op === "createCollection" || c.op === "createRecord"), []);
+  });
+
   it("a claim belongs to the collection it names: two pairs on one project do not share records", async () => {
     const w = await world();
     const other = { ...w.pair, id: "q", collectionGuid: "C2" };
