@@ -908,6 +908,10 @@ A refused configuration save shows "Thymer did not save the configuration."
     also returns the stored server address; if it moved, the run halts as
     `server` (see [Server address change](#server-address-change)).
 
+    A renewal also finds its own expired lease lost: another device may hold it
+    and not have written so here yet. A file line that comes from Vikunja
+    checks again after its upload to Thymer and before the line.
+
     A run that finds another instance's valid lease stops with "lease held". A
     lease more than 4 minutes in the future counts as expired, which bounds
     clock skew. A dry run never writes the lease.

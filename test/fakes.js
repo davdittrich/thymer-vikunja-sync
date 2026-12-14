@@ -207,8 +207,9 @@ export function fakeStore() {
       const f = fileAt(guid)?.file;
       return f ? { name: f.name, mime: f.mime, data: f.data.slice(0), blob: f.blob } : null;
     },
-    async addFile(pair, taskGuid, f) {
-      const mode = await hooks.enter("addFile", true);
+    async addFile(pair, taskGuid, f, held) {
+      const mode = await hooks.enter("addFile", true); // a barrier here is the upload
+      if (held && !(await held())) return "stale";
       const l = lines.get(taskGuid);
       if (!l || !l.isTask || !inScope(l, pair)) return "stale";
       const blob = nextGuid("b");

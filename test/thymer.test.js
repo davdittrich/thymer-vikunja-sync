@@ -3249,6 +3249,15 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     assert.equal((await cur(s.w, s.main)).description, "note"); // no file line is description text
   });
 
+  it("thymer-todo-awh: addFile asks after the upload whether the lease is still held, and makes no line when not", async () => {
+    const s = await setup();
+    const before = s.w.t.kids(s.w.target, s.main);
+    s.w.t.reset();
+    const data = new TextEncoder().encode("hello").buffer;
+    assert.equal(await s.w.store.addFile(s.w.pair, s.main, { id: 9, name: "n.txt", mime: "text/plain", data }, async () => false), "stale");
+    assert.deepEqual([s.w.t.calls.map((c) => c.op), s.w.t.kids(s.w.target, s.main)], [["uploadBlob"], before]);
+  });
+
   it("a file line that cannot take its blob or its stamp does not stay", async () => {
     const s = await setup();
     const before = s.w.t.kids(s.w.target, s.main);

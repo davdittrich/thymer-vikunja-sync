@@ -1406,10 +1406,11 @@ export function createTaskStore(sdk) {
       return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes, blob: blob.guid } : null;
     },
 
-    async addFile(pair, taskGuid, file) {
+    async addFile(pair, taskGuid, file, held) {
       // the upload first: no line stands without its file
       const blob = await data.uploadBlob(new File([file.data], file.name, { type: file.mime }));
       if (!blob) throw storeError("addFile", `"${file.name}" was not uploaded`);
+      if (held && !(await held())) return "stale"; // the upload outlasted the lease: another device may add the line (thymer-todo-awh)
       const task = await lineOf(data, taskGuid);
       if (!task || task.getTaskStatus() === null) return "stale";
       const rec = task.getRecord();

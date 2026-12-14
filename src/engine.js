@@ -80,7 +80,7 @@
  *   setServer(pair: Pair, url: string | null): Promise<void>,
  *   forgetLinks(pair: Pair): Promise<void>,
  *   readFile(guid: string): Promise<(FileData & { blob: string }) | null>,
- *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }): Promise<"done" | "stale">,
+ *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }, held?: () => Promise<boolean>): Promise<"done" | "stale">,
  *   stampFile(pair: Pair, guid: string, id: number, blob: string): Promise<"done" | "stale">,
  *   removeFile(pair: Pair, guid: string, id: number): Promise<"done" | "stale">,
  *   setKnown(taskGuid: string, known: Known): Promise<void>,
@@ -89,7 +89,8 @@
  *   (an addition, bj6.241) and `park` (bj6.280): a line moved out of the collection or into a log record is not
  *   deleted or parked, and "stale" says nothing was written. `dropLog` takes the IDs of one kind (bj6.290): one read
  *   of the log record per call. `stampFile` stamps a line only while it still holds the file `blob`; `removeFile`
- *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9).
+ *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9). `addFile` asks `held` after its
+ *   upload, which can outlast the lease, and before the line: false answers "stale" with no line (thymer-todo-awh).
  *   `server`, `setServer` and `forgetLinks` are additions (bj6.196): the server address the links belong to, null
  *   when none is stored or no target exists; `forgetLinks` clears the sync meta of every line of the pair, gives every
  *   tombstone Vikunja id 0 (a restore makes a fresh task), drops the conflict entries, and stores FORGETTING as the
@@ -394,7 +395,8 @@ function mergeFields(Lv, Rv, B) {
  *   skipped: number, doubleClaims: string[], liveL: LocalTask[], liveR: RemoteTask[],
  *   parkedL: LocalTask[], parkedR: RemoteTask[], goneKnown: string[],
  *   localByGuid: Map<string, LocalTask>, remoteById: Map<number, RemoteTask> }} Join
- * @typedef {{ stage: number, depth?: number, writes: PlannedWrite[], run: () => Promise<void> }} Step
+ * @typedef {{ stage: number, depth?: number, writes: PlannedWrite[], run: (renew: () => Promise<void>) => Promise<void> }} Step
+ *   `renew` is the lease check that runs between steps, for a step with a slow store write inside (thymer-todo-awh).
  *   `depth` orders the steps of one stage, parents first (bj6.287).
  */
 
@@ -1399,9 +1401,19 @@ async function run(pair, deps, opts, rep) {
     steps.push({
       stage: 90,
       writes,
-      async run() {
+      async run(renew) {
         const { guid, vid } = at();
         if (guid === undefined || vid === undefined) return; // no task or no line this run
+        /** @type {unknown} */ let lost = null;
+        const held = async () => {
+          try {
+            await renew();
+            return true;
+          } catch (e) {
+            lost = e; // the store turns a throw into a StoreError: the step rethrows it after the call
+            return false;
+          }
+        };
         const next = new Set(p.keep);
         /** A line holds attachment `id` now. @param {number} id */
         const saw = (id) => {
@@ -1434,11 +1446,15 @@ async function run(pair, deps, opts, rep) {
         for (const a of p.add) {
           const data = await transfer(() => remote.download(vid, a.id));
           if (data === SKIPPED) continue;
-          if (data.byteLength > MAX_FILE_BYTES) tooBig(a.name);
-          else if (done(await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }))) {
-            saw(a.id);
-            counts.attached++;
+          if (data.byteLength > MAX_FILE_BYTES) {
+            tooBig(a.name);
+            continue;
           }
+          const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held);
+          if (lost) throw lost;
+          if (!done(res)) continue;
+          saw(a.id);
+          counts.attached++;
         }
         for (const a of p.detach) {
           const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
@@ -1538,7 +1554,8 @@ export async function takeLease(pair, deps) {
  */
 export async function renewLease(pair, deps) {
   const mine = await deps.store.lease(pair);
-  if (mine?.instance !== deps.instance) return null;
+  // an expired lease is no longer this instance's: another device may hold it already and not have written so here yet (thymer-todo-awh)
+  if (mine?.instance !== deps.instance || mine.until <= deps.now()) return null;
   await deps.store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
   return mine;
 }
@@ -1625,7 +1642,7 @@ async function execute(pair, deps, opts, rep, steps, setup, finish) {
       }
       for (const s of steps) {
         await renew();
-        await s.run();
+        await s.run(renew);
       }
       // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no
       // lease, skips it (bj6.135), and each chunk renews a due lease (bj6.194, bj6.290).

@@ -1180,9 +1180,19 @@ var plugins = (() => {
       steps.push({
         stage: 90,
         writes,
-        async run() {
+        async run(renew) {
           const { guid, vid } = at();
           if (guid === void 0 || vid === void 0) return;
+          let lost = null;
+          const held2 = /* @__PURE__ */ __name(async () => {
+            try {
+              await renew();
+              return true;
+            } catch (e) {
+              lost = e;
+              return false;
+            }
+          }, "held");
           const next = new Set(p.keep);
           const saw = /* @__PURE__ */ __name((id) => {
             next.add(id);
@@ -1219,11 +1229,15 @@ var plugins = (() => {
           for (const a of p.add) {
             const data = await transfer(() => remote.download(vid, a.id));
             if (data === SKIPPED) continue;
-            if (data.byteLength > MAX_FILE_BYTES) tooBig(a.name);
-            else if (done(await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }))) {
-              saw(a.id);
-              counts.attached++;
+            if (data.byteLength > MAX_FILE_BYTES) {
+              tooBig(a.name);
+              continue;
             }
+            const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held2);
+            if (lost) throw lost;
+            if (!done(res)) continue;
+            saw(a.id);
+            counts.attached++;
           }
           for (const a of p.detach) {
             const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
@@ -1310,7 +1324,7 @@ var plugins = (() => {
   __name(takeLease, "takeLease");
   async function renewLease(pair, deps) {
     const mine = await deps.store.lease(pair);
-    if (mine?.instance !== deps.instance) return null;
+    if (mine?.instance !== deps.instance || mine.until <= deps.now()) return null;
     await deps.store.setLease(pair, { instance: deps.instance, until: deps.now() + LEASE_MS });
     return mine;
   }
@@ -1378,7 +1392,7 @@ var plugins = (() => {
         }
         for (const s of steps) {
           await renew();
-          await s.run();
+          await s.run(renew);
         }
         if (opts.kind === "full" && held) {
           const trim = /* @__PURE__ */ __name(async (kind, rows) => {
@@ -2727,9 +2741,10 @@ ${logRole(kind)}`;
           const bytes = blob ? await blob.download() : null;
           return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes, blob: blob.guid } : null;
         },
-        async addFile(pair, taskGuid, file) {
+        async addFile(pair, taskGuid, file, held) {
           const blob = await data.uploadBlob(new File([file.data], file.name, { type: file.mime }));
           if (!blob) throw storeError("addFile", `"${file.name}" was not uploaded`);
+          if (held && !await held()) return "stale";
           const task = await lineOf(data, taskGuid);
           if (!task || task.getTaskStatus() === null) return "stale";
           const rec = task.getRecord();

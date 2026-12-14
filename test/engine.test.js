@@ -3292,6 +3292,21 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep(names(w, a.id), []);
   });
 
+  for (const other of [true, false]) {
+    it(`thymer-todo-awh: a Thymer upload that outlasts the lease makes no line${other ? ", with another device holding it" : ""}`, async () => {
+      const w = await world();
+      const a = link(w);
+      w.remote.addAttachment(a.id, "v.txt", "v");
+      const gate = w.store.barrier("addFile"); // the upload: the file line comes after it
+      const done = run(w);
+      await gate.reached(1);
+      w.box.t += 200_000; // longer than the lease
+      if (other) await w.store.setLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+      gate.resolve();
+      deep([(await done).halted, w.store.fileLines(a.guid)], ["lease", []]);
+    });
+  }
+
   it("thymer-todo-bm8: a file of the same name and size but other content is no claim: both files reach both sides", async () => {
     const w = await world({ pair: { deleteMode: "delete" } });
     const a = link(w);
