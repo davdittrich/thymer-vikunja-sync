@@ -135,8 +135,9 @@ const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 /**
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
  *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean,
- *   files?: Array<{ guid: string, name: string, size: number, mime: string, data: ArrayBuffer, id: number | null }>,
- *   known?: { vid: number, ids: number[] } }} Line `files`: the "file" lines under it, `id` their stamp
+ *   files?: Array<{ guid: string, name: string, size: number, mime: string, data: ArrayBuffer, id: number | null, blob: string, stamped?: string }>,
+ *   known?: { vid: number, ids: number[] } }} Line `files`: the "file" lines under it, `id` their stamp, `blob` the
+ *   file's own ID and `stamped` the one the stamp was made from: a stamp of another file is none (thymer-todo-ce9)
  * @typedef {{ guid: string, collectionGuid: string, claim?: string, role: string | null, title: string,
  *   lease: { instance: string, until: number } | null, server?: string | null,
  *   entries: Array<{ id: string, kind: string, entry: any, picked: any, incomplete?: true }>, rebuild?: boolean }} Rec
@@ -197,29 +198,31 @@ export function fakeStore() {
           guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: seen(l), // the normal form, as the adapter reads it (bj6.283)
           meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
           ...restoresOf(l.meta),
-          ...(l.files?.length ? { files: l.files.map(({ guid, name, size, id }) => ({ guid, name, size, id })) } : {}),
+          ...(l.files?.length ? { files: l.files.map(({ guid, name, size, id, blob, stamped }) => ({ guid, name, size, id: stamped === blob ? id : null, blob })) } : {}),
           ...(l.known ? { known: /** @type {{ vid: number, ids: number[] }} */ (clone(l.known)) } : {}),
         }));
     },
     async readFile(guid) {
       await hooks.enter("readFile", false);
       const f = fileAt(guid)?.file;
-      return f ? { name: f.name, mime: f.mime, data: f.data.slice(0) } : null;
+      return f ? { name: f.name, mime: f.mime, data: f.data.slice(0), blob: f.blob } : null;
     },
     async addFile(pair, taskGuid, f) {
       const mode = await hooks.enter("addFile", true);
       const l = lines.get(taskGuid);
       if (!l || !l.isTask || !inScope(l, pair)) return "stale";
-      (l.files ??= []).push({ guid: nextGuid("f"), name: f.name, size: f.data.byteLength, mime: f.mime, data: f.data.slice(0), id: f.id });
+      const blob = nextGuid("b");
+      (l.files ??= []).push({ guid: nextGuid("f"), name: f.name, size: f.data.byteLength, mime: f.mime, data: f.data.slice(0), id: f.id, blob, stamped: blob });
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
       return "done";
     },
-    async stampFile(pair, guid, id) {
+    async stampFile(pair, guid, id, blob) {
       const mode = await hooks.enter("stampFile", true);
       const at = fileAt(guid);
-      if (!at || !inScope(at.line, pair)) return "stale";
+      if (!at || !inScope(at.line, pair) || at.file.blob !== blob) return "stale";
       at.file.id = id;
+      at.file.stamped = blob;
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
       return "done";
@@ -228,7 +231,7 @@ export function fakeStore() {
       const mode = await hooks.enter("removeFile", true);
       const at = fileAt(guid);
       if (!at) return "done";
-      if (!inScope(at.line, pair) || at.file.id !== id) return "stale";
+      if (!inScope(at.line, pair) || at.file.id !== id || at.file.stamped !== at.file.blob) return "stale";
       at.line.files = at.line.files?.filter((x) => x !== at.file);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
@@ -463,7 +466,7 @@ export function fakeStore() {
       const l = /** @type {Line} */ (lines.get(taskGuid));
       const data = new TextEncoder().encode(text).buffer;
       const guid = nextGuid("f");
-      (l.files ??= []).push({ guid, name, size: o.size ?? data.byteLength, mime: "text/plain", data, id: null });
+      (l.files ??= []).push({ guid, name, size: o.size ?? data.byteLength, mime: "text/plain", data, id: null, blob: nextGuid("b") });
       return guid;
     },
     /** @param {string} taskGuid The task's file lines as [name, stamp]. */

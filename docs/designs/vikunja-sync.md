@@ -616,9 +616,11 @@ row carries `attachments`, so no run lists them per task.
 *   Only a row that was read in this run says an attachment is gone. A row built
     from the stored base carries none, and the run skips that task's files. A
     task with a file line outside its known set is read once.
-*   A file line holds its stamp, the attachment's ID. The task line holds the
-    known set `{vid, ids}` in a key of its own. A set for another `vid` counts
-    as empty.
+*   A file line holds its stamp: the attachment's ID and the ID of the Thymer
+    file it was made from. A line that holds another file now has no stamp, so
+    the new file is uploaded, and a delete takes only the file the stamp names.
+    The task line holds the known set `{vid, ids}` in a key of its own. A set
+    for another `vid` counts as empty.
 *   A stamp counts only if its ID is known or among the task's attachments. Any
     other line is new, so a moved, copied or restored line is uploaded.
 *   One pass per task: claim new lines by name and size, upload the rest, add

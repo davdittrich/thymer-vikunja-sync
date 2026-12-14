@@ -208,8 +208,10 @@ export function storeContract(label, make) {
       const [f] = (await line())?.files ?? [];
       assert.ok(f);
       assert.deepEqual([f.name, f.size, f.id], ["f.txt", 3, 7]);
-      assert.equal(new TextDecoder().decode((await store.readFile(f.guid))?.data), "abc");
-      assert.equal(await store.stampFile(pair, f.guid, 8), "done");
+      const read = await store.readFile(f.guid);
+      assert.deepEqual([new TextDecoder().decode(read?.data), read?.blob], ["abc", f.blob]);
+      assert.equal(await store.stampFile(pair, f.guid, 8, "another file"), "stale"); // thymer-todo-ce9
+      assert.equal(await store.stampFile(pair, f.guid, 8, /** @type {string} */ (f.blob)), "done");
       await store.setKnown(guid, { vid: 1, ids: [8] });
       assert.deepEqual((await line())?.known, { vid: 1, ids: [8] });
       assert.equal(await store.removeFile(pair, f.guid, 7), "stale");

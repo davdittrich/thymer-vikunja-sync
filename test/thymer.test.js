@@ -270,6 +270,10 @@ function fakeSdk() {
       /** @type {Raw} */ (lines.get(guid)).blob = blob(name, "text/plain", new TextEncoder().encode(text).buffer, o.size);
       return guid;
     },
+    /** The user puts another file on a file line (setBlob); its meta stays. @param {string} guid @param {string} name @param {string} text */
+    replaceBlob(guid, name, text) {
+      /** @type {Raw} */ (lines.get(guid)).blob = blob(name, "text/plain", new TextEncoder().encode(text).buffer);
+    },
     /** The user moves a line, with the lines below it, to the end of another record. @param {string} guid @param {string} rec */
     moveLine(guid, rec) {
       const raw = /** @type {Raw} */ (lines.get(guid));
@@ -3197,7 +3201,8 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
   it("list reads the file lines under each task, not image lines and none outside a task", async () => {
     const s = await setup();
     const main = await row(s.w, s.main);
-    assert.deepEqual(main.files, [{ guid: s.nested, name: "b.txt", size: 2, id: null }, { guid: s.file, name: "a.txt", size: 3, id: null }]); // the order of the note
+    const blob = (/** @type {string} */ g) => s.w.t.raw(g).blob.guid;
+    assert.deepEqual(main.files, [{ guid: s.nested, name: "b.txt", size: 2, id: null, blob: blob(s.nested) }, { guid: s.file, name: "a.txt", size: 3, id: null, blob: blob(s.file) }]); // the order of the note
     assert.deepEqual((await row(s.w, s.sub)).files.map((/** @type {any} */ f) => f.name), ["c.txt"]);
     assert.equal(main.known, undefined);
   });
@@ -3227,12 +3232,16 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
 
   it("removeFile takes only the line with that stamp, and never one with lines below it", async () => {
     const s = await setup();
-    await s.w.store.stampFile(s.w.pair, s.file, 4);
+    await s.w.store.stampFile(s.w.pair, s.file, 4, s.w.t.raw(s.file).blob.guid);
     assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 5), "stale");
     const child = s.w.t.addLine(s.w.target, { type: "text", parent: s.file });
     assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "stale");
     assert.equal(s.w.t.deletes.length, 0);
     s.w.t.moveLine(child, s.w.target);
+    const was = s.w.t.raw(s.file).blob;
+    s.w.t.replaceBlob(s.file, "a.txt", "aab"); // thymer-todo-ce9: another file is not the attachment's
+    assert.deepEqual([await s.w.store.removeFile(s.w.pair, s.file, 4), (await row(s.w, s.main)).files.find((/** @type {any} */ f) => f.guid === s.file).id], ["stale", null]);
+    s.w.t.raw(s.file).blob = was;
     assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "done");
     assert.equal(s.w.t.raw(s.file), undefined);
   });
@@ -3245,7 +3254,7 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
 
   it("forgetLinks forgets the stamps and the known ids", async () => {
     const s = await setup();
-    await s.w.store.stampFile(s.w.pair, s.file, 4);
+    await s.w.store.stampFile(s.w.pair, s.file, 4, s.w.t.raw(s.file).blob.guid);
     await s.w.store.setKnown(s.main, { vid: 3, ids: [4] });
     assert.deepEqual((await row(s.w, s.main)).known, { vid: 3, ids: [4] });
     await s.w.store.forgetLinks(s.w.pair);
@@ -3266,6 +3275,31 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     e.remote.resetCounters();
     await e.go();
     assert.deepEqual([s.w.t.calls, e.remote.writes], [[], 0]);
+  });
+
+  /** The setup synced under the engine in delete mode; `id` is the main task's. */
+  async function synced() {
+    const s = await setup();
+    s.w.pair.deleteMode = "delete";
+    const e = engine(s.w);
+    await e.go();
+    const id = /** @type {number} */ (JSON.parse(s.w.t.raw(s.main).props[META]).vikunjaId);
+    /** @param {string} name */
+    const att = (name) => /** @type {number} */ (e.remote.attachments(id).find((a) => a[1] === name)?.[0]);
+    /** @param {string} name */
+    const text = async (name) => new TextDecoder().decode(await e.remote.download(id, att(name)));
+    return { ...s, e, id, att, text };
+  }
+
+  it("thymer-todo-ce9: a file put on a synced line goes up; its line is never deleted with the attachment it replaced", async () => {
+    const s = await synced();
+    const old = s.att("a.txt");
+    s.w.t.replaceBlob(s.file, "a.txt", "new");
+    s.e.remote.removeAttachment(s.id, old);
+    const r = await s.e.go();
+    assert.deepEqual([r.halted, r.errors], [undefined, []]);
+    assert.equal(s.w.t.raw(s.file)?.blob.fileName, "a.txt", "the line with the new file stays");
+    assert.equal(await s.text("a.txt"), "new");
   });
 });
 

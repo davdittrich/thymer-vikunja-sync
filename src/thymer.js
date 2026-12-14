@@ -279,11 +279,19 @@ function knownOn(line) {
   return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger) } } : {};
 }
 
-/** A "file" line as the engine judges it; without a blob it keeps its stamp, so it is never read as deleted. @param {PluginLineItem} line */
+/** A file line's stamp: the attachment and the blob it was made from. @param {PluginLineItem} line @returns {{ id: number, blob: string } | null} */
+function stampOf(line) {
+  const s = json(line.props?.[ATTACHMENT_KEY]);
+  return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
+}
+
+/** A "file" line as the engine judges it. A stamp of another blob is none: the file was replaced since (thymer-todo-ce9).
+ * Without a blob the line keeps its stamp, so it is never read as deleted. @param {PluginLineItem} line */
 async function fileOf(line) {
   const blob = await line.getBlob().catch(() => null);
-  const id = json(line.props?.[ATTACHMENT_KEY]);
-  return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id: Number.isInteger(id) ? id : null };
+  const s = stampOf(line);
+  const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
+  return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null };
 }
 
 // ---------------------------------------------------------------- writing segments
@@ -1383,7 +1391,7 @@ export function createTaskStore(sdk) {
     async readFile(guid) {
       const blob = await (await fresh("readFile", guid)).getBlob();
       const bytes = blob ? await blob.download() : null;
-      return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes } : null;
+      return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes, blob: blob.guid } : null;
     },
 
     async addFile(pair, taskGuid, file) {
@@ -1407,7 +1415,7 @@ export function createTaskStore(sdk) {
       try {
         // the stamp last: a stamped line with no file would read as a file that was here
         ok("addFile", [await made.setBlob(blob)]);
-        ok("addFile", [await made.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(file.id))]);
+        ok("addFile", [await made.setMetaProperty(ATTACHMENT_KEY, JSON.stringify({ id: file.id, blob: blob.guid }))]);
       } catch (e) {
         await made.delete();
         throw e;
@@ -1415,10 +1423,12 @@ export function createTaskStore(sdk) {
       return "done";
     },
 
-    async stampFile(pair, guid, id) {
+    async stampFile(pair, guid, id, blob) {
       const line = await lineOf(data, guid);
       if (!line || line.type !== "file" || (await outside(pair, line.getRecord().guid))) return "stale";
-      ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(id))]);
+      // another file on the line since it was read: that one is not the attachment's
+      if ((await line.getBlob())?.guid !== blob) return "stale";
+      ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify({ id, blob }))]);
       return "done";
     },
 
@@ -1426,7 +1436,8 @@ export function createTaskStore(sdk) {
       const line = await lineOf(data, guid);
       if (!line) return "done";
       const rec = line.getRecord();
-      if (line.type !== "file" || json(line.props?.[ATTACHMENT_KEY]) !== id || (await outside(pair, rec.guid))) return "stale";
+      // only the file the stamp names: a replaced one was never uploaded (thymer-todo-ce9)
+      if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || (await outside(pair, rec.guid))) return "stale";
       // delete() is refused for a line with children, and must never be tried
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
       tails.clear();

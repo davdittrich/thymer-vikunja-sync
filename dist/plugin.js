@@ -1162,7 +1162,13 @@ var plugins = (() => {
             if (res === "stale") counts.stale++;
             return res === "done";
           }, "done");
-          for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id))) next.add(c.id);
+          for (const c of p.claim) if (done(await store.stampFile(
+            pair,
+            c.file.guid,
+            c.id,
+            /** @type {string} */
+            c.file.blob
+          ))) next.add(c.id);
           for (const f of p.upload) {
             const data = refused ? null : await store.readFile(f.guid);
             if (!data) continue;
@@ -1177,7 +1183,7 @@ var plugins = (() => {
               continue;
             }
             counts.attached++;
-            if (done(await store.stampFile(pair, f.guid, id))) next.add(id);
+            if (done(await store.stampFile(pair, f.guid, id, data.blob))) next.add(id);
           }
           for (const a of p.add) {
             const data = await transfer(() => remote.download(vid, a.id));
@@ -1644,10 +1650,16 @@ var plugins = (() => {
     return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger) } } : {};
   }
   __name(knownOn, "knownOn");
+  function stampOf(line) {
+    const s = json(line.props?.[ATTACHMENT_KEY]);
+    return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
+  }
+  __name(stampOf, "stampOf");
   async function fileOf(line) {
     const blob = await line.getBlob().catch(() => null);
-    const id = json(line.props?.[ATTACHMENT_KEY]);
-    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id: Number.isInteger(id) ? id : null };
+    const s = stampOf(line);
+    const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
+    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null };
   }
   __name(fileOf, "fileOf");
   var tx = /* @__PURE__ */ __name((text) => ({ type: "text", text }), "tx");
@@ -2671,7 +2683,7 @@ ${logRole(kind)}`;
         async readFile(guid) {
           const blob = await (await fresh("readFile", guid)).getBlob();
           const bytes = blob ? await blob.download() : null;
-          return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes } : null;
+          return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes, blob: blob.guid } : null;
         },
         async addFile(pair, taskGuid, file) {
           const blob = await data.uploadBlob(new File([file.data], file.name, { type: file.mime }));
@@ -2694,24 +2706,25 @@ ${logRole(kind)}`;
           );
           try {
             ok("addFile", [await made.setBlob(blob)]);
-            ok("addFile", [await made.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(file.id))]);
+            ok("addFile", [await made.setMetaProperty(ATTACHMENT_KEY, JSON.stringify({ id: file.id, blob: blob.guid }))]);
           } catch (e) {
             await made.delete();
             throw e;
           }
           return "done";
         },
-        async stampFile(pair, guid, id) {
+        async stampFile(pair, guid, id, blob) {
           const line = await lineOf(data, guid);
           if (!line || line.type !== "file" || await outside(pair, line.getRecord().guid)) return "stale";
-          ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(id))]);
+          if ((await line.getBlob())?.guid !== blob) return "stale";
+          ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify({ id, blob }))]);
           return "done";
         },
         async removeFile(pair, guid, id) {
           const line = await lineOf(data, guid);
           if (!line) return "done";
           const rec = line.getRecord();
-          if (line.type !== "file" || json(line.props?.[ATTACHMENT_KEY]) !== id || await outside(pair, rec.guid)) return "stale";
+          if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || await outside(pair, rec.guid)) return "stale";
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
           tails.clear();
           ok("removeFile", [await line.delete()]);

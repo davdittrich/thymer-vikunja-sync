@@ -17,8 +17,9 @@
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
  *   meta: Meta | null, reserved: ReservedKind[], restores?: string, files?: LocalFile[], known?: Known }} LocalTask
  *   `restores` is the RestoreMark's tombstone row, an addition.
- * @typedef {{ guid: string, name: string | null, size: number, id: number | null }} LocalFile A "file" line under a
- *   task. `id` is its stamp: the attachment it holds. `name` is null where Thymer gives no file.
+ * @typedef {{ guid: string, name: string | null, size: number, id: number | null, blob: string | null }} LocalFile A
+ *   "file" line under a task. `id` is its stamp: the attachment it holds, null where the line holds another file since
+ *   (thymer-todo-ce9). `name` and `blob` (the file's own ID in Thymer) are null where Thymer gives no file.
  * @typedef {{ vid: number, ids: number[] }} Known The attachments of Vikunja task `vid` that had a line: one of them
  *   with no line was deleted in Thymer.
  * @typedef {{ id: number, name: string, mime: string, size: number }} Attachment
@@ -75,16 +76,17 @@
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
  *   forgetLinks(pair: Pair): Promise<void>,
- *   readFile(guid: string): Promise<FileData | null>,
+ *   readFile(guid: string): Promise<(FileData & { blob: string }) | null>,
  *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }): Promise<"done" | "stale">,
- *   stampFile(pair: Pair, guid: string, id: number): Promise<"done" | "stale">,
+ *   stampFile(pair: Pair, guid: string, id: number, blob: string): Promise<"done" | "stale">,
  *   removeFile(pair: Pair, guid: string, id: number): Promise<"done" | "stale">,
  *   setKnown(taskGuid: string, known: Known): Promise<void>,
  * }} TaskStore
  *   `update` takes the pair so a move into another collection's record reads as stale (bj6.111); so do `remove`
  *   (an addition, bj6.241) and `park` (bj6.280): a line moved out of the collection or into a log record is not
  *   deleted or parked, and "stale" says nothing was written. `dropLog` takes the IDs of one kind (bj6.290): one read
- *   of the log record per call.
+ *   of the log record per call. `stampFile` stamps a line only while it still holds the file `blob`; `removeFile`
+ *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9).
  *   `server`, `setServer` and `forgetLinks` are additions (bj6.196): the server address the links belong to, null
  *   when none is stored or no target exists; `forgetLinks` clears the sync meta of every line of the pair, gives every
  *   tombstone Vikunja id 0 (a restore makes a fresh task), drops the conflict entries, and stores FORGETTING as the
@@ -1373,7 +1375,7 @@ async function run(pair, deps, opts, rep) {
           if (res === "stale") counts.stale++;
           return res === "done";
         };
-        for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id))) next.add(c.id);
+        for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id, /** @type {string} */ (c.file.blob)))) next.add(c.id);
         for (const f of p.upload) {
           const data = refused ? null : await store.readFile(f.guid);
           if (!data) continue;
@@ -1388,7 +1390,7 @@ async function run(pair, deps, opts, rep) {
             continue;
           }
           counts.attached++;
-          if (done(await store.stampFile(pair, f.guid, id))) next.add(id);
+          if (done(await store.stampFile(pair, f.guid, id, data.blob))) next.add(id);
         }
         for (const a of p.add) {
           const data = await transfer(() => remote.download(vid, a.id));
