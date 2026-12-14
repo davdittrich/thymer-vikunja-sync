@@ -858,8 +858,9 @@ export function createTaskStore(sdk) {
     members.set(pair.collectionGuid, m);
     return m.has(recGuid);
   }
-  /** The one scope rule for a task write: a log record, or a record outside the pair's collection. @param {Pair | undefined} pair @param {string} recGuid */
-  const outside = async (pair, recGuid) => logs.has(recGuid) || (!!pair && !(await inCollection(pair, recGuid)));
+  /** The one scope rule for a task write: a log record, or a record outside the pair's collection. A deletion passes
+   * `fresh`: it never trusts this run's cached members (thymer-todo-k6u). @param {Pair | undefined} pair @param {string} recGuid @param {boolean} [fresh] */
+  const outside = async (pair, recGuid, fresh = false) => logs.has(recGuid) || (!!pair && !(await inCollection(pair, recGuid, fresh)));
 
   /** The record and last top-level line of each log role `log` appended to this run, so N appends cost one read (bj6.216). Only `log` reads it; `readLog` and `dropLog` read fresh, and `list` and every log deletion drop it. @type {Map<string, { rec: PluginRecord, last: PluginLineItem | null }>} */
   const logTails = new Map();
@@ -1437,7 +1438,7 @@ export function createTaskStore(sdk) {
       if (!line) return "done";
       const rec = line.getRecord();
       // only the file the stamp names: a replaced one was never uploaded (thymer-todo-ce9)
-      if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || (await outside(pair, rec.guid))) return "stale";
+      if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || (await outside(pair, rec.guid, true))) return "stale";
       // delete() is refused for a line with children, and must never be tried
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
       tails.clear();

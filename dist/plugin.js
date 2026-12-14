@@ -2165,7 +2165,7 @@ var plugins = (() => {
       return m.has(recGuid);
     }
     __name(inCollection, "inCollection");
-    const outside = /* @__PURE__ */ __name(async (pair, recGuid) => logs.has(recGuid) || !!pair && !await inCollection(pair, recGuid), "outside");
+    const outside = /* @__PURE__ */ __name(async (pair, recGuid, fresh2 = false) => logs.has(recGuid) || !!pair && !await inCollection(pair, recGuid, fresh2), "outside");
     const logTails = /* @__PURE__ */ new Map();
     const logRole = /* @__PURE__ */ __name((kind) => kind === "tombstone" ? "tombstones" : "conflicts", "logRole");
     async function logHolder(pair, kind) {
@@ -2726,7 +2726,7 @@ ${logRole(kind)}`;
           const line = await lineOf(data, guid);
           if (!line) return "done";
           const rec = line.getRecord();
-          if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || await outside(pair, rec.guid)) return "stale";
+          if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || await outside(pair, rec.guid, true)) return "stale";
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
           tails.clear();
           ok("removeFile", [await line.delete()]);

@@ -3246,6 +3246,15 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     assert.equal(s.w.t.raw(s.file), undefined);
   });
 
+  it("thymer-todo-k6u: removeFile never trusts the run's cached members: a note moved out of the collection keeps its file", async () => {
+    const s = await setup();
+    const blob = s.w.t.raw(s.file).blob.guid;
+    assert.equal(await s.w.store.stampFile(s.w.pair, s.file, 4, blob), "done"); // reads the members
+    s.w.t.moveRecord(s.w.target, "C2");
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "stale");
+    assert.equal(s.w.t.raw(s.file)?.blob.guid, blob);
+  });
+
   it("rule 8: remove takes the file lines with the task, as it takes the notes", async () => {
     const s = await setup();
     await s.w.store.remove(s.main, s.w.pair);
