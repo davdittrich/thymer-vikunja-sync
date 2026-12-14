@@ -171,7 +171,7 @@ const LEASE_CONFIRM_MS = 2_000;
 const LEASE_FUTURE_CAP_MS = 240_000;
 export const ORPHAN_GRACE_MS = 10 * 60_000;
 /** How long after `migrate` moved task lines a line found gone waits ORPHAN_GRACE_MS first (thymer-todo-d9e). */
-export const MIGRATE_SETTLE_MS = 24 * 3600_000;
+const MIGRATE_SETTLE_MS = 24 * 3600_000;
 export const TIMEOUT_MS = 20_000;
 export const RETRY_MAX_MS = [1_000, 4_000, 16_000];
 export const RETRY_AFTER_CAP_MS = 60_000;
