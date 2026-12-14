@@ -335,7 +335,11 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       for (let n = 0; ; n++) {
         if (hook) await hook(); // the engine's lease check (bj6.150): its throw ends the request unsent
         const r = await once(method, path, o);
-        if (r.ok) return r;
+        if (r.ok) {
+          // and once after the answer: the Thymer write that follows may not run on a lease the request outlasted (thymer-todo-hlx)
+          if (hook) await hook();
+          return r;
+        }
         const e = r.err;
         // A DELETE whose target is gone is done: a retry after a lost answer must not fail the step (bj6.149).
         if (method === "DELETE" && e.class === "missing") return { ok: /** @type {const} */ (true), body: null, headers: new Headers() };

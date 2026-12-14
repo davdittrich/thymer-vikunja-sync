@@ -127,7 +127,8 @@
  *   answer "stale" with no write for a task in another project (thymer-todo-x56); `download` with a `projectId` too,
  *   reading no file (thymer-todo-7y1).
  *   `onRequest` is an addition: the hook runs before every request attempt, so the engine can renew its lease or stop
- *   the run inside a slow step (bj6.150); its throw ends the request unsent. `null` removes it.
+ *   the run inside a slow step (bj6.150); its throw ends the request unsent. It runs once more after the answer, whose
+ *   Thymer write must not outlast the lease either; that throw drops the answer (thymer-todo-hlx). `null` removes it.
  *   `projectId` of `update`, `park` and `remove` (an addition, bj6.201, bj6.239): a task in another project is not the
  *   pair's; update, park and remove return "stale" with no write (bj6.281). With `projectId`, park and remove answer
  *   "done" for a task that is gone: nothing is left to park or delete (bj6.256, bj6.323).
@@ -1530,11 +1531,14 @@ async function run(pair, deps, opts, rep) {
         }
         /** @type {Set<number | null>} */ const left = new Set();
         for (const f of p.drop) {
+          await renew(); // the call before may have outlasted the lease (thymer-todo-hlx)
           if (done(await store.removeFile(pair, f.guid, /** @type {number} */ (f.id), guid))) counts.detached++;
           else left.add(f.id);
         }
         for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));
-        if (!same(sorted(stored), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
+        if (same(sorted(stored), sorted(next))) return;
+        await renew();
+        await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
       },
     });
   };

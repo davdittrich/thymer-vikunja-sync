@@ -728,6 +728,14 @@ export function fakeRemote(opts = {}) {
       hooks.before = fn;
     },
   });
+  // As the adapter: the hook runs once more after each answer (thymer-todo-hlx).
+  for (const [k, f] of Object.entries(api)) {
+    if (k !== "onRequest") /** @type {any} */ (api)[k] = async (/** @type {any[]} */ ...a) => {
+      const r = await /** @type {any} */ (f)(...a);
+      if (hooks.before) await hooks.before();
+      return r;
+    };
+  }
 
   return extend(api, {
     hooks,

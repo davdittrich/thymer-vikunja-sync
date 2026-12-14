@@ -3465,6 +3465,55 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep([names(w, a.id), stamps(w, a.guid)], [["t.txt"], [w.remote.attachments(a.id)[0]?.[0]]]);
   });
 
+  it("thymer-todo-hlx: a Thymer upload that outlasts the lease stores no known set after it", async () => {
+    const w = await world();
+    const a = link(w);
+    await run(w);
+    w.remote.addAttachment(a.id, "v.txt", "v");
+    const [landed, wake] = [signal(), signal()];
+    const store = Object.create(w.store, { addFile: { value: async (/** @type {any[]} */ ...v) => { const r = await w.store.addFile(...(/** @type {[any, any, any, any]} */ (v))); landed.fire(); await wake.p; return r; } } });
+    const done = run(w, {}, w.pair, { ...w.deps, store });
+    await landed.p;
+    w.box.t += 200_000; // longer than the lease
+    await w.store.setLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+    wake.fire();
+    deep([(await done).halted, w.store.line(a.guid)?.known], ["lease", undefined]);
+  });
+
+  it("thymer-todo-hlx: a Vikunja update whose answer outlasts the lease writes no link after it", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    await run(w);
+    const meta = w.store.line(a.guid)?.meta;
+    w.store.edit(a.guid, { title: "B" });
+    w.remote.afterWrite = () => {
+      w.remote.afterWrite = null;
+      w.box.t += 200_000; // the answer comes after the lease ran out, and another device took it
+      void w.store.setLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+    };
+    const r = await run(w);
+    deep([r.halted, w.remote.row(a.id)?.task.title, w.store.line(a.guid)?.meta], ["lease", "B", meta]);
+  });
+
+  it("thymer-todo-hlx: a Vikunja call that outlasts the lease deletes no file line and stores no known set after it", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    const x = w.remote.addAttachment(a.id, "x.txt", "x");
+    w.remote.addAttachment(a.id, "y.txt", "y");
+    await run(w);
+    const known = w.store.line(a.guid)?.known;
+    w.remote.removeAttachment(a.id, x); // its line goes
+    w.store.deleteFileLine(/** @type {string} */ (w.store.line(a.guid)?.files?.find((f) => f.name === "y.txt")?.guid)); // its attachment goes
+    const [landed, wake] = [signal(), signal()];
+    const remote = Object.create(w.remote, { detach: { value: async (/** @type {any[]} */ ...v) => { const r = await w.remote.detach(...(/** @type {[any, any, any]} */ (v))); landed.fire(); await wake.p; return r; } } });
+    const done = run(w, {}, w.pair, { ...w.deps, remote });
+    await landed.p;
+    w.box.t += 200_000; // longer than the lease
+    await w.store.setLease(w.pair, { instance: "B", until: w.box.t + 120_000 });
+    wake.fire();
+    deep([(await done).halted, w.store.fileLines(a.guid).map((f) => f[0]), w.store.line(a.guid)?.known], ["lease", ["x.txt"], known]);
+  });
+
   for (const n of [1, 2]) it(`thymer-todo-wie: a device that planned before another device's late upload landed claims that upload under the lease, for one of ${n} equal lines`, async () => {
     const w = await world();
     const a = link(w);

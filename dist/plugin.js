@@ -1297,6 +1297,7 @@ var plugins = (() => {
           }
           const left = /* @__PURE__ */ new Set();
           for (const f of p.drop) {
+            await renew();
             if (done(await store.removeFile(
               pair,
               f.guid,
@@ -1310,7 +1311,9 @@ var plugins = (() => {
             /** @type {number} */
             f.id
           );
-          if (!same(sorted(stored), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
+          if (same(sorted(stored), sorted(next))) return;
+          await renew();
+          await store.setKnown(guid, { vid, ids: sorted(next), at: deps.now() });
         }
       });
     }, "files");
@@ -3137,7 +3140,10 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         for (let n = 0; ; n++) {
           if (hook) await hook();
           const r = await once(method, path, o);
-          if (r.ok) return r;
+          if (r.ok) {
+            if (hook) await hook();
+            return r;
+          }
           const e = r.err;
           if (method === "DELETE" && e.class === "missing") return { ok: (
             /** @type {const} */

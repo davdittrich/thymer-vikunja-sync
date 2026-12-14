@@ -1440,7 +1440,9 @@ TaskRemote (src/vikunja.js; fake in test/fakes.js)
                                                       "done" for a task that is gone
   onRequest(hook | null)                              hook runs before every request
                                                       attempt; its throw stops the
-                                                      request unsent
+                                                      request unsent. It runs again
+                                                      after the answer; that throw
+                                                      drops the answer
   download(id, fileId, projectId?) → ArrayBuffer | null | "stale"
   attach(id, { name, mime, data }) → fileId | null   null: the server did not take it
   detach(id, fileId)

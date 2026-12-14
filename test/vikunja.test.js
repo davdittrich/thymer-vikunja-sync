@@ -481,24 +481,29 @@ describe("Vikunja adapter: transport", () => {
     eq(s.log.length, 2);
   });
 
-  it("bj6.150: the request hook runs before every attempt, retries included; its throw sends nothing; null removes it", async () => {
+  it("bj6.150: the request hook runs before every attempt, retries included, and after the answer; its throw sends nothing or drops the answer; null removes it", async () => {
     const s = fakeServer({ onRequest: (e, n) => (n === 1 ? new Response("{}", { status: 502 }) : undefined) });
     const id = s.seed(1, { title: "a" });
     const { remote } = make(s);
     let calls = 0;
     remote.onRequest(async () => void calls++);
     await remote.get(id);
-    eq(calls, 2);
+    eq(calls, 3); // and once after the answer (thymer-todo-hlx)
     eq(s.log.length, 2);
     const stop = new Error("lease lost");
+    remote.onRequest(async () => {
+      if (++calls === 5) throw stop; // the answer came after the lease was lost: it is not used
+    });
+    await assert.rejects(remote.get(id), (/** @type {unknown} */ e) => e === stop);
+    eq(s.log.length, 3);
     remote.onRequest(async () => {
       throw stop;
     });
     await assert.rejects(remote.get(id), (/** @type {unknown} */ e) => e === stop);
-    eq(s.log.length, 2);
+    eq(s.log.length, 3);
     remote.onRequest(null);
     await remote.get(id);
-    eq(s.log.length, 3);
+    eq(s.log.length, 4);
   });
 
   it("update and remove retry server errors", async () => {
