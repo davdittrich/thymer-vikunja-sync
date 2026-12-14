@@ -39,6 +39,8 @@
  *   of a deleted Thymer line needs the record the line lived in. `seen` ("vid:id"): the attachments this device saw a
  *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu). `oversize` ("v:vid:id", "t:blob"): the
  *   files found over MAX_FILE_BYTES only when moved, though their stated size is less; not read again (thymer-todo-dow).
+ *   `told`: the warnings given in this load, each once; never pruned, as it is meant to last the load and is bounded
+ *   by the distinct file names (thymer-todo-7ux).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden", status?: number,
  *   message: string }} RemoteError
  *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
@@ -1711,7 +1713,9 @@ async function run(pair, deps, opts, rep) {
   // so are the attachments seen or found too big of a task (thymer-todo-5ce): `vid:id` and `v:vid:id`
   const linked = new Set(cache.knownLinks.values());
   for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
-  for (const k of cache.oversize) if (k.startsWith("v:") && !linked.has(Number(k.split(":")[1]))) cache.oversize.delete(k);
+  // and `t:blob` of a file on no listed line (thymer-todo-7ux)
+  const blobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.blob}`)));
+  for (const k of cache.oversize) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !blobs.has(k)) cache.oversize.delete(k);
   if (isComplete) cache.onePage = listing.onePage;
   cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
   if (listing.maxUpdated !== null && !retry) {

@@ -1449,7 +1449,8 @@ var plugins = (() => {
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g);
     const linked = new Set(cache.knownLinks.values());
     for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
-    for (const k of cache.oversize) if (k.startsWith("v:") && !linked.has(Number(k.split(":")[1]))) cache.oversize.delete(k);
+    const blobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.blob}`)));
+    for (const k of cache.oversize) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !blobs.has(k)) cache.oversize.delete(k);
     if (isComplete) cache.onePage = listing.onePage;
     cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
     if (listing.maxUpdated !== null && !retry) {

@@ -3428,10 +3428,11 @@ describe("Attachments (thymer-todo-7r3)", () => {
     await run(w);
     const vids = () => [...w.deps.cache.seen].map((k) => Number(k.split(":")[0])).sort();
     deep(vids(), [a.id, b.id].sort());
-    for (const k of [`v:${a.id}:9`, `v:${b.id}:9`, "t:blob"]) w.deps.cache.oversize.add(k); // found too big when moved
+    const held = `t:${w.store.line(b.guid)?.files?.[0]?.blob}`; // the blob of b's file line
+    for (const k of [`v:${a.id}:9`, `v:${b.id}:9`, "t:blob", held]) w.deps.cache.oversize.add(k); // found too big when moved
     w.remote.deleteTask(a.id);
     await run(w);
-    deep([vids(), [...w.deps.cache.oversize]], [[b.id], [`v:${b.id}:9`, "t:blob"]]);
+    deep([vids(), [...w.deps.cache.oversize]], [[b.id], [`v:${b.id}:9`, held]]); // no file line holds blob "blob" (thymer-todo-7ux)
   });
 
   it("thymer-todo-hrm: a file and an attachment that cannot be read are not alike", async () => {
