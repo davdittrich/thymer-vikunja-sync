@@ -1958,6 +1958,18 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal((await e.go()).counts.deleted, 0, "the first wait does not count");
   });
 
+  it("thymer-todo-7bd: a gone line that the recheck finds in another collection parks its task, deletes nothing", async () => {
+    const { w, e, b } = await old(false);
+    w.pair.deleteMode = "delete";
+    await w.store.migrate(w.pair, undefined, () => e.box.t - 24 * 3600_000);
+    await /** @type {any} */ (await w.t.data.getLineItem(b))?.delete();
+    const { locate } = w.store;
+    let reads = 0;
+    w.store.locate = async (p, g) => (g !== b ? locate(p, g) : reads++ ? "elsewhere" : "gone");
+    const r = await e.go();
+    assert.deepEqual([r.counts.deleted, r.counts.parked, e.remote.tasks(1).some((/** @type {any} */ x) => x.task.title === "Beta")], [0, 1, true]);
+  });
+
   it("thymer-todo-d9e: a line an Audit sees starts a new wait", async () => {
     const { w, e, b } = await old(false);
     w.pair.deleteMode = "delete";

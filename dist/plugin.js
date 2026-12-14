@@ -1090,18 +1090,19 @@ var plugins = (() => {
       if (op === "resolve" && !marked) stage = 80;
       steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
-    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, back) => {
+    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
       steps.push({
         stage: 70,
         writes: [{ ...write, op: del ? "delete" : "park" }],
         async run() {
-          if (await back?.()) {
+          const now = await look?.();
+          if (now === "in-scope") {
             counts.stale++;
             retry = true;
             return;
           }
-          if (kind === "moved") {
+          if (kind === "moved" || now === "elsewhere") {
             if (await park("moved") === "stale") counts.stale++;
             else counts.parked++;
             return;
@@ -1129,7 +1130,7 @@ var plugins = (() => {
         /** @type {const} */
         "thymer"
       ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId), async () => await store.locate(pair, guid) === "in-scope");
+      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId), () => store.locate(pair, guid));
     }
     for (const { l, kind } of parkLocal) {
       steps.push({
