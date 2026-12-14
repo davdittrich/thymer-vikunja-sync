@@ -279,12 +279,7 @@ var plugins = (() => {
   }
   __name(filePlan, "filePlan");
   var SKIPPED = /* @__PURE__ */ Symbol("skipped");
-  function sameBytes(a, b) {
-    const x = new Uint8Array(a);
-    const y = new Uint8Array(b);
-    return x.length === y.length && x.every((v, i) => v === y[i]);
-  }
-  __name(sameBytes, "sameBytes");
+  var digest = /* @__PURE__ */ __name(async (a) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", a)).join(), "digest");
   async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false) {
     const { store, remote, cache } = deps;
     const localByGuid = new Map(local.map((l) => [l.guid, l]));
@@ -1154,10 +1149,15 @@ var plugins = (() => {
     }, "transfer");
     const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
       const known = knownOf(l, listed);
+      const sums = /* @__PURE__ */ new Map();
+      const sum = /* @__PURE__ */ __name((k, read) => sums.get(k) ?? sums.set(k, read().then((b) => b instanceof ArrayBuffer ? digest(b) : null)).get(k), "sum");
       const alike = /* @__PURE__ */ __name(async (vid, f, a) => {
-        const mine2 = await store.readFile(f.guid);
-        const theirs2 = mine2 && await transfer(() => remote.download(vid, a.id));
-        return !!mine2 && theirs2 instanceof ArrayBuffer && sameBytes(mine2.data, theirs2);
+        const mine2 = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
+        if (mine2 === null) return false;
+        return mine2 === await sum(`v:${vid}:${a.id}`, async () => {
+          const b = await transfer(() => remote.download(vid, a.id));
+          return b instanceof ArrayBuffer ? b : null;
+        });
       }, "alike");
       const match = /* @__PURE__ */ __name((f, a) => alike(
         /** @type {number} */

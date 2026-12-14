@@ -475,12 +475,8 @@ async function filePlan(files, known, attachments, mode, match, sure) {
 /** An attachment call that was not made or did nothing. */
 const SKIPPED = Symbol("skipped");
 
-/** @param {ArrayBuffer} a @param {ArrayBuffer} b */
-function sameBytes(a, b) {
-  const x = new Uint8Array(a);
-  const y = new Uint8Array(b);
-  return x.length === y.length && x.every((v, i) => v === y[i]);
-}
+/** The SHA-256 of the bytes, for a compare that needs no copy kept. @param {ArrayBuffer} a */
+const digest = async (a) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", a)).join();
 
 /**
  * Task states, in the order of the design: parked, double claim, linked, adopt-local,
@@ -1386,11 +1382,18 @@ async function run(pair, deps, opts, rep) {
    */
   const files = async (title, l, listed, attachments, at) => {
     const known = knownOf(l, listed);
+    /** Each file and attachment is read once for the task, whatever the number of same-named candidates (thymer-todo-hrm). @type {Map<string, Promise<string | null>>} */
+    const sums = new Map();
+    /** @param {string} k @param {() => Promise<ArrayBuffer | null | undefined>} read */
+    const sum = (k, read) => sums.get(k) ?? sums.set(k, read().then((b) => (b instanceof ArrayBuffer ? digest(b) : null))).get(k);
     /** The line holds the attachment's bytes. @param {number} vid @param {LocalFile} f @param {Attachment} a */
     const alike = async (vid, f, a) => {
-      const mine = await store.readFile(f.guid);
-      const theirs = mine && (await transfer(() => remote.download(vid, a.id)));
-      return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
+      const mine = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
+      if (mine === null) return false;
+      return mine === (await sum(`v:${vid}:${a.id}`, async () => {
+        const b = await transfer(() => remote.download(vid, a.id));
+        return b instanceof ArrayBuffer ? b : null;
+      }));
     };
     const match = (/** @type {LocalFile} */ f, /** @type {Attachment} */ a) => alike(/** @type {number} */ (listed), f, a);
     const key = (/** @type {number | undefined} */ vid, /** @type {number} */ id) => `${vid}:${id}`;

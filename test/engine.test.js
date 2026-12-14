@@ -3194,6 +3194,29 @@ describe("Attachments (thymer-todo-7r3)", () => {
     await settle(w);
   });
 
+  it("thymer-todo-hrm: same-named files are claimed by content with one download per attachment", async () => {
+    const w = await world();
+    const a = link(w);
+    const texts = Array.from({ length: 20 }, (_, i) => String(i).padStart(2, "0"));
+    const ids = texts.map((t) => w.remote.addAttachment(a.id, "f.txt", t));
+    for (const t of [...texts].reverse()) w.store.addFileLine(a.guid, "f.txt", t);
+    reset(w);
+    const r = await run(w);
+    deep([r.errors, w.remote.calls.filter((c) => c === "download").length, w.remote.attachments(a.id).length], [[], 20, 20]);
+    deep([...stamps(w, a.guid)].sort((x, y) => /** @type {number} */ (x) - /** @type {number} */ (y)), ids);
+  });
+
+  it("thymer-todo-hrm: a file and an attachment that cannot be read are not alike", async () => {
+    const w = await world();
+    const a = link(w);
+    w.remote.addAttachment(a.id, "f.txt", "abc");
+    w.store.addFileLine(a.guid, "f.txt", "xyz");
+    const store = Object.create(w.store, { readFile: { value: async () => null } });
+    const remote = Object.create(w.remote, { download: { value: async () => null } });
+    await run(w, {}, w.pair, { ...w.deps, store, remote });
+    deep(stamps(w, a.guid), [null]);
+  });
+
   it("thymer-todo-7y1: no file comes down from a task moved to another project since the plan", async () => {
     const w = await world();
     const a = link(w);
