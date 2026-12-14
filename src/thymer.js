@@ -631,7 +631,11 @@ export function createTaskStore(sdk) {
     if (!Object.keys(fields).length) return;
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
-    const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
+    // A line shows a lone date as a due date, unless the meta says start. A start the line cannot show stays in its
+    // field, and stays an edit there (thymer-todo-3y2).
+    const unheld = want.start !== null && want.due === null && untitled({ ...want, start: null, due: want.start }, meta ?? old)?.start !== want.start;
+    const dates = /** @type {readonly string[]} */ (unheld ? ["start", "due"] : []);
+    const tried = FIELD_KEYS.filter((k) => !dates.includes(k) && k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
     for (const k of tried) {
       try {
         writeField(rec, k, to[k], sdk.DateTime);
@@ -642,7 +646,7 @@ export function createTaskStore(sdk) {
     const token = lineToken(rec);
     if (token && token.text() !== line.guid) token.set(line.guid);
     let segments = /** @type {Seg[]} */ (line.segments);
-    if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
+    if (!unheld && (want.start !== task.start || want.due !== task.due)) segments = setDates(segments, want.start, want.due, sdk.DateTime);
     if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
     /** @type {Promise<unknown>[]} */ const jobs = [];
     if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
@@ -653,10 +657,15 @@ export function createTaskStore(sdk) {
     // A write that did not take: the stamp holds the value meant, and beside it what the field still holds, so that one
     // is no edit, another one is, and the next `setMeta`, under the lease, tries again (thymer-todo-2wn).
     const failed = tried.filter((k) => !same(held[k], to[k]));
+    const pending = Object.fromEntries([
+      ...Object.entries(mark?.pending ?? {}).filter(([k]) => dates.includes(k)),
+      ...failed.map((k) => [k, held[k]]),
+    ]);
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
+      ...Object.fromEntries(dates.map((k) => [k, /** @type {Record<string, any>} */ (mark)[k]])),
       ...Object.fromEntries(failed.map((k) => [k, to[k]])),
-      ...(failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}),
+      ...(Object.keys(pending).length ? { pending } : {}),
     });
     if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
     // Another line's stamp is of values the fields no longer hold.

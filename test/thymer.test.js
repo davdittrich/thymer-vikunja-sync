@@ -2599,6 +2599,51 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
+  it("thymer-todo-3y2: a stop between log() and setMeta leaves a table start a start", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    s.w.t.setValue(a.rec, "vs_start", date(3));
+    await s.w.store.log(s.w.pair, "conflict", { guid: a.guid, vikunjaId: a.id, field: "title", local: "A", remote: "B" });
+    const task = await cur(s.w, a.guid);
+    assert.deepEqual([task.start, task.due, s.w.t.values(a.rec).vs_start], ["2026-03-03", null, date(3)]);
+    await s.run();
+    assert.deepEqual([s.remote(a.id).start, s.remote(a.id).due], ["2026-03-03", null]);
+  });
+
+  it("thymer-todo-3y2: a start the line cannot show keeps the pending mark of a refused due clear", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.refuse("vs_due");
+    s.e.remote.edit(a.id, { due: null });
+    await s.run();
+    s.w.t.refuse();
+    s.w.t.setValue(a.rec, "vs_start", date(3));
+    await s.w.store.log(s.w.pair, "conflict", { guid: a.guid, vikunjaId: a.id, field: "title", local: "A", remote: "B" });
+    const task = await cur(s.w, a.guid);
+    assert.deepEqual([task.start, task.due], ["2026-03-03", null]);
+  });
+
+  for (const side of /** @type {const} */ (["local", "remote"])) {
+    it(`thymer-todo-3y2: a waiting start conflict opened in the table stays a start, and ${side} can be picked`, async () => {
+      const s = await synced([{ title: "A" }]);
+      const [a] = s.at;
+      s.w.t.setValue(a.rec, "vs_start", date(3));
+      s.e.remote.edit(a.id, { start: "2026-03-04" });
+      await s.run();
+      await s.run();
+      const task = await cur(s.w, a.guid);
+      assert.deepEqual([task.start, task.due], ["2026-03-03", null]);
+      const [row] = await s.w.store.readLog(s.w.pair, "conflict");
+      await s.w.store.pick(s.w.pair, "conflict", /** @type {string} */ (row?.id), side);
+      await s.run();
+      const d = side === "local" ? 3 : 4;
+      const got = await cur(s.w, a.guid);
+      assert.deepEqual([got.start, got.due, s.remote(a.id).start, s.remote(a.id).due], [`2026-03-0${d}`, null, `2026-03-0${d}`, null]);
+      assert.deepEqual([s.w.t.values(a.rec).vs_start, s.w.t.values(a.rec).vs_due ?? null], [date(d), null]);
+      await s.quiet();
+    });
+  }
+
   it("a field edit that loses to the preferred Vikunja leaves no stale field behind", async () => {
     const s = await synced([{ title: "A", due: "2026-03-05" }], { prefer: "vikunja" });
     const [a] = s.at;

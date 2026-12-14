@@ -660,6 +660,9 @@ labels}`: what the fields held, read back, after the last write.
     again. Until then the field shows the old value. No read writes.
 *   A waiting conflict writes no meta, so `log` mirrors the task of a conflict
     it records. A later field edit then counts against that stamp.
+*   A line shows a lone date as a due date, unless the link data says start. A
+    start that the line cannot show yet stays in its field, as an edit, until a
+    `setMeta` says start.
 *   `migrate` mirrors every main task without a stamp for its record, and
     `remove` mirrors a promoted task from its line alone.
 
