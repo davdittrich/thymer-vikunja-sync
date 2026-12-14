@@ -183,6 +183,21 @@ export function storeContract(label, make) {
       assert.deepEqual(await at(), before);
     });
 
+    it("pick marks a conflict with a side and a tombstone for restore; a gone entry is rejected", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A" });
+      const tomb = { guid: "g", vikunjaId: 9, side: /** @type {const} */ ("thymer"), recordGuid: null, at: 1, reason: /** @type {const} */ ("deleted"), survivor: t, base: null, mode: /** @type {const} */ ("flag") };
+      const stone = await store.log(pair, "tombstone", tomb);
+      const id = await store.log(pair, "conflict", { guid: "g", vikunjaId: 9, field: "title", local: "a", remote: "b" });
+      for (const side of /** @type {const} */ (["local", "remote"])) {
+        await store.pick(pair, "conflict", id, side);
+        assert.equal((await store.readLog(pair, "conflict"))[0]?.picked, side);
+      }
+      await store.pick(pair, "tombstone", stone);
+      assert.equal((await store.readLog(pair, "tombstone"))[0]?.picked, true);
+      await assert.rejects(store.pick(pair, "tombstone", "gone"), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store");
+    });
+
     it("rejects only with a typed StoreError", async () => {
       const { store } = await make();
       await assert.rejects(store.setMeta("missing", null), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store");

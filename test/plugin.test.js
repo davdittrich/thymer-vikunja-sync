@@ -182,25 +182,74 @@ describe("Activate scans roles once (bj6.105)", () => {
   });
 });
 
-describe("openLog (bj6.106)", () => {
-  /** @param {any} roles */
-  const open = async (roles) => {
-    const p = make([pair("a")]);
-    p.ui.getActivePanel = () => null;
-    p.store = { roles: async () => roles };
-    await p.openLog("conflicts");
-    return toasts[0].message;
-  };
+describe("the Settings panel lists conflicts and deleted tasks (thymer-todo-ywe)", () => {
+  const COLS = [["c-a", "Coll", {}], ["d", "Vikunja Sync data", { custom: { vikunjaSyncData: true } }]].map(([guid, name, conf]) => ({ getGuid: () => guid, getName: () => name, getConfiguration: () => conf }));
 
-  test("a target without log records points to Sync now", async () => {
-    const msg = await open({ target: ["r"], conflicts: [], tombstones: [] });
-    assert.match(msg, /Sync now/);
-    assert.doesNotMatch(msg, /Activate pair/);
+  async function render() {
+    const pr = pair("a");
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    const guid = await st.create(pr, task({ title: "Buy milk" }), null, null);
+    await st.log(pr, "conflict", { guid, vikunjaId: 1, field: "due", local: "2026-03-01", remote: "2026-03-02" });
+    await st.log(pr, "tombstone", { guid: "x", vikunjaId: 2, side: "thymer", recordGuid: null, at: 1, reason: "deleted", survivor: task({ title: "Old one" }), base: null, mode: "flag" });
+    const p = make([pr]);
+    p.store = st;
+    /** @type {string[]} */ const synced = [];
+    p.syncNow = async (/** @type {Pair} */ x) => void synced.push(x.id);
+    p.data = { getAllCollections: async () => COLS };
+    const root = settingsRoot();
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
+    const button = (/** @type {string} */ label) => nodes(root).find((n) => n.tag === "button" && n.textContent === label);
+    const text = () => nodes(root).map((n) => n.textContent ?? "").join("\n");
+    const picked = (/** @type {string} */ kind) => st.entries(pr, kind)[0]?.picked;
+    return { st, root, button, text, picked, synced };
+  }
+
+  test("a conflict shows the task, the field and both values; Keep Vikunja picks it and syncs", async () => {
+    const r = await render();
+    for (const want of ["Conflicts", "Buy milk", "due", "2026-03-01", "2026-03-02"]) assert.match(r.text(), new RegExp(want));
+    assert.ok(r.button("Keep Thymer"));
+    r.button("Keep Vikunja").onclick();
+    await flush();
+    assert.deepEqual([r.picked("conflict"), r.synced, r.button("Keep Vikunja"), toasts], ["remote", ["a"], undefined, []]);
   });
 
-  test("a missing target still points to Activate pair", async () => {
-    const msg = await open({ target: [], conflicts: [], tombstones: [] });
-    assert.match(msg, /Activate pair/);
+  test("Keep Thymer picks the local side", async () => {
+    const r = await render();
+    r.button("Keep Thymer").onclick();
+    await flush();
+    assert.equal(r.picked("conflict"), "local");
+  });
+
+  test("a deleted task shows title and reason; Restore picks it and syncs", async () => {
+    const r = await render();
+    for (const want of ["Deleted tasks", "Old one", "deleted"]) assert.match(r.text(), new RegExp(want));
+    r.button("Restore").onclick();
+    await flush();
+    assert.deepEqual([r.picked("tombstone"), r.synced, r.button("Restore")], [true, ["a"], undefined]);
+  });
+
+  test("the data collection is not offered to a pair", async () => {
+    const r = await render();
+    const values = nodes(r.root).filter((n) => n.tag === "option").map((n) => n.value);
+    assert.ok(values.includes("c-a"));
+    assert.ok(!values.includes("d"));
+  });
+
+  test("the log commands open the panel", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    own("window", { addEventListener() {}, removeEventListener() {} });
+    own("DateTime", {});
+    const p = /** @type {any} */ (new Plugin());
+    p.getConfiguration = () => ({});
+    /** @type {any[]} */ const commands = [];
+    p.ui = { addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }), registerCustomPanelType() {}, addCommandPaletteCommand: (/** @type {any} */ c) => (commands.push(c), { remove() {} }) };
+    let opened = 0;
+    p.openSettings = async () => void opened++;
+    p.onLoad();
+    for (const c of commands.filter((x) => /conflict log|Restore deleted/.test(x.label))) c.onSelected();
+    p.onUnload();
+    assert.equal(opened, 2);
   });
 });
 
@@ -300,7 +349,7 @@ describe("Sync now confirms the plan it showed (bj6.46)", () => {
     const pr = { ...pair("p1", 1), collectionGuid: "C1" };
     await store.ensureRecords(pr, { activate: true });
     await store.setServer(pr, "https://v.example");
-    const target = /** @type {string} */ ((await store.roles(pr)).target[0]);
+    const target = store.addRecord(pr.collectionGuid);
     const box = { t: 1_800_000_000_000 };
     const deps = { store, remote, cache: newCache(), instance: "A", now: () => box.t, config: { baseUrl: "https://v.example", intervalMinutes: 5, fullMinutes: 60, pairs: [pr] }, authBaseUrl: "https://v.example", sleep: async (/** @type {number} */ ms) => void (box.t += ms) };
     /** @type {number[]} */ const ids = [];
@@ -506,7 +555,7 @@ describe("the Settings panel renders before the project list (bj6.114)", () => {
   function world() {
     const p = make([pair("a")]);
     const root = settingsRoot();
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     /** @type {() => void} */ let release = () => {};
     const gate = new Promise((r) => (release = () => r(undefined)));
     own("fetch", async () => (await gate, new Response(JSON.stringify([{ id: 7, title: "Home Lab" }]), { status: 200, headers: { "x-pagination-total-pages": "1" } })));
@@ -549,7 +598,7 @@ describe("a saved collection that is gone stays visible (bj6.113)", () => {
   async function render(collectionGuid) {
     const p = make([{ ...pair("a"), collectionGuid }]);
     const root = settingsRoot();
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     /** @type {any[]} */ const saved = [];
     p.saveSettings = async (/** @type {any} */ d) => void saved.push(d);
     await p.renderSettings({ getElement: () => root, setTitle() {} });
@@ -583,7 +632,7 @@ describe("every saved pair has an Activate button (bj6.120)", () => {
   async function render(active) {
     const p = make([{ ...pair("a"), active }]);
     const root = settingsRoot();
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     const seen = { scans: 0 };
     /** @type {any[]} */ const created = [];
     p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
@@ -617,7 +666,7 @@ describe("Clear token (bj6.116)", () => {
     answer = () => new Response("{}", { status: 404 }); // a 401 to the project picker halts every pair (bj6.211)
     const p = make([pair("a")]);
     const root = settingsRoot();
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     await p.renderSettings({ getElement: () => root, setTitle() {} });
     const clear = nodes(root).find((n) => n.textContent === "Clear token");
     return { p, root, clear, token: nodes(root).find((n) => n.type === "password") };
@@ -753,7 +802,7 @@ describe("the pair controls are named for screen readers (bj6.138)", () => {
     answer = projects;
     const p = make([pair("a")]);
     const root = settingsRoot();
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     await p.renderSettings({ getElement: () => root, setTitle() {} });
     return nodes(root).filter((n) => n.tag === "select" || (n.tag === "input" && n.ariaLabel)).map((n) => [n.tag, n.ariaLabel]);
   }
@@ -797,7 +846,7 @@ describe("Save keeps the typed token when it refuses (bj6.139)", () => {
     const p = make([pair("a", projectId)]);
     p.autoRun = () => Promise.resolve(null);
     const root = settingsRoot();
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     await p.renderSettings({ getElement: () => root, setTitle() {} });
     const token = nodes(root).find((n) => n.type === "password");
     token.value = "newtok";
@@ -872,7 +921,7 @@ describe("an unload stops the run that is going (bj6.209)", () => {
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const st = fakeStore();
     await st.ensureRecords(pr, { activate: true });
-    st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), task({ title: "new here" }));
+    st.seed(st.addRecord(pr.collectionGuid), task({ title: "new here" }));
     const remote = fakeRemote();
     st.resetCounters();
     const p = make([pr]);
@@ -1042,27 +1091,6 @@ describe("one pace per plugin instance (bj6.213)", () => {
   });
 });
 
-describe("a refused navigation is told (bj6.224)", () => {
-  /** @param {unknown} result */
-  async function open(result) {
-    const p = make([pair("a")]);
-    p.ui.getActivePanel = () => null;
-    p.ui.createPanel = async () => ({ navigateTo: () => result });
-    p.getWorkspaceGuid = () => "w";
-    p.store = { roles: async () => ({ target: ["t"], conflicts: ["g"], tombstones: [] }) };
-    await p.openLog("conflicts");
-    return toasts;
-  }
-
-  test("navigateTo false: a toast", async () => {
-    assert.match((await open(Promise.resolve(false)))[0]?.message ?? "", /did not open/);
-  });
-
-  test("positive control: a void navigation shows nothing", async () => {
-    assert.deepEqual(await open(undefined), []);
-  });
-});
-
 describe("the halt texts of the server check and the unload (bj6.196, bj6.209)", () => {
   for (const [halted, reason, re] of /** @type {Array<[string, string | undefined, RegExp]>} */ ([
     ["server", "the links belong to https://old.example", /not confirmed.*Activate pair.*https:\/\/old\.example/],
@@ -1089,7 +1117,7 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
     if (linked) {
       await st.ensureRecords(pr, { activate: true });
       const t = task({ title: "t" });
-      const guid = st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), t);
+      const guid = st.seed(st.addRecord(pr.collectionGuid), t);
       st.pokeMeta(guid, { v: 1, vikunjaId: 5, base: t });
       if (stored !== null) await st.setServer(pr, stored);
     }
@@ -1302,7 +1330,7 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
       const pr = { ...pair(id, project), collectionGuid: `C-${id}` };
       await st.ensureRecords(pr, { activate: true });
       const t = task({ title: id });
-      st.pokeMeta(st.seed(/** @type {string} */ ((await st.roles(pr)).target[0]), t), { v: 1, vikunjaId: 5, base: t });
+      st.pokeMeta(st.seed(st.addRecord(pr.collectionGuid), t), { v: 1, vikunjaId: 5, base: t });
       await st.setServer(pr, stored);
       prs.push(pr);
     }
@@ -1468,7 +1496,7 @@ describe("a new server address asks whether it is the same server (bj6.196)", ()
     const setup = async (stored) => {
       const w = await world(stored === undefined ? {} : { stored });
       const u = task({ title: "u" });
-      w.st.pokeMeta(w.st.seed(/** @type {string} */ ((await w.st.roles(w.pr)).target[0]), u), { v: 1, vikunjaId: 6, base: u });
+      w.st.pokeMeta(w.st.seed(w.st.addRecord(w.pr.collectionGuid), u), { v: 1, vikunjaId: 6, base: u });
       const remote = fakeRemote();
       for (const title of ["t", "u"]) remote.seed(w.pr.projectId, task({ title }));
       w.p.makeRemote = () => ({ remote, auth: { baseUrl: w.p.cfg.baseUrl, token: TOKEN } });
@@ -1772,7 +1800,7 @@ describe("another spelling of the address is no move (bj6.336)", () => {
 });
 
 describe("settings panel and command UX (bj6.302, bj6.330)", () => {
-  const COLS = [{ getGuid: () => "c-a", getName: () => "A" }, { getGuid: () => "c-b", getName: () => "B" }];
+  const COLS = [{ getGuid: () => "c-a", getName: () => "A", getConfiguration: () => ({}) }, { getGuid: () => "c-b", getName: () => "B", getConfiguration: () => ({}) }];
   /** @param {any} p */
   async function render(p) {
     answer = () => new Response("{}", { status: 404 });
@@ -1935,7 +1963,7 @@ describe("an open settings panel after a reload (bj6.340)", () => {
   test("only this plugin's panels that this instance has not drawn are drawn again", async () => {
     const p = make([pair("a")]);
     p.getGuid = () => "PLUGIN";
-    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll" }] };
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     const mine = panel(own_);
     const panels = [mine, panel("WS-OTHER-settings"), panel(null)];
     p.ui.getPanels = () => panels;

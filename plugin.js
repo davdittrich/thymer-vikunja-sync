@@ -6,7 +6,7 @@
 
 import { FORGETTING, FORGOTTEN, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
-import { createTaskStore, recordCollection } from "./src/thymer.js";
+import { createTaskStore, isDataCollection, recordCollection, shown } from "./src/thymer.js";
 import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
 
 /**
@@ -189,8 +189,8 @@ export class Plugin extends AppPlugin {
       ["Vikunja Sync: Activate pair", "player-play", () => this.activate()],
       ["Vikunja Sync: Audit", "list-check", () => this.eachPair((p) => this.audit(p))],
       ["Vikunja Sync: Test connection", "plug", () => this.testConnection()],
-      ["Vikunja Sync: Open conflict log", "alert-triangle", () => this.openLog("conflicts")],
-      ["Vikunja Sync: Restore deleted task", "restore", () => this.openLog("tombstones")],
+      ["Vikunja Sync: Open conflict log", "alert-triangle", () => this.openSettings()],
+      ["Vikunja Sync: Restore deleted task", "restore", () => this.openSettings()],
       ["Vikunja Sync: Settings", "settings", () => this.openSettings()],
     ];
     for (const [label, icon, fn] of commands) {
@@ -494,19 +494,6 @@ export class Plugin extends AppPlugin {
     else this.setStatus(this.lastText);
   }
 
-  /** @param {"conflicts" | "tombstones"} kind */
-  async openLog(kind) {
-    const pair = (await this.pairsFor())[0];
-    if (!pair) return;
-    const roles = await this.store.roles(pair);
-    const guid = roles[kind][0];
-    if (!guid) return this.show(roles.target.length ? "The record does not exist yet. Run Sync now: an applied sync creates it." : "The record does not exist yet. Run Activate pair first.");
-    const panel = await withTimeout(this.ui.createPanel(), "createPanel"); // Q13: verified
-    if (!panel) return this.show("Thymer made no panel.");
-    const went = await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo"); // Q13: verified
-    if (went === false) this.show("Thymer did not open the record.");
-  }
-
   // ---- settings ----------------------------------------------------------------------
 
   async openSettings() {
@@ -532,7 +519,7 @@ export class Plugin extends AppPlugin {
     if (!root) return;
     this.drawn.add(root);
     panel.setTitle("Vikunja Sync");
-    const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
+    const cols = (await withTimeout(this.data.getAllCollections(), "getAllCollections")).filter((c) => !isDataCollection(c));
     /** @type {Config} */
     const draft = JSON.parse(JSON.stringify(this.cfg));
     const auth = readAuth();
@@ -589,6 +576,10 @@ export class Plugin extends AppPlugin {
       )));
     };
     draw();
+    const logs = h("div");
+    const drawLogs = async () => {
+      logs.replaceChildren(...(await Promise.all(this.cfg.pairs.map((p) => this.logSection(p, cols.find((c) => c.getGuid() === p.collectionGuid)?.getName() ?? p.collectionGuid, once, drawLogs)))));
+    };
     root.replaceChildren(
       h("h3", { textContent: "Vikunja Sync" }),
       ...(differs ? [differs] : []),
@@ -601,9 +592,45 @@ export class Plugin extends AppPlugin {
       h("button", { textContent: "Add pair", onclick: () => { draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols.find((c) => !draft.pairs.some((p) => p.collectionGuid === c.getGuid()))?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false }); draw(); } }),
       once("save", "Save", (button) => this.alone("save", async () => { if (await this.saveSettings(draft, token.value)) token.value = ""; }, button)),
       h("button", { textContent: "Test connection", onclick: () => void this.guard(() => this.testConnection()) }),
+      logs,
     );
+    await drawLogs();
     projects = await this.loadProjects();
     if (!this.unloaded && root.isConnected) draw(); // the draft survives; only the focus is lost
+  }
+
+  /**
+   * The open conflicts and deleted tasks of a saved pair. A button stores the pick and syncs, which applies it.
+   * @param {Pair} pair @param {string} name
+   * @param {(key: string, label: string, fn: (button: HTMLButtonElement) => Promise<unknown>) => HTMLButtonElement} once
+   * @param {() => Promise<void>} redraw
+   */
+  async logSection(pair, name, once, redraw) {
+    const box = h("div", { style: "margin:12px 0" }, h("h4", { textContent: name }));
+    try {
+      const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
+      const deleted = (await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true).reverse(); // newest first
+      const titles = new Map(conflicts.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+      const pick = (/** @type {string} */ label, /** @type {"conflict" | "tombstone"} */ kind, /** @type {string} */ id, /** @type {"local" | "remote" | undefined} */ side) =>
+        once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
+          try {
+            await this.store.pick(pair, kind, id, side);
+            await this.syncNow(pair);
+          } finally {
+            await redraw();
+          }
+        }, button));
+      const section = (/** @type {string} */ title, /** @type {Node[]} */ rows) => box.append(h("h5", { textContent: title }), ...(rows.length ? rows : [h("p", { textContent: "None" })]));
+      section("Conflicts", conflicts.map((r) => h("div", {},
+        h("span", { textContent: `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)} ` }),
+        pick("Keep Thymer", "conflict", r.id, "local"), pick("Keep Vikunja", "conflict", r.id, "remote"))));
+      section("Deleted tasks", deleted.map((r) => h("div", {},
+        h("span", { textContent: `${r.entry.survivor.title}, deleted in ${r.entry.side === "thymer" ? "Thymer" : "Vikunja"} (${r.entry.reason}) ` }),
+        pick("Restore", "tombstone", r.id, undefined))));
+    } catch (e) {
+      box.append(h("p", { textContent: redactText(describe(e)) }));
+    }
+    return box;
   }
 
   /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */

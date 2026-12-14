@@ -6,6 +6,8 @@
 //  - line meta is read through `props` of a freshly fetched line only, so no line object
 //    outlives one port call;
 //  - records take no meta, so a role and the lease live on a reserved line of the record;
+//  - the role records live in a hidden data collection (custom.vikunjaSyncData), and a claim
+//    names the pair's collection;
 //  - `delete()` of a line with children returns false, so children move up first and a
 //    line with children never gets `delete()`;
 //  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
@@ -26,8 +28,8 @@ import { FORGETTING, FORGOTTEN, HASHTAG, META_VERSION, groupBy, normalize, same,
  * @typedef {import("./engine.js").LogRow} LogRow
  * @typedef {"target" | "conflicts" | "tombstones"} Role
  * @typedef {{ data: DataAPI, DateTime: typeof DateTime }} Sdk
- * @typedef {{ role: Role, projectId: number, rebuild: boolean, line: PluginLineItem }} Claim
- * @typedef {{ rec: PluginRecord, lines: PluginLineItem[], claim: Claim | null }} Scanned
+ * @typedef {{ role: Role, projectId: number, collectionGuid?: string, rebuild: boolean, line: PluginLineItem }} Claim
+ * @typedef {{ rec: PluginRecord, lines: PluginLineItem[], claim: Claim | null, inPair: boolean }} Scanned
  * @typedef {{ type: string, text: any }} Seg
  */
 
@@ -39,6 +41,10 @@ const ENTRY_KEY = `${META_KEY}.entry`;
 const SERVER_KEY = `${META_KEY}.server`;
 /** The side ("local" or "remote") of a conflict choice line, so a reorder keeps its meaning (bj6.203). */
 const CHOICE_KEY = `${META_KEY}.choice`;
+/** The settings panel's pick on a log entry line: "local", "remote", or true to restore. */
+const PICK_KEY = `${META_KEY}.pick`;
+/** The config custom field that marks a collection as the plugin's data. */
+const DATA_KEY = "vikunjaSyncData";
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
 const RESERVED = /** @type {const} */ (["deleted", "moved", "duplicate", "unmatched"]);
 const TITLE_TYPES = new Set(["text", "bold", "italic", "code", "link", "linkobj", "ref"]);
@@ -61,6 +67,8 @@ const guarded = (op, fn) => async (...a) => {
 };
 /** @param {string} a @param {string} b */
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+/** A logged value as text. @param {unknown} v */
+export const shown = (v) => (typeof v === "string" ? v : JSON.stringify(v));
 /** @param {unknown} v @returns {any} */
 function json(v) {
   if (typeof v !== "string") return null;
@@ -175,7 +183,7 @@ function claimOf(lines) {
   for (const line of lines) {
     if (parentOf(line) !== null) continue;
     const c = json(line.props?.[ROLE_KEY]);
-    if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, rebuild: c.rebuild === true, line };
+    if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, ...(typeof c.collectionGuid === "string" ? { collectionGuid: c.collectionGuid } : {}), rebuild: c.rebuild === true, line };
   }
   return null;
 }
@@ -300,16 +308,33 @@ async function rescan(data, guid) {
   for await (const l of workspaceLines(data)) if (l.guid === guid) return l;
   return null;
 }
-/** Every record of the pair's collection with its fresh line items. @param {DataAPI} data @param {Pair} pair @returns {Promise<Scanned[]>} */
+/** @param {PluginCollectionAPI} c The plugin's own collection, never a pair's (for `plugin.js` too). */
+export const isDataCollection = (c) => c.getConfiguration()?.custom?.[DATA_KEY] === true;
+/** @param {DataAPI} data The data collections, lowest GUID first: two devices can each have made one. */
+const dataCollections = async (data) => (await data.getAllCollections()).filter(isDataCollection).sort((a, b) => cmp(a.getGuid(), b.getGuid()));
+/** The data collection, made on first use: hidden from the sidebar and the command palette. @param {DataAPI} data @param {string} op */
+async function dataCollection(data, op) {
+  const [found] = await dataCollections(data);
+  if (found) return found;
+  const made = await data.createCollection();
+  if (!made) throw storeError(op, "the data collection was not created");
+  const conf = made.getConfiguration();
+  ok(op, [await made.saveConfiguration({ ...conf, name: "Vikunja Sync data", sidebar_display_mode: { mode: "hidden_completely" }, show_sidebar_items: false, show_cmdpal_items: false, custom: { ...conf.custom, [DATA_KEY]: true } })]);
+  const [again] = await dataCollections(data); // the object made before the save keeps its old configuration
+  if (!again) throw storeError(op, "the data collection was not found again");
+  return again;
+}
+/** Every record of the pair's collection and of the data collections with its fresh line items. @param {DataAPI} data @param {Pair} pair @returns {Promise<Scanned[]>} */
 async function scan(data, pair) {
-  const recs = await (await collectionOf(data, pair)).getAllRecords();
-  return Promise.all(recs.map(async (rec) => {
+  const cols = [await collectionOf(data, pair), ...(await dataCollections(data))];
+  const recs = await Promise.all(cols.map(async (c, i) => (await c.getAllRecords()).map((rec) => ({ rec, inPair: i === 0 }))));
+  return Promise.all(recs.flat().map(async ({ rec, inPair }) => {
     const lines = await rec.getLineItems(false);
-    return { rec, lines, claim: claimOf(lines) };
+    return { rec, lines, claim: claimOf(lines), inPair };
   }));
 }
-/** @param {Scanned[]} all @param {Pair} pair @param {Role} role Claims for this pair's project, lowest GUID first. */
-const claims = (all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid));
+/** @param {Scanned[]} all @param {Pair} pair @param {Role} role Claims for this pair's project and collection, lowest GUID first. A claim that names no collection (an older build's) counts only in the pair's. */
+const claims = (all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId && (s.claim.collectionGuid ?? (s.inPair ? pair.collectionGuid : undefined)) === pair.collectionGuid).sort((a, b) => cmp(a.rec.guid, b.rec.guid));
 /** The server stored on a target claim line, null when none (bj6.196). @param {Claim | null | undefined} claim @returns {string | null} */
 const serverOn = (claim) => {
   const url = json(claim?.line.props?.[SERVER_KEY]);
@@ -321,9 +346,11 @@ const rolesOf = (all, pair) => {
   return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
 };
 /** The JSON of a role line's claim. The target Activate creates carries `rebuild` until a clean run (bj6.99). @param {Role} role @param {Pair} pair @param {boolean} rebuild */
-const claimJson = (role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...(rebuild ? { rebuild } : {}) });
-/** A log record is out of scope for tasks, whoever claims it. @param {{ claim: Claim | null }} s */
-const inScope = (s) => !s.claim || s.claim.role === "target";
+const claimJson = (role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...(rebuild ? { rebuild } : {}) });
+/** A log record holds no task, whoever claims it. @param {Claim | null} claim */
+const taskRole = (claim) => !claim || claim.role === "target";
+/** The one scope rule: a record of the pair's collection that is no log record. @param {Scanned} s */
+const inScope = (s) => s.inPair && taskRole(s.claim);
 /** @param {Seg[]} s */
 const asSegs = (s) => /** @type {PluginLineItemSegment[]} */ (/** @type {unknown} */ (s));
 
@@ -359,6 +386,16 @@ export function createTaskStore(sdk) {
   async function trashIfEmpty(rec) {
     const lines = await rec.getLineItems(false);
     if (!claimOf(lines) && lines.every(isBlankLine)) rec.trash();
+  }
+  /** Move a line, its meta and the lines below it into a new record; a failed move leaves no empty record. @param {PluginLineItem} line @param {PluginCollectionAPI} col @param {string} name */
+  async function moveOut(line, col, name) {
+    const rec = newRecord("migrate", col, name);
+    try {
+      ok("migrate", [await line.move(rec, null)]);
+    } catch (e) {
+      await trashIfEmpty(rec); // a line that did arrive stays
+      throw e;
+    }
   }
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
@@ -398,7 +435,10 @@ export function createTaskStore(sdk) {
     if (rec) {
       const lines = await rec.getLineItems(false);
       const claim = claimOf(lines);
-      if (claim?.role === role && claim.projectId === pair.projectId) return { rec, lines, claim };
+      // only an older build's claim depends on where its record is, so only that one costs the look
+      const inPair = !!claim && claim.collectionGuid === undefined && (await inCollection(pair, rec.guid));
+      const [mine] = claims([{ rec, lines, claim, inPair }], pair, role);
+      if (mine) return mine;
     }
     const all = await scanPair(pair);
     remember(pair, all);
@@ -408,7 +448,7 @@ export function createTaskStore(sdk) {
   /** The last child of each parent (null: top level) in each record `create` appends to, read once per run and moved on by this run's own creates, so N creates cost one read and no rescan (bj6.95, bj6.215). `list`, `remove`, `forgetLinks` and an `update` that moves a line or edits its notes drop it: those reshape a tail, and a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, last: Map<string | null, PluginLineItem>, scoped: boolean }>} */
   const tails = new Map();
   /** @param {PluginRecord} rec @param {PluginLineItem[]} lines in tree order, so the last line seen per parent is its last child */
-  const tailOf = (rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: inScope({ claim: claimOf(lines) }) });
+  const tailOf = (rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: taskRole(claimOf(lines)) });
 
   // A record moved to another collection during a run is seen only by `remove`, which reads again. That loses nothing:
   // `update` writes only over content equal to `expect`, and the next run parks a created line `moved` (bj6.327).
@@ -480,8 +520,7 @@ export function createTaskStore(sdk) {
       if (!line) return "gone";
       const rec = line.getRecord();
       if (!(await inCollection(pair, rec.guid))) return "elsewhere";
-      const claim = claimOf(await rec.getLineItems(false));
-      return claim && claim.role !== "target" ? "elsewhere" : "in-scope";
+      return taskRole(claimOf(await rec.getLineItems(false))) ? "in-scope" : "elsewhere";
     },
 
     async create(pair, task, meta, parentGuid, recordGuid) {
@@ -543,7 +582,7 @@ export function createTaskStore(sdk) {
         const home = np ? np.getRecord() : rec;
         const room = await home.getLineItems(false);
         // A log record, or a record outside the pair's collection, is out of scope (bj6.111).
-        if (!inScope({ claim: claimOf(room) })) return "stale";
+        if (!taskRole(claimOf(room))) return "stale";
         if (np && pair && !(await inCollection(pair, home.guid))) return "stale";
         dest = { np: np ?? rec, room };
       }
@@ -647,7 +686,7 @@ export function createTaskStore(sdk) {
       const rec = line.getRecord();
       if (pair && !(await inCollection(pair, rec.guid, true))) return "stale"; // a deletion never trusts this run's cached members
       const lines = await rec.getLineItems(false);
-      if (pair && !inScope({ claim: claimOf(lines) })) return "stale";
+      if (pair && !taskRole(claimOf(lines))) return "stale";
       const parents = parentSet(lines);
       const kids = lines.filter((l) => l.parent_guid === guid);
       const title = titleOf(line);
@@ -683,9 +722,8 @@ export function createTaskStore(sdk) {
     async log(pair, kind, entry) {
       const key = `${pair.id}\n${logRole(kind)}`;
       const e = /** @type {any} */ (entry);
-      const show = (/** @type {unknown} */ v) => (typeof v === "string" ? v : JSON.stringify(v));
-      const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
-      const add = (/** @type {{ rec: PluginRecord, last: PluginLineItem | null }} */ t) => createLine(t.rec, null, t.last, kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
+      const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${shown(e.local)}, Vikunja ${shown(e.remote)}`;
+      const add = (/** @type {{ rec: PluginRecord, last: PluginLineItem | null }} */ t) => createLine(t.rec, null, t.last, "text", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) });
       let tail = logTails.get(key);
       // The user may have deleted the cached tail line during the run: a failed create rescans once (bj6.263).
       let line = tail ? await add(tail).catch(() => null) : null;
@@ -700,9 +738,9 @@ export function createTaskStore(sdk) {
       const made = /** @type {PluginLineItem} */ (line);
       logTails.set(key, { rec, last: made });
       if (kind === "conflict") {
-        const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], { [CHOICE_KEY]: "local" });
+        const local = await createLine(rec, made, null, "text", [tx(`Thymer: ${shown(e.local)}`)], { [CHOICE_KEY]: "local" });
         ok("log", [local]);
-        ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
+        ok("log", [await createLine(rec, made, local, "text", [tx(`Vikunja: ${shown(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
       }
       return made.guid;
     },
@@ -715,17 +753,25 @@ export function createTaskStore(sdk) {
       return holder.lines.flatMap(/** @returns {LogRow[]} */ (l) => {
         const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
         if (!e || e.kind !== kind) return [];
-        if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? ticked(l) : null }];
+        const pick = json(l.props?.[PICK_KEY]); // the panel's pick; an older build's entry was ticked instead
+        if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
         // A choice is found by its side (bj6.203); an entry written before the side marks reads by position.
         const choices = kids.get(l.guid) ?? [];
         const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== undefined);
         const choice = (/** @type {"local" | "remote"} */ side) => (sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1]);
         const local = choice("local");
         const remote = choice("remote");
-        const picked = ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+        const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
         // A choice line that was never written (a failed log) or was deleted leaves the entry incomplete (bj6.204).
         return [{ id: l.guid, entry: e.entry, picked, ...(local && remote ? {} : { incomplete: true }) }];
       });
+    },
+
+    async pick(pair, kind, id, side) {
+      const { holder } = await logHolder(pair, kind);
+      const line = holder?.lines.find((l) => l.guid === id && json(l.props?.[ENTRY_KEY])?.kind === kind);
+      if (!line) throw storeError("pick", "the entry is gone");
+      ok("pick", [await line.setMetaProperty(PICK_KEY, JSON.stringify(side ?? true))]);
     },
 
     async dropLog(pair, kind, ids) {
@@ -776,36 +822,45 @@ export function createTaskStore(sdk) {
     },
 
     async ensureRecords(pair, opts = {}) {
-      const col = await collection(pair);
-      const all = await scanPair(pair);
-      const have = rolesOf(all, pair);
+      const have = rolesOf(await scanPair(pair), pair);
       for (const role of ROLES) {
         if (have[role].length || (role === "target" && !opts.activate)) continue;
-        const rec = newRecord("ensureRecords", col, `Vikunja sync: ${role === "target" ? "state" : role}`);
+        const rec = newRecord("ensureRecords", await dataCollection(data, "ensureRecords"), `Vikunja sync: ${role === "target" ? "state" : role}`);
         ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
       }
       return remember(pair, await scanPair(pair));
     },
 
-    /** Data an older build left: each top-level task line of the old target record moves into a record of its own. */
+    /**
+     * What an older build left in the pair's collection. Each top-level task line of the old target record moves into a
+     * record of its own; the claim line, with lease and server, into a record of the data collection; the log records
+     * move there whole. One move per claim, so there are never zero or two of them.
+     */
     async migrate(pair) {
       tails.clear();
+      logTails.clear();
       const col = await collection(pair);
-      for (const s of claims(await scanPair(pair), pair, "target")) {
-        for (const l of s.lines) {
-          if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
-          const title = titleOf(l);
-          if (title === null) continue;
-          const rec = newRecord("migrate", col, title);
-          members.delete(pair.collectionGuid);
-          try {
-            ok("migrate", [await l.move(rec, null)]); // meta and the lines below follow
-          } catch (e) {
-            await trashIfEmpty(rec); // a line that did arrive stays
-            throw e;
+      const all = await scanPair(pair);
+      for (const role of ROLES) {
+        for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
+          const claim = /** @type {Claim} */ (s.claim);
+          if (role === "target") {
+            for (const l of s.lines) {
+              if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
+              const title = titleOf(l);
+              if (title !== null) await moveOut(l, col, title);
+            }
           }
+          const home = await dataCollection(data, "migrate");
+          // the claim names its collection before it leaves it
+          ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
+          if (role === "target") {
+            await moveOut(claim.line, home, "Vikunja sync: state");
+            await trashIfEmpty(s.rec); // the user's own lines keep it
+          } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
       }
+      members.clear();
     },
 
     async clearRebuild(pair) {

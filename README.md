@@ -56,7 +56,16 @@ are lines under it. A task that you type in any note stays where you typed it.
 
 **Upgrade from an earlier build:** update every device before the first load.
 On load, the plugin moves each top-level task line of the old target record
-into a note of its own.
+into a note of its own. It also moves its old state and log records out of
+your collection.
+
+## Plugin data
+
+The plugin keeps its own data in a collection named "Vikunja Sync data",
+which it creates and hides from the sidebar and the command palette. It holds
+the state record (lease and server address), the conflict log and the
+deleted tasks. Its lines are plain text, so they do not show in Journal,
+Upcoming or Tasks. Do not edit or delete it.
 
 ## Requirements
 
@@ -193,7 +202,6 @@ These messages can appear:
 | "activation not finished" | A task changed while Activate pair wrote, and the plugin skipped that write. Run Activate pair again. |
 | "stopped: the plugin was unloaded" | Thymer unloaded or reloaded the plugin during a run. |
 | "Thymer did not save the configuration." | Thymer refused to store the settings. |
-| "Thymer did not open the record." | The panel could not show the log record. |
 
 ## First run: Activate pair
 
@@ -201,9 +209,8 @@ These messages can appear:
 2. Choose **Activate** next to the pair in the settings. (The command
    `Vikunja Sync: Activate pair` does the same.)
 3. If the pair has no target record yet, the plugin asks to create its sync
-   records: "Vikunja sync: state" (the target record; the lease and the server
-   address live there), "Vikunja sync: conflicts" and "Vikunja sync:
-   tombstones".
+   records in its [data collection](#plugin-data): "Vikunja sync: state" (the
+   target record), "Vikunja sync: conflicts" and "Vikunja sync: tombstones".
 4. The plugin runs a dry run and shows its plan, for example "3 create in
    Vikunja, 2 create in Thymer". Below that it lists the writes by task title
    (20 at most, then "and N more"). A line that parks a duplicate or an
@@ -222,8 +229,8 @@ without errors.
 All commands are in the command palette. A command acts on the pair of the
 open collection, or of the open record when the panel shows one record and no
 collection. If no pair matches, Sync now, Dry run and Audit act on every
-pair. Open conflict log and Restore deleted task open the record of the first
-pair only. Activate pair takes the first one that is inactive, has lost its
+pair. Open conflict log and Restore deleted task open the settings panel,
+which lists the entries of every pair. Activate pair takes the first one that is inactive, has lost its
 target record, or has links to another or an unknown server address.
 
 | Command | What it does |
@@ -233,8 +240,8 @@ target record, or has links to another or an unknown server address.
 | `Vikunja Sync: Activate pair` | See above. |
 | `Vikunja Sync: Audit` | Shows counts: linked tasks, tasks on each side, double claims, unlinked tasks, parked tasks. |
 | `Vikunja Sync: Test connection` | Checks the address, the token and CORS. |
-| `Vikunja Sync: Open conflict log` | Opens the conflict record. |
-| `Vikunja Sync: Restore deleted task` | Opens the tombstone record. |
+| `Vikunja Sync: Open conflict log` | Opens the settings panel (see [Conflicts](#conflicts)). |
+| `Vikunja Sync: Restore deleted task` | Opens the settings panel (see [Restore](#restore)). |
 | `Vikunja Sync: Settings` | Opens the settings panel. |
 
 ## When it syncs
@@ -320,24 +327,29 @@ title (20 at most, then "and N more") and asks you to confirm.
 A conflict is the same field changed on both sides since the last sync. The
 plugin never decides by clock time.
 
-* With no preferred side, the field waits in the conflict log. Each entry has
-  two lines, the Thymer value and the Vikunja value. Tick one. The next run
-  applies it to both sides.
+* With no preferred side, the field waits in the conflict log. The settings
+  panel lists each entry under **Conflicts** with the task title, the field
+  and both values. Choose **Keep Thymer** or **Keep Vikunja**. A sync starts
+  and applies the value to both sides.
 * With a preferred side, that side wins. The other value goes to the log as a
-  history line. The newest 500 per pair are kept.
+  history line. The newest 500 per pair are kept. The panel does not list
+  history lines.
 
 A parent pick that would make a cycle of subtasks is not applied. It stays in
 the conflict log, and the status bar warns about the parent cycle.
 
-Open the log with `Vikunja Sync: Open conflict log`.
+Open the panel with `Vikunja Sync: Open conflict log`.
 
 ## Restore
 
-`Vikunja Sync: Restore deleted task` opens the tombstone record. A tombstone
-holds the surviving task and, where it applies, the last synced state. Tick a
-tombstone to restore the task. A restored Thymer line goes back to its note,
-or gets a new note when that one is gone. A task restored in Vikunja gets a new ID and
-loses its Vikunja-only fields. The newest 500 tombstones per pair are kept.
+The settings panel lists each tombstone under **Deleted tasks**, with the title
+and the reason (`Vikunja Sync: Restore deleted task` opens it). A tombstone
+holds the surviving task and, where it applies, the last synced state. Choose
+**Restore** to restore the task, and a sync starts.
+
+A restored Thymer line goes back to its note, or gets a new note when that one
+is gone. A task restored in Vikunja gets a new ID and loses its Vikunja-only
+fields. The newest 500 tombstones per pair are kept.
 
 ## CORS
 
@@ -500,6 +512,8 @@ The build uses the Thymer plugin SDK files from commit
   can outlast the lease. Then a second device can write the same pair.
 * **Records take no meta.** Roles and the lease use a reserved first line in
   the record. Do not edit it.
+* **One note per task.** A large project makes many notes, and each full run
+  reads every note.
 * **Duplicates** can exist for a short time if two devices create a task at
   once. The next full run resolves them.
 * **Dates.** A date without a time is stored in Vikunja at 12:00 UTC. In time

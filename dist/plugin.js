@@ -1283,6 +1283,8 @@ var plugins = (() => {
   var ENTRY_KEY = `${META_KEY}.entry`;
   var SERVER_KEY = `${META_KEY}.server`;
   var CHOICE_KEY = `${META_KEY}.choice`;
+  var PICK_KEY = `${META_KEY}.pick`;
+  var DATA_KEY = "vikunjaSyncData";
   var ROLES = (
     /** @type {const} */
     ["target", "conflicts", "tombstones"]
@@ -1306,6 +1308,7 @@ var plugins = (() => {
     }
   }, "guarded");
   var cmp = /* @__PURE__ */ __name((a, b) => a < b ? -1 : a > b ? 1 : 0, "cmp");
+  var shown = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "shown");
   function json(v) {
     if (typeof v !== "string") return null;
     try {
@@ -1398,7 +1401,7 @@ var plugins = (() => {
     for (const line of lines) {
       if (parentOf(line) !== null) continue;
       const c = json(line.props?.[ROLE_KEY]);
-      if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, rebuild: c.rebuild === true, line };
+      if (c && ROLES.includes(c.role) && Number.isInteger(c.projectId)) return { role: c.role, projectId: c.projectId, ...typeof c.collectionGuid === "string" ? { collectionGuid: c.collectionGuid } : {}, rebuild: c.rebuild === true, line };
     }
     return null;
   }
@@ -1507,15 +1510,30 @@ var plugins = (() => {
     return null;
   }
   __name(rescan, "rescan");
+  var isDataCollection = /* @__PURE__ */ __name((c) => c.getConfiguration()?.custom?.[DATA_KEY] === true, "isDataCollection");
+  var dataCollections = /* @__PURE__ */ __name(async (data) => (await data.getAllCollections()).filter(isDataCollection).sort((a, b) => cmp(a.getGuid(), b.getGuid())), "dataCollections");
+  async function dataCollection(data, op) {
+    const [found] = await dataCollections(data);
+    if (found) return found;
+    const made = await data.createCollection();
+    if (!made) throw storeError(op, "the data collection was not created");
+    const conf = made.getConfiguration();
+    ok(op, [await made.saveConfiguration({ ...conf, name: "Vikunja Sync data", sidebar_display_mode: { mode: "hidden_completely" }, show_sidebar_items: false, show_cmdpal_items: false, custom: { ...conf.custom, [DATA_KEY]: true } })]);
+    const [again] = await dataCollections(data);
+    if (!again) throw storeError(op, "the data collection was not found again");
+    return again;
+  }
+  __name(dataCollection, "dataCollection");
   async function scan(data, pair) {
-    const recs = await (await collectionOf(data, pair)).getAllRecords();
-    return Promise.all(recs.map(async (rec) => {
+    const cols = [await collectionOf(data, pair), ...await dataCollections(data)];
+    const recs = await Promise.all(cols.map(async (c, i) => (await c.getAllRecords()).map((rec) => ({ rec, inPair: i === 0 }))));
+    return Promise.all(recs.flat().map(async ({ rec, inPair }) => {
       const lines = await rec.getLineItems(false);
-      return { rec, lines, claim: claimOf(lines) };
+      return { rec, lines, claim: claimOf(lines), inPair };
     }));
   }
   __name(scan, "scan");
-  var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
+  var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId && (s.claim.collectionGuid ?? (s.inPair ? pair.collectionGuid : void 0)) === pair.collectionGuid).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
   var serverOn = /* @__PURE__ */ __name((claim) => {
     const url = json(claim?.line.props?.[SERVER_KEY]);
     return typeof url === "string" ? url : null;
@@ -1524,8 +1542,9 @@ var plugins = (() => {
     const target = claims(all, pair, "target");
     return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
   }, "rolesOf");
-  var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, ...rebuild ? { rebuild } : {} }), "claimJson");
-  var inScope = /* @__PURE__ */ __name((s) => !s.claim || s.claim.role === "target", "inScope");
+  var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...rebuild ? { rebuild } : {} }), "claimJson");
+  var taskRole = /* @__PURE__ */ __name((claim) => !claim || claim.role === "target", "taskRole");
+  var inScope = /* @__PURE__ */ __name((s) => s.inPair && taskRole(s.claim), "inScope");
   var asSegs = /* @__PURE__ */ __name((s) => (
     /** @type {PluginLineItemSegment[]} */
     /** @type {unknown} */
@@ -1557,6 +1576,16 @@ var plugins = (() => {
       if (!claimOf(lines) && lines.every(isBlankLine)) rec.trash();
     }
     __name(trashIfEmpty, "trashIfEmpty");
+    async function moveOut(line, col, name) {
+      const rec = newRecord("migrate", col, name);
+      try {
+        ok("migrate", [await line.move(rec, null)]);
+      } catch (e) {
+        await trashIfEmpty(rec);
+        throw e;
+      }
+    }
+    __name(moveOut, "moveOut");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
@@ -1588,7 +1617,9 @@ var plugins = (() => {
       if (rec) {
         const lines = await rec.getLineItems(false);
         const claim = claimOf(lines);
-        if (claim?.role === role && claim.projectId === pair.projectId) return { rec, lines, claim };
+        const inPair = !!claim && claim.collectionGuid === void 0 && await inCollection(pair, rec.guid);
+        const [mine] = claims([{ rec, lines, claim, inPair }], pair, role);
+        if (mine) return mine;
       }
       const all = await scanPair(pair);
       remember(pair, all);
@@ -1596,7 +1627,7 @@ var plugins = (() => {
     }
     __name(claimed, "claimed");
     const tails = /* @__PURE__ */ new Map();
-    const tailOf = /* @__PURE__ */ __name((rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: inScope({ claim: claimOf(lines) }) }), "tailOf");
+    const tailOf = /* @__PURE__ */ __name((rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: taskRole(claimOf(lines)) }), "tailOf");
     const members = /* @__PURE__ */ new Map();
     async function inCollection(pair, recGuid, fresh2 = false) {
       if (!fresh2 && members.get(pair.collectionGuid)?.has(recGuid)) return true;
@@ -1659,8 +1690,7 @@ var plugins = (() => {
           if (!line) return "gone";
           const rec = line.getRecord();
           if (!await inCollection(pair, rec.guid)) return "elsewhere";
-          const claim = claimOf(await rec.getLineItems(false));
-          return claim && claim.role !== "target" ? "elsewhere" : "in-scope";
+          return taskRole(claimOf(await rec.getLineItems(false))) ? "in-scope" : "elsewhere";
         },
         async create(pair, task, meta, parentGuid, recordGuid) {
           let parent = null;
@@ -1723,7 +1753,7 @@ var plugins = (() => {
             if (parentGuid !== null && (!np || np.getTaskStatus() === null)) return "stale";
             const home = np ? np.getRecord() : rec;
             const room = await home.getLineItems(false);
-            if (!inScope({ claim: claimOf(room) })) return "stale";
+            if (!taskRole(claimOf(room))) return "stale";
             if (np && pair && !await inCollection(pair, home.guid)) return "stale";
             dest = { np: np ?? rec, room };
           }
@@ -1835,7 +1865,7 @@ var plugins = (() => {
           const rec = line.getRecord();
           if (pair && !await inCollection(pair, rec.guid, true)) return "stale";
           const lines = await rec.getLineItems(false);
-          if (pair && !inScope({ claim: claimOf(lines) })) return "stale";
+          if (pair && !taskRole(claimOf(lines))) return "stale";
           const parents = parentSet(lines);
           const kids = lines.filter((l) => l.parent_guid === guid);
           const title = titleOf(line);
@@ -1870,9 +1900,8 @@ ${logRole(kind)}`;
             /** @type {any} */
             entry
           );
-          const show = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "show");
-          const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${show(e.local)}, Vikunja ${show(e.remote)}`;
-          const add = /* @__PURE__ */ __name((t) => createLine(t.rec, null, t.last, kind === "history" ? "text" : "task", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) }), "add");
+          const text = kind === "tombstone" ? `Deleted in ${e.side}: ${e.survivor.title} (${e.reason})` : kind === "conflict" ? `Conflict on ${e.field} of ${e.guid}` : `Kept ${e.field} of ${e.guid}: Thymer ${shown(e.local)}, Vikunja ${shown(e.remote)}`;
+          const add = /* @__PURE__ */ __name((t) => createLine(t.rec, null, t.last, "text", [tx(text)], { [ENTRY_KEY]: JSON.stringify({ kind, entry }) }), "add");
           let tail = logTails.get(key);
           let line = tail ? await add(tail).catch(() => null) : null;
           if (!line || !tail) {
@@ -1889,9 +1918,9 @@ ${logRole(kind)}`;
           );
           logTails.set(key, { rec, last: made });
           if (kind === "conflict") {
-            const local = await createLine(rec, made, null, "task", [tx(`Thymer: ${show(e.local)}`)], { [CHOICE_KEY]: "local" });
+            const local = await createLine(rec, made, null, "text", [tx(`Thymer: ${shown(e.local)}`)], { [CHOICE_KEY]: "local" });
             ok("log", [local]);
-            ok("log", [await createLine(rec, made, local, "task", [tx(`Vikunja: ${show(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
+            ok("log", [await createLine(rec, made, local, "text", [tx(`Vikunja: ${shown(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
           }
           return made.guid;
         },
@@ -1905,16 +1934,23 @@ ${logRole(kind)}`;
             (l) => {
               const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
               if (!e || e.kind !== kind) return [];
-              if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? ticked(l) : null }];
+              const pick = json(l.props?.[PICK_KEY]);
+              if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
               const choices = kids.get(l.guid) ?? [];
               const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== void 0);
               const choice = /* @__PURE__ */ __name((side) => sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1], "choice");
               const local = choice("local");
               const remote = choice("remote");
-              const picked = ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+              const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
               return [{ id: l.guid, entry: e.entry, picked, ...local && remote ? {} : { incomplete: true } }];
             }
           );
+        },
+        async pick(pair, kind, id, side) {
+          const { holder } = await logHolder(pair, kind);
+          const line = holder?.lines.find((l) => l.guid === id && json(l.props?.[ENTRY_KEY])?.kind === kind);
+          if (!line) throw storeError("pick", "the entry is gone");
+          ok("pick", [await line.setMetaProperty(PICK_KEY, JSON.stringify(side ?? true))]);
         },
         async dropLog(pair, kind, ids) {
           const { holder } = await logHolder(pair, kind);
@@ -1958,35 +1994,46 @@ ${logRole(kind)}`;
           return remember(pair, await scanPair(pair));
         },
         async ensureRecords(pair, opts = {}) {
-          const col = await collection(pair);
-          const all = await scanPair(pair);
-          const have = rolesOf(all, pair);
+          const have = rolesOf(await scanPair(pair), pair);
           for (const role of ROLES) {
             if (have[role].length || role === "target" && !opts.activate) continue;
-            const rec = newRecord("ensureRecords", col, `Vikunja sync: ${role === "target" ? "state" : role}`);
+            const rec = newRecord("ensureRecords", await dataCollection(data, "ensureRecords"), `Vikunja sync: ${role === "target" ? "state" : role}`);
             ok("ensureRecords", [await createLine(rec, null, null, "text", [tx(`Vikunja sync (${role}): reserved line, do not edit`)], { [ROLE_KEY]: claimJson(role, pair, role === "target") })]);
           }
           return remember(pair, await scanPair(pair));
         },
-        /** Data an older build left: each top-level task line of the old target record moves into a record of its own. */
+        /**
+         * What an older build left in the pair's collection. Each top-level task line of the old target record moves into a
+         * record of its own; the claim line, with lease and server, into a record of the data collection; the log records
+         * move there whole. One move per claim, so there are never zero or two of them.
+         */
         async migrate(pair) {
           tails.clear();
+          logTails.clear();
           const col = await collection(pair);
-          for (const s of claims(await scanPair(pair), pair, "target")) {
-            for (const l of s.lines) {
-              if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
-              const title = titleOf(l);
-              if (title === null) continue;
-              const rec = newRecord("migrate", col, title);
-              members.delete(pair.collectionGuid);
-              try {
-                ok("migrate", [await l.move(rec, null)]);
-              } catch (e) {
-                await trashIfEmpty(rec);
-                throw e;
+          const all = await scanPair(pair);
+          for (const role of ROLES) {
+            for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
+              const claim = (
+                /** @type {Claim} */
+                s.claim
+              );
+              if (role === "target") {
+                for (const l of s.lines) {
+                  if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
+                  const title = titleOf(l);
+                  if (title !== null) await moveOut(l, col, title);
+                }
               }
+              const home = await dataCollection(data, "migrate");
+              ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
+              if (role === "target") {
+                await moveOut(claim.line, home, "Vikunja sync: state");
+                await trashIfEmpty(s.rec);
+              } else ok("migrate", [await s.rec.moveToCollection(home)]);
             }
           }
+          members.clear();
         },
         async clearRebuild(pair) {
           const target = await claimed(pair, "target");
@@ -2636,8 +2683,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         ["Vikunja Sync: Activate pair", "player-play", () => this.activate()],
         ["Vikunja Sync: Audit", "list-check", () => this.eachPair((p) => this.audit(p))],
         ["Vikunja Sync: Test connection", "plug", () => this.testConnection()],
-        ["Vikunja Sync: Open conflict log", "alert-triangle", () => this.openLog("conflicts")],
-        ["Vikunja Sync: Restore deleted task", "restore", () => this.openLog("tombstones")],
+        ["Vikunja Sync: Open conflict log", "alert-triangle", () => this.openSettings()],
+        ["Vikunja Sync: Restore deleted task", "restore", () => this.openSettings()],
         ["Vikunja Sync: Settings", "settings", () => this.openSettings()]
       ];
       for (const [label, icon, fn] of commands) {
@@ -2911,18 +2958,6 @@ ${planLines(plan)}`, "Confirm")) return;
       if (c.result === "auth" && token === readAuth()?.token) this.haltAuth();
       else this.setStatus(this.lastText);
     }
-    /** @param {"conflicts" | "tombstones"} kind */
-    async openLog(kind) {
-      const pair = (await this.pairsFor())[0];
-      if (!pair) return;
-      const roles = await this.store.roles(pair);
-      const guid = roles[kind][0];
-      if (!guid) return this.show(roles.target.length ? "The record does not exist yet. Run Sync now: an applied sync creates it." : "The record does not exist yet. Run Activate pair first.");
-      const panel = await withTimeout(this.ui.createPanel(), "createPanel");
-      if (!panel) return this.show("Thymer made no panel.");
-      const went = await withTimeout(Promise.resolve(panel.navigateTo({ type: "edit_panel", rootId: guid, subId: null, workspaceGuid: this.getWorkspaceGuid() })), "navigateTo");
-      if (went === false) this.show("Thymer did not open the record.");
-    }
     // ---- settings ----------------------------------------------------------------------
     async openSettings() {
       const panel = await withTimeout(this.ui.createPanel(), "createPanel") ?? this.ui.getActivePanel();
@@ -2945,7 +2980,7 @@ ${planLines(plan)}`, "Confirm")) return;
       if (!root) return;
       this.drawn.add(root);
       panel.setTitle("Vikunja Sync");
-      const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
+      const cols = (await withTimeout(this.data.getAllCollections(), "getAllCollections")).filter((c) => !isDataCollection(c));
       const draft = JSON.parse(JSON.stringify(this.cfg));
       const auth = readAuth();
       const field = /* @__PURE__ */ __name((label, input2) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input2), "field");
@@ -3028,6 +3063,10 @@ ${planLines(plan)}`, "Confirm")) return;
         )));
       }, "draw");
       draw();
+      const logs = h("div");
+      const drawLogs = /* @__PURE__ */ __name(async () => {
+        logs.replaceChildren(...await Promise.all(this.cfg.pairs.map((p) => this.logSection(p, cols.find((c) => c.getGuid() === p.collectionGuid)?.getName() ?? p.collectionGuid, once, drawLogs))));
+      }, "drawLogs");
       root.replaceChildren(
         h("h3", { textContent: "Vikunja Sync" }),
         ...differs ? [differs] : [],
@@ -3044,10 +3083,51 @@ ${planLines(plan)}`, "Confirm")) return;
         once("save", "Save", (button) => this.alone("save", async () => {
           if (await this.saveSettings(draft, token.value)) token.value = "";
         }, button)),
-        h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") })
+        h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") }),
+        logs
       );
+      await drawLogs();
       projects = await this.loadProjects();
       if (!this.unloaded && root.isConnected) draw();
+    }
+    /**
+     * The open conflicts and deleted tasks of a saved pair. A button stores the pick and syncs, which applies it.
+     * @param {Pair} pair @param {string} name
+     * @param {(key: string, label: string, fn: (button: HTMLButtonElement) => Promise<unknown>) => HTMLButtonElement} once
+     * @param {() => Promise<void>} redraw
+     */
+    async logSection(pair, name, once, redraw) {
+      const box = h("div", { style: "margin:12px 0" }, h("h4", { textContent: name }));
+      try {
+        const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
+        const deleted = (await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true).reverse();
+        const titles = new Map(conflicts.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+        const pick = /* @__PURE__ */ __name((label, kind, id, side) => once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
+          try {
+            await this.store.pick(pair, kind, id, side);
+            await this.syncNow(pair);
+          } finally {
+            await redraw();
+          }
+        }, button)), "pick");
+        const section = /* @__PURE__ */ __name((title, rows) => box.append(h("h5", { textContent: title }), ...rows.length ? rows : [h("p", { textContent: "None" })]), "section");
+        section("Conflicts", conflicts.map((r) => h(
+          "div",
+          {},
+          h("span", { textContent: `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)} ` }),
+          pick("Keep Thymer", "conflict", r.id, "local"),
+          pick("Keep Vikunja", "conflict", r.id, "remote")
+        )));
+        section("Deleted tasks", deleted.map((r) => h(
+          "div",
+          {},
+          h("span", { textContent: `${r.entry.survivor.title}, deleted in ${r.entry.side === "thymer" ? "Thymer" : "Vikunja"} (${r.entry.reason}) ` }),
+          pick("Restore", "tombstone", r.id, void 0)
+        )));
+      } catch (e) {
+        box.append(h("p", { textContent: redactText(describe(e)) }));
+      }
+      return box;
     }
     /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
     async loadProjects() {

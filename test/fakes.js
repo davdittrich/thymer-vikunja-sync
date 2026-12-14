@@ -21,6 +21,8 @@ import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, normalize, sameTask } from "../
 import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
+/** The collection of the role records: plugin data, no pair's. A claim names its pair's collection. */
+const DATA = "vikunja-data";
 
 /** @param {unknown} x */
 const clone = (x) => (x === undefined ? x : structuredClone(x));
@@ -133,7 +135,7 @@ const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 /**
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
  *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean }} Line
- * @typedef {{ guid: string, collectionGuid: string, role: string | null, title: string,
+ * @typedef {{ guid: string, collectionGuid: string, claim?: string, role: string | null, title: string,
  *   lease: { instance: string, until: number } | null, server?: string | null,
  *   entries: Array<{ id: string, kind: string, entry: any, picked: any, incomplete?: true }>, rebuild?: boolean }} Rec
  */
@@ -146,9 +148,9 @@ export function fakeStore() {
   const nextGuid = (/** @type {string} */ p) => `${p}${String(++seq).padStart(6, "0")}`;
   const logRole = (/** @type {string} */ kind) => (kind === "tombstone" ? "tombstones" : "conflicts");
 
-  /** @param {Pair} pair @param {string} role */
+  /** A role record added to a pair's collection is an older build's: its claim names no collection. @param {Pair} pair @param {string} role */
   const roleRecords = (pair, role) =>
-    [...records.values()].filter((r) => r.collectionGuid === pair.collectionGuid && r.role === role).sort((a, b) => (a.guid < b.guid ? -1 : 1));
+    [...records.values()].filter((r) => (r.claim ?? r.collectionGuid) === pair.collectionGuid && r.role === role).sort((a, b) => (a.guid < b.guid ? -1 : 1));
   /** @param {Pair} pair */
   const roles = (pair) => ({
     target: roleRecords(pair, "target").map((r) => r.guid),
@@ -326,21 +328,38 @@ export function fakeStore() {
       await hooks.enter("ensureRecords", true);
       for (const role of RECORD_ROLES) {
         if (roles(pair)[role].length || (role === "target" && !opts.activate)) continue;
-        const guid = newRecord(pair.collectionGuid, role, `Vikunja sync: ${role === "target" ? "state" : role}`);
-        /** @type {Rec} */ (records.get(guid)).rebuild = role === "target";
+        const guid = newRecord(DATA, role, `Vikunja sync: ${role === "target" ? "state" : role}`);
+        Object.assign(/** @type {Rec} */ (records.get(guid)), { claim: pair.collectionGuid, rebuild: role === "target" });
         hooks.wrote();
       }
       return roles(pair);
     },
     async migrate(pair) {
       await hooks.enter("migrate", true);
-      for (const old of roleRecords(pair, "target")) {
-        for (const l of [...lines.values()]) {
-          if (l.recordGuid !== old.guid || l.parentGuid !== null || !l.isTask) continue;
-          moveTree(l, newRecord(pair.collectionGuid, null, l.task.title));
+      for (const role of RECORD_ROLES) {
+        for (const old of roleRecords(pair, role).filter((r) => r.collectionGuid === pair.collectionGuid)) {
+          if (role === "target") {
+            for (const l of [...lines.values()]) {
+              if (l.recordGuid !== old.guid || l.parentGuid !== null || !l.isTask) continue;
+              moveTree(l, newRecord(pair.collectionGuid, null, l.task.title));
+              hooks.wrote();
+            }
+            // the claim moves with its lease and server; the old record is a plain one now
+            const state = newRecord(DATA, role, "Vikunja sync: state");
+            Object.assign(/** @type {Rec} */ (records.get(state)), { claim: pair.collectionGuid, lease: old.lease, server: old.server, rebuild: old.rebuild });
+            old.role = null;
+          } else Object.assign(old, { collectionGuid: DATA, claim: pair.collectionGuid });
           hooks.wrote();
         }
       }
+    },
+    async pick(pair, kind, id, side) {
+      await hooks.enter("pick", true);
+      const rec = records.get(roles(pair)[kind === "tombstone" ? "tombstones" : "conflicts"][0] ?? "");
+      const e = rec?.entries.find((x) => x.id === id && x.kind === kind);
+      if (!e) throw storeError("pick", "the entry is gone");
+      e.picked = side ?? true;
+      hooks.wrote();
     },
     async clearRebuild(pair) {
       await hooks.enter("clearRebuild", true);

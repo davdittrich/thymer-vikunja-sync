@@ -57,6 +57,7 @@
  *   log(pair: Pair, kind: LogKind, entry: ConflictEntry | TombstoneEntry): Promise<string>,
  *   readLog(pair: Pair, kind: LogKind): Promise<LogRow[]>,
  *   dropLog(pair: Pair, kind: LogKind, ids: string[]): Promise<void>,
+ *   pick(pair: Pair, kind: "conflict" | "tombstone", id: string, side?: "local" | "remote"): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
  *   ensureRecords(pair: Pair, opts?: { activate?: boolean }): Promise<Roles>,
  *   migrate(pair: Pair): Promise<void>,
@@ -78,7 +79,8 @@
  *   `create` takes an optional record GUID (restores go to the original record) and `roles` and
  *   `ensureRecords` are additions to the design's port list: records and their roles are Thymer
  *   data, and the engine must see them to halt on a missing target or report two claims. `migrate` (an addition) moves
- *   what an older build stored into the current layout; it is idempotent. An `ensureRecords` that
+ *   what an older build stored into the current layout; it is idempotent. `pick` (an addition) stores the user's choice
+ *   on a log entry, a side for a conflict and nothing for a tombstone; `readLog` returns it as `picked`. An `ensureRecords` that
  *   creates the target sets `Roles.rebuild`; `clearRebuild` (an addition) removes it (bj6.99).
  *
  * @typedef {{

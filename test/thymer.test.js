@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createTaskStore, recordCollection } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
-import { FORGOTTEN, newCache, sync } from "../src/engine.js";
+import { FORGOTTEN, newCache, releaseLease, sync, takeLease } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
 
 /**
@@ -53,7 +53,7 @@ const day = (y, m, d) => seg("datetime", FakeDateTime.dateOnly(y, m - 1, d).valu
 function fakeSdk() {
   let seq = 0;
   const gid = (/** @type {string} */ p) => `${p}${String(++seq).padStart(4, "0")}`;
-  /** @type {Array<{ guid: string, name: string }>} */ const cols = [];
+  /** @type {Array<{ guid: string, name: string, conf: any }>} */ const cols = [];
   /** @type {Map<string, { guid: string, name: string, col: string, kids: Map<string | null, string[]> }>} */ const recs = new Map();
   /** @type {Map<string, Raw>} */ const lines = new Map();
   /** @type {Map<string, any>} */ const inject = new Map();
@@ -163,6 +163,7 @@ function fakeSdk() {
         recs.delete(guid);
         recObjs.delete(guid);
       }),
+      moveToCollection: async (/** @type {any} */ col) => write("moveToCollection", guid, () => { r.col = col.getGuid(); return true; }),
       getLineItems: async () => {
         reads.getLineItems++;
         const all = flat(guid);
@@ -181,17 +182,27 @@ function fakeSdk() {
     };
   }
 
+  /** @param {{ guid: string, name: string, conf: any }} c */
+  const colObj = (c) => ({
+    getGuid: () => c.guid, getName: () => c.conf.name ?? c.name,
+    getConfiguration: () => structuredClone(c.conf),
+    saveConfiguration: async (/** @type {any} */ conf) => write("saveConfiguration", c.guid, () => { c.conf = structuredClone(conf); return true; }),
+    getAllRecords: async () => (reads.getAllRecords++, [...recs.values()]).filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
+    createRecord: (/** @type {string} */ name) => {
+      if (inject.get("createRecord") === null) return null;
+      const g = gid("r");
+      recs.set(g, { guid: g, name, col: c.guid, kids: new Map() });
+      return g;
+    },
+  });
+
   const data = {
-    getAllCollections: async () => cols.map((c) => ({
-      getGuid: () => c.guid, getName: () => c.name,
-      getAllRecords: async () => (reads.getAllRecords++, [...recs.values()]).filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
-      createRecord: (/** @type {string} */ name) => {
-        if (inject.get("createRecord") === null) return null;
-        const g = gid("r");
-        recs.set(g, { guid: g, name, col: c.guid, kids: new Map() });
-        return g;
-      },
-    })),
+    getAllCollections: async () => cols.map(colObj),
+    createCollection: async () => write("createCollection", null, () => {
+      const c = { guid: gid("c"), name: "New collection", conf: { custom: {} } };
+      cols.push(c);
+      return colObj(c);
+    }),
     getRecord: (/** @type {string} */ g) => (recs.has(g) ? recObj(g) : null),
     getLineItem: async (/** @type {string} */ g) => { const r = lines.get(g); if (!r || hidden.has(g)) return null; reads.lineSnapshots++; return view(r); },
   };
@@ -202,7 +213,9 @@ function fakeSdk() {
     /** @param {string} op @param {any} v  false or null makes the setter fail; an Error makes it throw; undefined clears */
     inject: (op, v) => (v === undefined ? inject.delete(op) : inject.set(op, v)),
     reset: () => { calls.length = 0; deletes.length = 0; created.length = 0; },
-    /** @param {string} guid */ addCollection(guid) { cols.push({ guid, name: guid }); },
+    /** @param {string} guid */ addCollection(guid) { cols.push({ guid, name: guid, conf: { custom: {} } }); },
+    /** The collections marked as plugin data. */ dataCollections: () => cols.filter((c) => c.conf.custom?.vikunjaSyncData === true),
+    /** @param {string} rec */ colOf: (rec) => recs.get(rec)?.col,
     /** @param {string} guid */ hide(guid) { hidden.add(guid); },
     /** PluginRecord.moveToCollection (types.d.ts), done by the user. @param {string} rec @param {string} col */ moveRecord(rec, col) { /** @type {any} */ (recs.get(rec)).col = col; },
     /** @param {string} col @param {string} [name] */ addRecord(col, name = "rec") { const g = gid("r"); recs.set(g, { guid: g, name, col, kids: new Map() }); return g; },
@@ -249,8 +262,9 @@ async function world(o = {}) {
   const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
   await store.ensureRecords(pair, o.noTarget ? {} : { activate: true });
   const roles = await store.roles(pair);
-  const target = /** @type {string} */ (roles.target[0]);
-  return { t, store, pair, target, top: () => t.kids(target).slice(1), conflicts: /** @type {string} */ (roles.conflicts[0]), tombstones: /** @type {string} */ (roles.tombstones[0]) };
+  // `target`: a record of the pair's collection to put lines in; `state`: the record that claims the target role
+  const target = t.addRecord("C1", "Inbox");
+  return { t, store, pair, target, state: /** @type {string} */ (roles.target[0]), top: () => t.kids(target), conflicts: /** @type {string} */ (roles.conflicts[0]), tombstones: /** @type {string} */ (roles.tombstones[0]) };
 }
 
 /** @param {World} w @param {string} guid */
@@ -261,6 +275,8 @@ const cur = async (w, guid) => (await row(w, guid)).task;
 const isStore = (e, cls = "store") => typeof e === "object" && e !== null && e.class === cls && typeof e.op === "string" && typeof e.message === "string";
 /** @param {World} w @param {string} guid */
 const segs = (w, guid) => w.t.raw(guid).segments;
+/** A log line as an older build wrote it, ticked: a task line, done. @param {World} w @param {string} guid */
+const oldTick = (w, guid) => Object.assign(w.t.raw(guid), { type: "task", status: "done" });
 /** @param {World} w @param {string} guid */
 const writesTo = (w, guid) => w.t.calls.filter((c) => c.guid === guid).map((c) => c.op);
 
@@ -473,7 +489,7 @@ describe("Thymer adapter: titled links (bj6.53)", () => {
 });
 
 describe("Thymer adapter: lookups of lines the SDK misses scan once per run (bj6.59)", () => {
-  /** 5 collections x 10 records (plus the 3 role records of C1). */
+  /** 5 collections x 10 records (plus the 3 role records in the data collection and the Inbox of `world`). */
   async function wide() {
     const w = await world();
     for (const c of ["C3", "C4", "C5"]) w.t.addCollection(c);
@@ -481,13 +497,13 @@ describe("Thymer adapter: lookups of lines the SDK misses scan once per run (bj6
     return w;
   }
 
-  it("10 misses read the workspace once: getAllRecords <= 5, getLineItems <= 53", async () => {
+  it("10 misses read the workspace once: getAllRecords <= 6 (one per collection), getLineItems <= 54 (one per record)", async () => {
     const w = await wide();
     w.t.reads.getAllRecords = 0;
     w.t.reads.getLineItems = 0;
     for (let i = 0; i < 10; i++) assert.equal(await w.store.locate(w.pair, `nope${i}`), "gone");
-    assert.ok(w.t.reads.getAllRecords <= 5, `getAllRecords ${w.t.reads.getAllRecords}`);
-    assert.ok(w.t.reads.getLineItems <= 53, `getLineItems ${w.t.reads.getLineItems}`);
+    assert.ok(w.t.reads.getAllRecords <= 6, `getAllRecords ${w.t.reads.getAllRecords}`);
+    assert.ok(w.t.reads.getLineItems <= 54, `getLineItems ${w.t.reads.getLineItems}`);
   });
 
   it("the scan covers every collection: a hidden line of another collection is elsewhere, of this one in-scope", async () => {
@@ -800,7 +816,7 @@ describe("Thymer adapter: create", () => {
     const meta = { v: 1, vikunjaId: 1, base: t };
     const other = w.t.addRecord("C1");
     assert.equal((await row(w, await w.store.create(w.pair, t, meta, null, other))).recordGuid, other);
-    for (const bad of [w.t.addRecord("C2"), w.target, w.conflicts, w.tombstones, "nope", null]) {
+    for (const bad of [w.t.addRecord("C2"), w.state, w.conflicts, w.tombstones, "nope", null]) {
       const rec = (await row(w, await w.store.create(w.pair, t, meta, null, bad))).recordGuid;
       assert.notEqual(rec, bad);
       assert.equal(w.t.name(rec), "R");
@@ -1020,7 +1036,7 @@ describe("Thymer adapter: records, locate, lease", () => {
     assert.equal(await w.store.lease(w.pair), null);
     await w.store.setLease(w.pair, { instance: "A", until: 5 });
     assert.deepEqual(await w.store.lease(w.pair), { instance: "A", until: 5, server: null });
-    const held = w.t.kids(w.target).map((g) => w.t.raw(g)).filter((r) => r.props[LEASE]);
+    const held = w.t.kids(w.state).map((g) => w.t.raw(g)).filter((r) => r.props[LEASE]);
     assert.equal(held.length, 1);
     assert.ok(held[0]?.props[ROLE]);
     await w.store.setLease(w.pair, { instance: "B", until: 9 });
@@ -1053,17 +1069,17 @@ describe("Thymer adapter: logs", () => {
     assert.equal(w.t.kids(now).length, 2);
   });
 
-  it("a conflict is a line in the conflict record with the two values as task lines; ticks map to picked", async () => {
+  it("a conflict is a text line in the conflict record with the two values below it; an old ticked task still reads as the pick", async () => {
     const w = await world();
     const id = await w.store.log(w.pair, "conflict", conflict);
     const [local, remote] = w.t.kids(w.conflicts, id);
     assert.equal(w.t.kids(w.conflicts, id).length, 2);
-    assert.ok(w.t.raw(/** @type {string} */ (local)).type === "task");
+    assert.deepEqual([id, local, remote].map((g) => w.t.raw(/** @type {string} */ (g)).type), ["text", "text", "text"], "no task in Journal or Upcoming");
     const pick = async () => (await w.store.readLog(w.pair, "conflict"))[0];
     assert.deepEqual(await pick(), { id, entry: conflict, picked: null });
-    w.t.raw(/** @type {string} */ (local)).status = "done";
+    oldTick(w, /** @type {string} */ (local));
     assert.equal((await pick())?.picked, "local");
-    w.t.raw(/** @type {string} */ (remote)).status = "done";
+    oldTick(w, /** @type {string} */ (remote));
     assert.equal((await pick())?.picked, "both");
     w.t.raw(/** @type {string} */ (local)).status = "none";
     assert.equal((await pick())?.picked, "remote");
@@ -1095,13 +1111,29 @@ describe("Thymer adapter: logs", () => {
     assert.deepEqual(w.t.kids(w.conflicts).filter((g) => w.t.raw(g).props["davdittrich.vikunja-sync.entry"]), [a, b, c]);
   });
 
-  it("a tombstone is a task line in the tombstone record; its tick is picked", async () => {
+  it("a tombstone is a text line in the tombstone record; an old ticked task reads as picked", async () => {
     const w = await world();
     const id = await w.store.log(w.pair, "tombstone", tomb);
-    assert.equal(w.t.raw(id).rec, w.tombstones);
+    assert.deepEqual([w.t.raw(id).rec, w.t.raw(id).type], [w.tombstones, "text"]);
     assert.deepEqual((await w.store.readLog(w.pair, "tombstone"))[0], { id, entry: tomb, picked: false });
-    w.t.raw(id).status = "done";
+    oldTick(w, id);
     assert.equal((await w.store.readLog(w.pair, "tombstone"))[0]?.picked, true);
+  });
+
+  it("pick is meta on the entry line, and wins over old ticks; a gone entry is a StoreError", async () => {
+    const w = await world();
+    const id = await w.store.log(w.pair, "conflict", conflict);
+    const stone = await w.store.log(w.pair, "tombstone", tomb);
+    oldTick(w, /** @type {string} */ (w.t.kids(w.conflicts, id)[0]));
+    w.t.reset();
+    await w.store.pick(w.pair, "conflict", id, "remote");
+    await w.store.pick(w.pair, "tombstone", stone);
+    assert.deepEqual(w.t.calls, [{ op: "setMetaProperty", guid: id }, { op: "setMetaProperty", guid: stone }]);
+    assert.equal((await w.store.readLog(w.pair, "conflict"))[0]?.picked, "remote");
+    assert.equal((await w.store.readLog(w.pair, "tombstone"))[0]?.picked, true);
+    for (const [kind, gone] of /** @type {const} */ ([["conflict", "nope"], ["tombstone", id]])) {
+      await assert.rejects(w.store.pick(w.pair, kind, gone), (/** @type {any} */ e) => isStore(e) && e.op === "pick", kind);
+    }
   });
 
   it("log entries are never listed as tasks", async () => {
@@ -1170,7 +1202,7 @@ describe("Thymer adapter under the engine", () => {
     const r = await e.go();
     assert.equal(r.halted, undefined);
     assert.equal(r.counts.created, 200);
-    assert.ok(w.t.reads.getAllRecords <= 3, `getAllRecords ${w.t.reads.getAllRecords}`);
+    assert.ok(w.t.reads.getAllRecords <= 4, `getAllRecords ${w.t.reads.getAllRecords}`); // a scan reads the pair's and the data collection
     assert.ok(w.t.reads.getLineItems <= 250, `getLineItems ${w.t.reads.getLineItems}`);
   });
 
@@ -1392,7 +1424,7 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
     const [local, remote] = w.t.kids(w.conflicts, id);
     await (await view(w, /** @type {string} */ (remote))).move(await view(w, id), null);
     assert.deepEqual(w.t.kids(w.conflicts, id), [remote, local]);
-    w.t.raw(/** @type {string} */ (remote)).status = "done";
+    oldTick(w, /** @type {string} */ (remote));
     assert.equal((await w.store.readLog(w.pair, "conflict"))[0]?.picked, "remote");
     for (const k of w.t.kids(w.conflicts, id)) delete w.t.raw(k).props[CHOICE];
     assert.equal((await w.store.readLog(w.pair, "conflict"))[0]?.picked, "local", "no side marks: the first choice is local");
@@ -1480,7 +1512,7 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
     assert.equal(await w.store.server(w.pair), null);
     await w.store.setServer(w.pair, "https://v.example/api/v1");
     assert.equal(await w.store.server(w.pair), "https://v.example/api/v1");
-    const claimLine = /** @type {string} */ (w.t.kids(w.target)[0]);
+    const claimLine = /** @type {string} */ (w.t.kids(w.state)[0]);
     assert.equal(JSON.parse(w.t.raw(claimLine).props[SERVER]), "https://v.example/api/v1");
     assert.ok(!w.t.raw(claimLine).props[ROLE].includes("v.example"), "never inside the role JSON");
     await w.store.clearRebuild(w.pair);
@@ -1501,7 +1533,7 @@ describe("Thymer adapter: round F (bj6.196, .199, .200, .203, .204, .215, .216)"
     const r = await w.store.create(w.pair, task({ title: "R" }), { v: 1, restores: "x" }, null);
     const away = w.t.addLine(w.t.addRecord("C2"), { props: { [META]: JSON.stringify(m(3)) } });
     const stone = await w.store.log(w.pair, "tombstone", tomb);
-    w.t.raw(stone).status = "done";
+    oldTick(w, stone);
     await w.store.log(w.pair, "conflict", conflict);
     const hist = await w.store.log(w.pair, "history", conflict);
     await w.store.setServer(w.pair, "https://old/api/v1");
@@ -1735,18 +1767,39 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal((await w.store.list(w.pair)).length, 0);
   });
 
-  /** Two linked top-level tasks, one with a note and a sub-task, in the old target record of a synced pair. */
-  async function old() {
-    const w = await world();
+  /** The layout an older build left: the three role records in the pair's collection, claims without a collection. */
+  function legacy() {
+    const t = fakeSdk();
+    t.addCollection("C1");
+    const store = createTaskStore(/** @type {any} */ (t.sdk));
+    /** @type {Pair} */
+    const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
+    const [target, conflicts, tombstones] = /** @type {const} */ ([["Vikunja: P", "target"], ["Vikunja sync: conflicts", "conflicts"], ["Vikunja sync: tombstones", "tombstones"]]).map(([name, role]) => {
+      const rec = t.addRecord("C1", name);
+      t.claim(rec, role);
+      return rec;
+    });
+    return /** @type {World} */ (/** @type {unknown} */ ({ t, store, pair, target, conflicts, tombstones }));
+  }
+  const conflict = { guid: "g1", vikunjaId: 3, field: /** @type {const} */ ("title"), local: "mine", remote: "theirs" };
+
+  /** A synced pair in the old layout: two top-level tasks, one with a note and a sub-task, in the target record. */
+  async function old(mineToo = true) {
+    const w = legacy();
     const e = engine(w);
+    const claim = /** @type {string} */ (w.t.kids(w.target)[0]);
     const a = w.t.addLine(w.target, { segments: [tx("Alpha")] });
     w.t.addLine(w.target, { type: "text", parent: a, segments: [tx("note")] });
     const sub = w.t.addLine(w.target, { parent: a, segments: [tx("Sub")] });
     const b = w.t.addLine(w.target, { segments: [tx("Beta")] });
-    const mine = w.t.addLine(w.target, { type: "text", segments: [tx("my note")] });
+    const mine = mineToo ? w.t.addLine(w.target, { type: "text", segments: [tx("my note")] }) : "";
     assert.equal((await e.go({ allowInitialMatch: true })).halted, undefined);
-    return { w, e, a, sub, b, mine };
+    const entry = await w.store.log(w.pair, "conflict", conflict);
+    await w.store.setLease(w.pair, { instance: "A", until: 5 });
+    return { w, e, claim, a, sub, b, mine, entry };
   }
+  /** @param {World} w */
+  const count = async (w) => (await (await w.t.data.getAllCollections())[0]?.getAllRecords())?.length;
 
   it("migrate moves each top-level task line with its meta and children into its own note, once", async () => {
     const { w, e, a, sub, b, mine } = await old();
@@ -1754,11 +1807,11 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     await w.store.migrate(w.pair);
     const [ra, rb] = [w.t.raw(a).rec, w.t.raw(b).rec];
     assert.deepEqual([w.t.name(ra), w.t.name(rb)], ["Alpha", "Beta"]);
-    assert.deepEqual([w.t.kids(ra), w.t.kids(rb)], [[a], [b]]);
+    assert.deepEqual([w.t.colOf(ra), w.t.kids(ra), w.t.kids(rb)], ["C1", [a], [b]]);
     assert.equal(w.t.raw(a).props[META], meta);
     assert.equal(w.t.raw(sub).rec, ra);
     assert.equal(w.t.kids(ra, a).length, 2);
-    assert.deepEqual(w.top(), [mine], "the claim line and the user's own lines stay");
+    assert.deepEqual([w.t.kids(w.target), w.t.name(w.target)], [[mine], "Vikunja: P"], "the user's own lines stay");
     w.t.reset();
     await w.store.migrate(w.pair);
     assert.deepEqual(w.t.calls, [], "the second time writes nothing");
@@ -1768,14 +1821,82 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual([w.t.calls, e.remote.writes, e.remote.tasks(1).length], [[], 0, 3]);
   });
 
+  it("migrate moves the claim line with lease and server, and the log records, to the data collection", async () => {
+    const { w, claim, entry } = await old(false);
+    const before = await w.store.roles(w.pair);
+    await w.store.migrate(w.pair);
+    const [data] = w.t.dataCollections();
+    assert.ok(data);
+    const state = w.t.raw(claim).rec;
+    assert.deepEqual([w.t.name(state), w.t.colOf(state), w.t.name(w.target)], ["Vikunja sync: state", data.guid, undefined], "the emptied record is trashed");
+    assert.deepEqual([w.t.colOf(w.conflicts), w.t.colOf(w.tombstones)], [data.guid, data.guid]);
+    assert.deepEqual(await w.store.roles(w.pair), { ...before, target: [state] });
+    assert.deepEqual(await w.store.lease(w.pair), { instance: "A", until: 5, server: "https://v.example" });
+    assert.deepEqual((await w.store.readLog(w.pair, "conflict")).map((x) => x.id), [entry]);
+  });
+
+  it("a lease taken before migrate is released after the claim line moved", async () => {
+    const { w, claim } = await old(false);
+    const deps = { store: w.store, instance: "A", now: () => 10, sleep: async () => {} };
+    assert.ok(await takeLease(w.pair, deps));
+    await w.store.migrate(w.pair);
+    assert.equal((await w.store.lease(w.pair))?.instance, "A", "the lease travels with the claim line");
+    await releaseLease(w.pair, deps);
+    assert.equal(w.t.raw(claim).props[LEASE], undefined);
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
-    const { w, a } = await old();
-    const count = async () => (await (await w.t.data.getAllCollections())[0]?.getAllRecords())?.length;
-    const before = await count();
+    const { w, a, claim } = await old(false);
+    const before = await count(w);
     w.t.inject("move", null);
     await assert.rejects(w.store.migrate(w.pair), (/** @type {any} */ e) => isStore(e) && e.op === "migrate");
     assert.equal(w.t.raw(a).rec, w.target);
-    assert.equal(await count(), before);
+    assert.equal(await count(w), before);
+    const bare = legacy(); // only the claim line to move
+    w.t.inject("move", undefined);
+    bare.t.inject("move", null);
+    await assert.rejects(bare.store.migrate(bare.pair), (/** @type {any} */ e) => isStore(e) && e.op === "migrate");
+    assert.deepEqual((await bare.store.roles(bare.pair)).target, [bare.target]);
+    const [data] = await bare.t.data.getAllCollections().then((all) => all.filter((c) => c.getGuid() !== "C1"));
+    assert.equal((await data?.getAllRecords())?.length, 0);
+    assert.ok(claim);
+  });
+});
+
+describe("Thymer adapter: plugin data stays out of the user's collection (thymer-todo-ywe)", () => {
+  it("the role records live in one hidden data collection, made once and shared by pairs", async () => {
+    const w = await world();
+    await w.store.ensureRecords({ ...w.pair, id: "q", collectionGuid: "C2" }, { activate: true });
+    const marked = w.t.dataCollections();
+    assert.equal(marked.length, 1);
+    assert.deepEqual(marked[0]?.conf, { custom: { vikunjaSyncData: true }, name: "Vikunja Sync data", sidebar_display_mode: { mode: "hidden_completely" }, show_sidebar_items: false, show_cmdpal_items: false });
+    assert.deepEqual([w.state, w.conflicts, w.tombstones].map((r) => w.t.colOf(r)), Array(3).fill(marked[0]?.guid));
+  });
+
+  it("a claim belongs to the collection it names: two pairs on one project do not share records", async () => {
+    const w = await world();
+    const other = { ...w.pair, id: "q", collectionGuid: "C2" };
+    assert.deepEqual((await w.store.roles(other)).target, []);
+    const theirs = await w.store.ensureRecords(other, { activate: true });
+    assert.deepEqual((await w.store.roles(w.pair)).target, [w.state]);
+    assert.notEqual(theirs.target[0], w.state);
+  });
+
+  it("a task line in a data record is out of scope", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.state, { segments: [tx("A")] });
+    assert.deepEqual(await w.store.list(w.pair), []);
+    assert.equal(await w.store.locate(w.pair, g), "elsewhere");
+    assert.equal(await w.store.update(g, { title: "B" }, task({ title: "A" }), undefined, w.pair), "stale");
+  });
+
+  it("a data collection that Thymer refuses to mark is a StoreError", async () => {
+    const t = fakeSdk();
+    t.addCollection("C1");
+    const store = createTaskStore(/** @type {any} */ (t.sdk));
+    t.inject("saveConfiguration", false);
+    const pair = /** @type {Pair} */ ({ id: "p", collectionGuid: "C1", projectId: 1 });
+    await assert.rejects(store.ensureRecords(pair, { activate: true }), (/** @type {any} */ e) => isStore(e) && e.op === "ensureRecords");
   });
 });
 

@@ -1573,7 +1573,7 @@ describe("G10: request counts match each row of the budget table", () => {
     await store.ensureRecords(pair, { activate: true });
     await store.clearRebuild(pair);
     await store.setServer(pair, BASE);
-    const target = /** @type {string} */ ((await store.roles(pair)).target[0]);
+    const target = store.addRecord("C1");
     const guids = Array.from({ length: n }, (_, i) => {
       const t = task({ title: `T${i}`, labels: ["known"] });
       const guid = store.seed(target, t);

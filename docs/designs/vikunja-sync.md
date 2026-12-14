@@ -105,8 +105,10 @@ the goal fails. The goal's test must rule out its false pass.
     user turned on real deletion for the pair. Every removal writes a tombstone first (a retried removal
     reuses its unticked one). A tombstone holds
     the surviving side's current task and, when Thymer survives, the last
-    synced state. "Restore deleted task" opens the tombstone record; ticking a
-    tombstone restores the task. Child tasks of a deleted line are moved up,
+    synced state. The settings panel lists tombstones; "Restore" picks one and
+    restores the task.
+
+    Child tasks of a deleted line are moved up,
     never deleted with it. Limits: an edit made after the last sync and
     deleted on the same side is not recoverable by the plugin (Thymer's undo
     covers the Thymer side); a task restored in Vikunja gets a new ID and
@@ -275,7 +277,7 @@ pair's links.
 *   **Given**: A linked task; real deletion is off (the default).
 *   **When**: The user deletes the line in Thymer and syncs.
 *   **Then**: The Vikunja task gets the label `thymer-deleted` and is parked,
-    not removed. A tombstone appears. Ticking it recreates the Thymer line,
+    not removed. A tombstone appears. Restoring it recreates the Thymer line,
     links it to the same Vikunja task and removes the label.
 
 ### CUJ 5: A mass deletion
@@ -525,7 +527,7 @@ here *(unmeasured)*.
         field waits in the log.
     *   no base (meta lost or unreadable): every differing field is a
         conflict.
-4.  **Plan** the writes, including the user's ticked conflict picks and
+4.  **Plan** the writes, including the user's conflict picks and picked
     tombstones. Each planned write records the values it expects on both
     sides. A dry run returns the plan here.
 5.  **Gate.** A plan without writes ends here, unless the run must still clear
@@ -615,22 +617,43 @@ address.
 ### Conflicts
 
 The conflict log is the only conflict state. Each open conflict is a line in
-the pair's conflict record, one per task and field, with two task lines below
-it: the Thymer value and the Vikunja value as they were when logged. On each
+the pair's conflict record, one per task and field, with two text lines below
+it: the Thymer value and the Vikunja value as they were when logged. The pick
+is line meta on the entry (`pick`); an older build's ticked task reads as a
+pick too. Log lines are text lines, so no log entry shows as a task. On each
 run:
 
-*   exactly one value ticked, and both sides still hold the logged values:
-    apply it to both sides and remove the entry;
-*   one ticked, but a side changed since: rewrite the entry with the current
-    values and clear the tick;
-*   both or neither ticked: no pick; the entry stays;
+*   a side is picked, and both sides still hold the logged values: apply it to
+    both sides and remove the entry;
+*   picked, but a side changed since: rewrite the entry with the current values,
+    without the pick;
+*   no pick: the entry stays;
 *   the two sides now agree (edited by hand): remove the entry.
 
 With a preferred side, losing values are written as plain history lines,
 newest 500 per pair. An open conflict leaves the log only when you pick a side,
 when the two sides agree, or when a preferred side settles it (the history keeps
-both values). "Open
-conflict log" opens the record.
+both values).
+
+The settings panel lists two things per pair. Open conflicts show the task
+title, the field and both values, with "Keep Thymer" and "Keep Vikunja". Deleted
+tasks show the title and the reason, with "Restore". A button stores the pick
+and starts a sync. "Open conflict log" and
+"Restore deleted task" open the panel.
+
+### Plugin data
+
+The role records live in a *data collection*, marked by the configuration field
+`custom.vikunjaSyncData`. The plugin creates it on first use
+(`data.createCollection`, `saveConfiguration`) as "Vikunja Sync data", hidden
+from the sidebar and the command palette. No pair can select it.
+
+A scan reads the pair's records and the plugin data. Only the pair's own records
+hold tasks. A role claim names its pair (`collectionGuid`). A claim that an
+older build wrote has no such field and counts only in the pair's records.
+
+`migrate` moves an older build's state claim line into a fresh page of the data
+collection. The two log records move there whole.
 
 ### First run
 
@@ -719,8 +742,7 @@ The status texts are "the server of the linked tasks is not confirmed: run Activ
 Activate pair matches by title and due date), "activation not finished"
 (`incomplete`) and "stopped: the plugin was unloaded" (`cancelled`).
 
-A refused configuration save shows "Thymer did not save the configuration." A
-log record that does not open shows "Thymer did not open the record."
+A refused configuration save shows "Thymer did not save the configuration."
 
 ### Concurrency
 
@@ -794,7 +816,7 @@ log record that does not open shows "Thymer did not open the record."
 | Thymer GUID | marker on each Vikunja task | travels with the task |
 | Record role (target, conflicts, tombstones) and lease | meta properties on a reserved first line of each record (records take no meta, Q2) | shared; found by role, the lowest GUID winning if two claim one role |
 | Server address the links belong to | meta property on the reserved first line of the target record | shared; links made on one server name other tasks on another |
-| Conflicts, history, tombstones | lines in the two log records | visible without a special screen |
+| Conflicts, history, tombstones | text lines in the two log records of the data collection | out of the user's notes and task views; the settings panel shows conflicts and tombstones |
 
 ### Milestone 0: diagnostics
 
@@ -1120,10 +1142,11 @@ says otherwise:
 | `davdittrich.vikunja-sync.lastFull.<pairId>` | `localStorage` | epoch ms |
 | `davdittrich.vikunja-sync.diag` | `localStorage` | diagnostics temporary IDs |
 | `davdittrich.vikunja-sync` | line meta | `Meta` JSON |
-| `davdittrich.vikunja-sync.role` | meta of the reserved first line of the record (Q2: records take no meta) | `{ role, projectId, rebuild? }`, role one of `target`, `conflicts`, `tombstones`; `rebuild` only on a target |
+| `davdittrich.vikunja-sync.role` | meta of the reserved first line of the record (Q2: records take no meta) | `{ role, projectId, collectionGuid, rebuild? }`, role one of `target`, `conflicts`, `tombstones`; `rebuild` only on a target |
 | `davdittrich.vikunja-sync.lease` | meta of the reserved first line of the target record | `{ instance, until }` |
 | `davdittrich.vikunja-sync.entry` | log line meta | `{ kind, entry }` JSON; `entry` is a `ConflictEntry` (also for history) or a `TombstoneEntry` |
 | `davdittrich.vikunja-sync.choice` | meta of a conflict choice line | `"local"` or `"remote"` |
+| `davdittrich.vikunja-sync.pick` | meta of a log entry line | `"local"` or `"remote"` (conflict), `true` (tombstone) |
 
 Records take no meta (Q2), so a reserved first line in the record carries this
 JSON as line meta. The key `davdittrich.vikunja-sync.server` on the reserved
@@ -1196,6 +1219,7 @@ TaskStore (src/thymer.js; fake in test/fakes.js)
                                                       choice line missing
   dropLog(pair, kind, ids: string[])                 children first; one read of the
                                                       log record per call
+  pick(pair, "conflict" | "tombstone", id, side?)    the user's choice on a log entry
   roles(pair)                   → Roles
   ensureRecords(pair, { activate?: boolean }?) → Roles
                                 creates a missing log record; creates the target
@@ -1268,7 +1292,7 @@ shown (including `"stale"`), and rejects only with a `StoreError` or a
 `RemoteError`. `test/contract.js` runs the same cases against each fake and
 its adapter, so both report failures the same way.
 
-Ticked log entries are planned in step 4 and executed only in step 6 of an
+Picked log entries are planned in step 4 and executed only in step 6 of an
 `apply` run. `engine.sync` catches `StoreError` and `RemoteError` and returns
 `halted: "error"` with them in `errors`.
 
@@ -1296,10 +1320,10 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
         | --- | --- | --- | --- |
         | Sync now | full | apply | `confirmedPlan` (the plan of the breaker halt) after the user confirms the list (20 lines at most, then "and N more"); a plan that grew meanwhile halts as `plan-changed` |
         | Dry run | full | dry | — |
-        | Activate pair | full | dry, then apply | asks for the target record, creates the log records; `allowInitialMatch: true` and `confirmedPlan`; sets `active` after success |
+        | Activate pair | full | dry, then apply | asks to create the sync records; `allowInitialMatch: true` and `confirmedPlan`; sets `active` after success |
         | Audit | — | — | `engine.audit` |
         | Test connection | — | — | `remote.check()` |
-        | Open conflict log, Restore deleted task | — | — | open the log record |
+        | Open conflict log, Restore deleted task | — | — | open the settings panel |
         | Settings | — | — | opens the settings panel |
 
     *   Scheduling: every event (load, focus, becoming visible or hidden,
@@ -1483,8 +1507,8 @@ Ticked log entries are planned in step 4 and executed only in step 6 of an
     | `remove` | with a pair, re-read the collection's records; `move` each child task line up one level; `delete()` each leaf note line; `delete()` the line |
     | `lease`, `setLease` | `setMetaProperty("davdittrich.vikunja-sync.lease", json)` on the reserved first line of the target record (Q2: records take no meta) |
     | `server`, `setServer`, `forgetLinks` | `setMetaProperty("davdittrich.vikunja-sync.server", json)` on the same line; `forgetLinks` also clears line meta, rewrites tombstone entries and deletes conflict entries |
-    | `roles`, `ensureRecords` | scan of the collection's records for the role property of each reserved line; `createRecord`, then `createLineItem` for the reserved line with `davdittrich.vikunja-sync.role` |
-    | `log`, `readLog`, `dropLog` | `createLineItem` and `getTaskStatus` in the log records; `delete()` children first *(unverified: Q2 for entry meta)* |
+    | `roles`, `ensureRecords` | scan of the pair's and the data collections for the role property of each reserved line; `createRecord` in the data collection, then `createLineItem` for the reserved line with `davdittrich.vikunja-sync.role` |
+    | `log`, `readLog`, `pick`, `dropLog` | `createLineItem`, `setMetaProperty` for the pick and `getTaskStatus` for an old tick in the log records; `delete()` children first *(unverified: Q2 for entry meta)* |
 
 #### 11. `./test/fakes.js` (Create)
 
