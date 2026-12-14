@@ -778,6 +778,30 @@ describe("Vikunja adapter: get, update", () => {
     eq(s.log.length, 1);
     eq(s.log[0]?.body.description, "");
   });
+
+  it("priority: read from the task, sent on create only when set, put on update only when changed", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, { priority: 3 });
+    const { remote } = make(s);
+    eq((await remote.get(id)).task.priority, 3);
+    s.log.length = 0;
+    await remote.create(1, task(), null);
+    eq("priority" in s.log[0]?.body, false);
+    s.log.length = 0;
+    await remote.create(1, task({ priority: 2 }), null);
+    eq(s.log[0]?.body.priority, 2);
+    const cur = (await remote.get(id)).task;
+    eq(await remote.update(id, { title: "B" }, cur), "done");
+    eq(s.raw(id).priority, 3);
+    eq(await remote.update(id, { priority: 5 }, (await remote.get(id)).task), "done");
+    eq(s.raw(id).priority, 5);
+    s.raw(id).priority = 1;
+    eq(await remote.update(id, { title: "C" }, { ...cur, title: "B", priority: 5 }), "stale");
+    // a base from an older build holds no priority: it is not compared
+    const { priority, ...old } = (await remote.get(id)).task;
+    eq(await remote.update(id, { title: "C" }, old), "done");
+    eq(s.raw(id).priority, 1);
+  });
 });
 
 // ---------------------------------------------------------------- marker, reserved labels, park

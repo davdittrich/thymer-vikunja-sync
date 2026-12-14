@@ -17,7 +17,7 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
-import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, normalize, sameTask } from "../src/engine.js";
+import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, comparable, normalize, sameTask } from "../src/engine.js";
 import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -159,6 +159,8 @@ export function fakeStore() {
     rebuild: roleRecords(pair, "target")[0]?.rebuild === true,
     server: roleRecords(pair, "target")[0]?.server ?? null,
   });
+  /** The line as the adapter reads it: a field the line has no value for comes from its link. @param {Line} l */
+  const seen = (l) => normalize({ ...l.task, parent: null, priority: l.task.priority ?? l.meta?.base?.priority });
   /** @param {Line} l @param {Pair} pair */
   const inScope = (l, pair) => {
     const r = records.get(l.recordGuid);
@@ -182,7 +184,7 @@ export function fakeStore() {
       return [...lines.values()]
         .filter((l) => l.isTask && inScope(l, pair))
         .map((l) => ({
-          guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: normalize({ ...l.task, parent: null }), // the normal form, as the adapter reads it (bj6.283)
+          guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: seen(l), // the normal form, as the adapter reads it (bj6.283)
           meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
           ...restoresOf(l.meta),
         }));
@@ -215,7 +217,7 @@ export function fakeStore() {
     async update(guid, changed, expect, parentGuid, pair) {
       const mode = await hooks.enter("update", true);
       const l = lines.get(guid);
-      if (!l || !l.isTask || !inScope(l, pair) || !sameTask(normalize(l.task), expect, false)) return "stale";
+      if (!l || !l.isTask || !inScope(l, pair) || !sameTask(seen(l), expect, false)) return "stale";
       const np = parentGuid ? lines.get(parentGuid) : undefined;
       if (parentGuid && !(np?.isTask && inScope(np, pair))) return "stale"; // a new parent out of the pair's scope (bj6.111, bj6.306)
       const kept = l.task.labels.filter((x) => !HASHTAG.test(x)); // a tag that is no label stays on the line, as the adapter keeps it (bj6.283)
@@ -547,8 +549,8 @@ export function fakeRemote(opts = {}) {
       requests++;
       const r = rows.get(id);
       if (!r) throw remoteError("missing");
-      if ((projectId !== undefined && r.projectId !== projectId) || !sameTask(view(r).task, expect, true)) return "stale"; // bj6.201
-      for (const f of ["title", "done", "due", "start", "description"]) {
+      if ((projectId !== undefined && r.projectId !== projectId) || !sameTask(comparable(view(r).task, expect), expect, true)) return "stale"; // bj6.201
+      for (const f of ["title", "done", "due", "start", "description", "priority"]) {
         if (!(f in changed)) continue;
         /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
         if (f === "due") r.rawDue = raw(r.task.due);

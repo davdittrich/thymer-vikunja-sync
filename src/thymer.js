@@ -186,7 +186,8 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
 function untitled(task, meta, stored) {
   const b = meta?.base;
   const old = meta?.v === 1 && startOnly(meta);
-  let t = task;
+  // No line can state a priority: it is the link's, unless the record's field says more (`combine`).
+  let t = b?.priority === undefined ? task : { ...task, priority: b.priority };
   if (t.start === null) {
     const start = b ? b.start : json(stored)?.start;
     if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
@@ -343,13 +344,18 @@ const noteTexts = (d) => (d === "" ? [] : d.split("\n"));
 
 // ---------------------------------------------------------------- record fields (table and board views)
 
-// A note's main task, its first top-level task line, is mirrored into four record fields. The line meta `fields` is the
-// stamp: what the fields held, read back, after the plugin last wrote them. A field counts as edited by the user only
+// A note's main task, its first top-level task line, is mirrored into record fields. The line meta `fields` is the
+// stamp: what the line read as, after the plugin last wrote the fields. A field counts as edited by the user only
 // while the stamp names this record and the field differs from it; then it wins over a line that still equals the stamp.
+// The priority has no place on the line, so its field wins whenever it differs from the stamp (`combine`).
 
-const FIELD_KEYS = /** @type {const} */ (["status", "due", "start", "labels"]);
+const FIELD_KEYS = /** @type {const} */ (["status", "due", "start", "labels", "priority"]);
 /** The plugin's field per key; fields are read and written by id, never by label. */
-const FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels" };
+const FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels", priority: "vs_priority" };
+/** The field ids added after the first release: an older build's collection gets them once, at load. */
+const NEWER_IDS = [FIELD_ID.priority];
+/** The collection's custom key that says it has had the newer fields, so one the user deletes stays deleted. */
+const NEWER_KEY = "vikunjaSyncFields";
 /** The record's side of the stamp: the guid of the main task the fields hold (thymer-todo-bcc). */
 const LINE_FIELD = "vs_line";
 /** @param {PluginRecord} rec */
@@ -363,20 +369,36 @@ const FIELDS_ADDED = [
   field(FIELD_ID.due, "Vikunja due", "datetime"),
   field(FIELD_ID.start, "Vikunja start", "datetime"),
   field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
+  field(FIELD_ID.priority, "Vikunja priority", "choice", { choices: ["None", "Low", "Medium", "High", "Urgent", "Do now"].map((label, i) => choice(String(i), label, String(i))) }),
   field(LINE_FIELD, "Vikunja line", "text"), // in no view: the line the other four hold the values of
 ];
 /** @param {string} id @param {string} label @param {string} type @param {string | null} group */
 const view = (id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group });
 const VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
 
-/** What a collection's configuration lacks of the plugin's fields and views, by id; the user's own are never touched. @param {any} conf */
-const lacking = (conf) => ({
-  fields: FIELDS_ADDED.filter((f) => !conf.fields?.some((/** @type {any} */ x) => x.id === f.id)),
-  views: VIEWS_ADDED.filter((v) => !conf.views?.some((/** @type {any} */ x) => x.id === v.id)),
-});
+/** The configuration with the plugin's fields and views added by id, null when it has them all; the user's own are
+ * never touched. `upgrade`: only the newer fields, and no view the user deleted comes back. @param {any} conf @param {boolean} upgrade */
+function completed(conf, upgrade) {
+  const has = (/** @type {any[] | undefined} */ xs, /** @type {string} */ id) => !!xs?.some((x) => x.id === id);
+  const fields = FIELDS_ADDED.filter((f) => (!upgrade || NEWER_IDS.includes(f.id)) && !has(conf.fields, f.id));
+  const all = [...(conf.fields ?? []), ...fields];
+  let changed = fields.length > 0;
+  const views = (conf.views ?? []).map((/** @type {any} */ v) => {
+    const more = has(VIEWS_ADDED, v.id) ? NEWER_IDS.filter((id) => has(all, id) && !v.field_ids?.includes(id)) : [];
+    if (!more.length) return v;
+    changed = true;
+    return { ...v, field_ids: [...(v.field_ids ?? []), ...more] };
+  });
+  const added = upgrade ? [] : VIEWS_ADDED.filter((v) => !has(conf.views, v.id));
+  if (!changed && !added.length && conf.custom?.[NEWER_KEY] === 2) return null;
+  return { ...conf, fields: all, views: [...views, ...added], custom: { ...conf.custom, [NEWER_KEY]: 2 } };
+}
 
 /** A task's values as the fields hold them. @param {Task} t */
-const asFields = (t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels });
+const asFields = (t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === undefined ? undefined : String(t.priority) });
+
+/** The field's priority; undefined where it holds none or a choice the plugin does not know, which is no edit. @param {unknown} v */
+const priorityOf = (v) => (typeof v === "string" && /^[0-5]$/.test(v) ? Number(v) : undefined);
 
 /** A status choice the user added: it is no edit, stands in the stamp as open, and stays while the line is open (thymer-todo-b38). @param {unknown} status */
 const userStatus = (status) => typeof status === "string" && status !== "open" && status !== "done";
@@ -388,7 +410,7 @@ function readFields(rec, DT) {
   for (const k of FIELD_KEYS) {
     const p = props.get(FIELD_ID[k]);
     if (!p) continue;
-    if (k === "status") out[k] = p.choice();
+    if (k === "status" || k === "priority") out[k] = p.choice();
     else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
     else {
       const dt = p.datetime();
@@ -401,9 +423,8 @@ function readFields(rec, DT) {
 /** Write one field; the record has it. @param {PluginRecord} rec @param {typeof FIELD_KEYS[number]} k @param {any} v @param {Sdk["DateTime"]} DT */
 function writeField(rec, k, v, DT) {
   const p = /** @type {PluginProperty} */ (rec.getAllProperties().find((x) => x.guid === FIELD_ID[k]));
-  if (k === "status") p.set(v); // the choice's id: the user may rename its label (thymer-todo-2ub)
-  else if (k === "labels") p.set(v);
-  else p.set(v === null ? null : stamp(DT, v).value());
+  if (k === "due" || k === "start") p.set(v === null ? null : stamp(DT, v).value());
+  else p.set(v); // a choice by its id: the user may rename its label (thymer-todo-2ub)
 }
 
 /** The line's stamp, when it names this record. @param {PluginLineItem} line @param {PluginRecord} rec @returns {Record<string, any> | null} */
@@ -420,22 +441,30 @@ const markOf = (line, rec) => {
 /** @param {PluginLineItem[]} lines @returns {PluginLineItem | undefined} a record's main task */
 const mainOf = (lines) => lines.find((l) => parentOf(l) === null && l.getTaskStatus() !== null);
 
-/** The line's task with each field the user edited since the stamp, where the line did not change. @param {Task} task @param {Record<string, any>} fields @param {Record<string, any> | null} mark @returns {Task} */
-function combine(task, fields, mark) {
-  if (!mark) return task;
+/** Whether the record's fields hold this line's values or nobody's. @param {PluginLineItem} line @param {PluginRecord} rec */
+const ownFields = (line, rec) => {
+  const held = lineToken(rec)?.text();
+  return !held || held === line.guid;
+};
+
+/**
+ * The line's task with each field the user edited since the stamp, where the line did not change. A priority the stamp
+ * does not hold counts as set by the user when the fields are the line's own (`own`).
+ * @param {Task} task @param {Record<string, any>} fields @param {Record<string, any> | null} mark @param {boolean} own @returns {Task}
+ */
+function combine(task, fields, mark, own) {
   const line = /** @type {Record<string, any>} */ (asFields(task));
   // a field still holding what a refused write left is no edit (thymer-todo-2wn)
-  const stale = (/** @type {string} */ k) => !!mark.pending && k in mark.pending && same(fields[k], mark.pending[k]);
-  const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+  const stale = (/** @type {string} */ k) => !!mark?.pending && k in mark.pending && same(fields[k], mark.pending[k]);
+  const edited = !mark ? [] : FIELD_KEYS.filter((k) => k !== "priority" && k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
   const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
-  return { ...task, ...won, ...(status === undefined ? {} : { done: status === "done" }) };
+  const priority = priorityOf(fields.priority);
+  const set = priority !== undefined && !stale("priority") && (mark && "priority" in mark ? !same(fields.priority, mark.priority) : own);
+  return { ...task, ...won, ...(status === undefined ? {} : { done: status === "done" }), ...(set ? { priority } : {}) };
 }
 
 /** The one read of a main task, for `list` and `update`. @param {Task} task @param {PluginLineItem} line @param {PluginRecord} rec @param {Sdk["DateTime"]} DT */
-const combined = (task, line, rec, DT) => {
-  const mark = markOf(line, rec);
-  return mark ? combine(task, readFields(rec, DT), mark) : task;
-};
+const combined = (task, line, rec, DT) => combine(task, readFields(rec, DT), markOf(line, rec), ownFields(line, rec));
 
 // ---------------------------------------------------------------- records
 
@@ -613,12 +642,11 @@ export function createTaskStore(sdk) {
     ok("migrate", [await line.delete()]);
     return copy;
   }
-  /** Add the plugin's fields and views to the pair's collection. The configuration is read just before the save. @param {string} op @param {Pair} pair */
-  async function addViews(op, pair) {
+  /** Add the plugin's fields and views to the pair's collection. The configuration is read just before the save. @param {string} op @param {Pair} pair @param {boolean} [upgrade] */
+  async function addViews(op, pair, upgrade = false) {
     const col = await collection(pair);
-    const conf = /** @type {any} */ (col.getConfiguration());
-    const { fields, views } = lacking(conf);
-    if (fields.length || views.length) ok(op, [await col.saveConfiguration({ ...conf, fields: [...(conf.fields ?? []), ...fields], views: [...(conf.views ?? []), ...views] })]);
+    const next = completed(/** @type {any} */ (col.getConfiguration()), upgrade);
+    if (next) ok(op, [await col.saveConfiguration(next)]);
   }
   /**
    * Mirroring is best effort: the fields are a view of the line, and no link write or task write may fail for them.
@@ -648,8 +676,11 @@ export function createTaskStore(sdk) {
     const fields = readFields(rec, sdk.DateTime);
     if (!Object.keys(fields).length) return;
     const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
-    const want = combine(task, fields, mark);
+    const own = !anew && ownFields(line, rec);
+    const want = combine(task, fields, mark, own);
     const to = /** @type {Record<string, any>} */ (asFields(want));
+    // No priority stated: the field stays, a waiting conflict's value among them. Another line's value goes.
+    if (to.priority === undefined) to.priority = own ? fields.priority : null;
     const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
     for (const k of tried) {
       try {
@@ -673,11 +704,12 @@ export function createTaskStore(sdk) {
     // is no edit, another one is, and the next `setMeta`, under the lease, tries again (thymer-todo-2wn).
     const failed = tried.filter((k) => !same(held[k], to[k]));
     // The stamp's dates are what the line reads as: a start the line cannot state, or drop, stays an edit in its field.
+    // So is the priority: the link's, and absent while the link has none.
     const after = readLine(sdk, /** @type {PluginLineItem} */ (/** @type {unknown} */ ({ segments, getTaskStatus: () => null })), []).task;
-    const shown = /** @type {Task} */ (untitled(after, now, line.props?.[META_KEY]) ?? after);
+    const shown = asFields(/** @type {Task} */ (untitled(after, now, line.props?.[META_KEY]) ?? after));
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
-      ...Object.fromEntries(/** @type {const} */ (["start", "due"]).filter((k) => k in held).map((k) => [k, shown[k]])),
+      ...Object.fromEntries(/** @type {const} */ (["start", "due", "priority"]).filter((k) => k in held).map((k) => [k, shown[k]])),
       ...Object.fromEntries(failed.map((k) => [k, to[k]])),
       ...(failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}),
     });
@@ -718,7 +750,8 @@ export function createTaskStore(sdk) {
     const line = mainOf(s.lines);
     if (!line) return false;
     const mark = markOf(line, s.rec);
-    return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !(k in mark));
+    // only the fields a line states: the stamp holds no priority while the link has none
+    return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || (k !== "priority" && !(k in mark)));
   });
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
@@ -923,8 +956,8 @@ export function createTaskStore(sdk) {
         if (np && pair && !(await inCollection(pair, home.guid))) return "stale";
         dest = { np: np ?? rec, room };
       }
-      // Only a line with a stamp for this record can be read with its fields: is it still the record's main task?
-      const main = !!markOf(first, rec) && mainOf(await rec.getLineItems(false))?.guid === guid;
+      // Only a line with a stamp for this record, or one a priority concerns, is read with its fields: is it still the record's main task?
+      const main = (!!markOf(first, rec) || changed.priority !== undefined || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && mainOf(await rec.getLineItems(false))?.guid === guid;
       // One fresh read of the line's own tree, not of its record (bj6.100), then the line itself again: the compare sees
       // the line as it is now, not the snapshot fetched before these awaits (bj6.199). A line getLineItem misses (bj6.16)
       // reads its record, as before, and takes the line from that read.
@@ -978,6 +1011,8 @@ export function createTaskStore(sdk) {
       const finished = status === "done" || status === "canceled";
       if (changed.done === true && !finished) jobs.push(line.setTaskStatus("done"));
       if (changed.done === false && finished) jobs.push(line.setTaskStatus("none"));
+      // The line states no priority: its field takes it here, or the old value would read as an edit.
+      if (main && changed.priority !== undefined && "priority" in readFields(rec, sdk.DateTime)) writeField(rec, "priority", String(changed.priority), sdk.DateTime);
       /** @type {string[]} */ let more = [];
       if (changed.description !== undefined) {
         const texts = noteTexts(changed.description);
@@ -1207,12 +1242,15 @@ export function createTaskStore(sdk) {
       const logRecords = (/** @type {Scanned[]} */ from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")];
       // At load the fields and views go only into a collection that has none of the fields: a view or field the user
       // deleted stays deleted, and Activate pair adds it again (thymer-todo-au1).
-      const bare = !(/** @type {any} */ (col.getConfiguration()).fields ?? []).some((/** @type {any} */ f) => FIELDS_ADDED.some((x) => x.id === f.id));
+      const conf = /** @type {any} */ (col.getConfiguration());
+      const bare = !(conf.fields ?? []).some((/** @type {any} */ f) => FIELDS_ADDED.some((x) => x.id === f.id));
+      // A collection with the older fields gets the newer ones, once.
+      const older = !bare && conf.custom?.[NEWER_KEY] !== 2;
       // Nothing an older build left and every field filled: no hold, so a load writes no lease.
-      if (!bare && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+      if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
-      if (bare) await addViews("migrate", pair);
+      if (bare || older) await addViews("migrate", pair, older);
       /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
       const leave = async (line, rec) => {
         if (rec) await trashIfEmpty(rec); // the user's own lines keep it

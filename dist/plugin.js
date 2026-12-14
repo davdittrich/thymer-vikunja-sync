@@ -42,8 +42,13 @@ var plugins = (() => {
   var TESTED_VERSION = "v2.8.0";
   var FIELDS = (
     /** @type {const} */
-    ["title", "done", "due", "start", "labels", "description", "parent"]
+    ["title", "done", "due", "start", "labels", "description", "parent", "priority"]
   );
+  var OPTIONAL = (
+    /** @type {const} */
+    ["priority"]
+  );
+  var comparable = /* @__PURE__ */ __name((cur, expect) => ({ ...cur, ...Object.fromEntries(OPTIONAL.filter((f) => expect[f] === void 0).map((f) => [f, void 0])) }), "comparable");
   var same = /* @__PURE__ */ __name((a, b) => JSON.stringify(a) === JSON.stringify(b), "same");
   var has = /* @__PURE__ */ __name((o) => Object.keys(o).length > 0, "has");
   var put = /* @__PURE__ */ __name((o, k, v) => {
@@ -110,7 +115,8 @@ var plugins = (() => {
       labels: [...new Set((raw.labels ?? []).map((s) => storable(s).trim().toLowerCase()).filter((s) => HASHTAG.test(s)))].sort(cmpCodePoint),
       description: storable(raw.description ?? "").split("\n").map((s) => s.trimEnd()).join("\n").trim(),
       // no adapter stores a trailing blank (bj6.109)
-      parent: raw.parent ?? null
+      parent: raw.parent ?? null,
+      ...inRange(raw.priority, 0, 5) ? { priority: raw.priority } : {}
     };
   }
   __name(normalize, "normalize");
@@ -191,8 +197,11 @@ var plugins = (() => {
     for (const f of FIELDS) {
       const lv = Lv[f];
       const rv = Rv[f];
-      if (same(lv, rv)) put(nb, f, lv);
-      else if (B && same(lv, B[f])) {
+      if (same(lv, rv)) {
+        if (lv !== void 0) put(nb, f, lv);
+      } else if (rv === void 0) {
+        if (B?.[f] !== void 0) put(nb, f, B[f]);
+      } else if (lv === void 0 || B && same(lv, B[f])) {
         put(toLocal, f, rv);
         put(nb, f, rv);
       } else if (B && same(rv, B[f])) {
@@ -1404,7 +1413,7 @@ var plugins = (() => {
   function untitled(task, meta, stored) {
     const b = meta?.base;
     const old = meta?.v === 1 && startOnly(meta);
-    let t = task;
+    let t = b?.priority === void 0 ? task : { ...task, priority: b.priority };
     if (t.start === null) {
       const start = b ? b.start : json(stored)?.start;
       if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
@@ -1541,9 +1550,11 @@ var plugins = (() => {
   var noteTexts = /* @__PURE__ */ __name((d) => d === "" ? [] : d.split("\n"), "noteTexts");
   var FIELD_KEYS = (
     /** @type {const} */
-    ["status", "due", "start", "labels"]
+    ["status", "due", "start", "labels", "priority"]
   );
-  var FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels" };
+  var FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels", priority: "vs_priority" };
+  var NEWER_IDS = [FIELD_ID.priority];
+  var NEWER_KEY = "vikunjaSyncFields";
   var LINE_FIELD = "vs_line";
   var lineToken = /* @__PURE__ */ __name((rec) => rec.getAllProperties().find((p) => p.guid === LINE_FIELD), "lineToken");
   var choice = /* @__PURE__ */ __name((id, label, color) => ({ id, label, icon: "", color, active: true }), "choice");
@@ -1553,16 +1564,30 @@ var plugins = (() => {
     field(FIELD_ID.due, "Vikunja due", "datetime"),
     field(FIELD_ID.start, "Vikunja start", "datetime"),
     field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
+    field(FIELD_ID.priority, "Vikunja priority", "choice", { choices: ["None", "Low", "Medium", "High", "Urgent", "Do now"].map((label, i) => choice(String(i), label, String(i))) }),
     field(LINE_FIELD, "Vikunja line", "text")
     // in no view: the line the other four hold the values of
   ];
   var view = /* @__PURE__ */ __name((id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group }), "view");
   var VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
-  var lacking = /* @__PURE__ */ __name((conf) => ({
-    fields: FIELDS_ADDED.filter((f) => !conf.fields?.some((x) => x.id === f.id)),
-    views: VIEWS_ADDED.filter((v) => !conf.views?.some((x) => x.id === v.id))
-  }), "lacking");
-  var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels }), "asFields");
+  function completed(conf, upgrade) {
+    const has2 = /* @__PURE__ */ __name((xs, id) => !!xs?.some((x) => x.id === id), "has");
+    const fields = FIELDS_ADDED.filter((f) => (!upgrade || NEWER_IDS.includes(f.id)) && !has2(conf.fields, f.id));
+    const all = [...conf.fields ?? [], ...fields];
+    let changed = fields.length > 0;
+    const views = (conf.views ?? []).map((v) => {
+      const more = has2(VIEWS_ADDED, v.id) ? NEWER_IDS.filter((id) => has2(all, id) && !v.field_ids?.includes(id)) : [];
+      if (!more.length) return v;
+      changed = true;
+      return { ...v, field_ids: [...v.field_ids ?? [], ...more] };
+    });
+    const added = upgrade ? [] : VIEWS_ADDED.filter((v) => !has2(conf.views, v.id));
+    if (!changed && !added.length && conf.custom?.[NEWER_KEY] === 2) return null;
+    return { ...conf, fields: all, views: [...views, ...added], custom: { ...conf.custom, [NEWER_KEY]: 2 } };
+  }
+  __name(completed, "completed");
+  var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === void 0 ? void 0 : String(t.priority) }), "asFields");
+  var priorityOf = /* @__PURE__ */ __name((v) => typeof v === "string" && /^[0-5]$/.test(v) ? Number(v) : void 0, "priorityOf");
   var userStatus = /* @__PURE__ */ __name((status) => typeof status === "string" && status !== "open" && status !== "done", "userStatus");
   function readFields(rec, DT) {
     const props = new Map(rec.getAllProperties().map((p) => [p.guid, p]));
@@ -1570,7 +1595,7 @@ var plugins = (() => {
     for (const k of FIELD_KEYS) {
       const p = props.get(FIELD_ID[k]);
       if (!p) continue;
-      if (k === "status") out[k] = p.choice();
+      if (k === "status" || k === "priority") out[k] = p.choice();
       else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
       else {
         const dt = p.datetime();
@@ -1585,9 +1610,8 @@ var plugins = (() => {
       /** @type {PluginProperty} */
       rec.getAllProperties().find((x) => x.guid === FIELD_ID[k])
     );
-    if (k === "status") p.set(v);
-    else if (k === "labels") p.set(v);
-    else p.set(v === null ? null : stamp(DT, v).value());
+    if (k === "due" || k === "start") p.set(v === null ? null : stamp(DT, v).value());
+    else p.set(v);
   }
   __name(writeField, "writeField");
   var stampOn = /* @__PURE__ */ __name((line, rec) => {
@@ -1599,22 +1623,24 @@ var plugins = (() => {
     return !token || token.text() === line.guid ? stampOn(line, rec) : null;
   }, "markOf");
   var mainOf = /* @__PURE__ */ __name((lines) => lines.find((l) => parentOf(l) === null && l.getTaskStatus() !== null), "mainOf");
-  function combine(task, fields, mark) {
-    if (!mark) return task;
+  var ownFields = /* @__PURE__ */ __name((line, rec) => {
+    const held = lineToken(rec)?.text();
+    return !held || held === line.guid;
+  }, "ownFields");
+  function combine(task, fields, mark, own) {
     const line = (
       /** @type {Record<string, any>} */
       asFields(task)
     );
-    const stale = /* @__PURE__ */ __name((k) => !!mark.pending && k in mark.pending && same(fields[k], mark.pending[k]), "stale");
-    const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+    const stale = /* @__PURE__ */ __name((k) => !!mark?.pending && k in mark.pending && same(fields[k], mark.pending[k]), "stale");
+    const edited = !mark ? [] : FIELD_KEYS.filter((k) => k !== "priority" && k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
     const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
-    return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" } };
+    const priority = priorityOf(fields.priority);
+    const set = priority !== void 0 && !stale("priority") && (mark && "priority" in mark ? !same(fields.priority, mark.priority) : own);
+    return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" }, ...set ? { priority } : {} };
   }
   __name(combine, "combine");
-  var combined = /* @__PURE__ */ __name((task, line, rec, DT) => {
-    const mark = markOf(line, rec);
-    return mark ? combine(task, readFields(rec, DT), mark) : task;
-  }, "combined");
+  var combined = /* @__PURE__ */ __name((task, line, rec, DT) => combine(task, readFields(rec, DT), markOf(line, rec), ownFields(line, rec)), "combined");
   async function collectionOf(data, pair) {
     const col = (await data.getAllCollections()).find((c) => c.getGuid() === pair.collectionGuid);
     if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
@@ -1771,14 +1797,14 @@ var plugins = (() => {
       return copy;
     }
     __name(asText, "asText");
-    async function addViews(op, pair) {
+    async function addViews(op, pair, upgrade = false) {
       const col = await collection(pair);
-      const conf = (
+      const next = completed(
         /** @type {any} */
-        col.getConfiguration()
+        col.getConfiguration(),
+        upgrade
       );
-      const { fields, views } = lacking(conf);
-      if (fields.length || views.length) ok(op, [await col.saveConfiguration({ ...conf, fields: [...conf.fields ?? [], ...fields], views: [...conf.views ?? [], ...views] })]);
+      if (next) ok(op, [await col.saveConfiguration(next)]);
     }
     __name(addViews, "addViews");
     async function mirror(rec, o) {
@@ -1798,11 +1824,13 @@ var plugins = (() => {
       const fields = readFields(rec, sdk.DateTime);
       if (!Object.keys(fields).length) return;
       const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
-      const want = combine(task, fields, mark);
+      const own = !anew && ownFields(line, rec);
+      const want = combine(task, fields, mark, own);
       const to = (
         /** @type {Record<string, any>} */
         asFields(want)
       );
+      if (to.priority === void 0) to.priority = own ? fields.priority : null;
       const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
       for (const k of tried) {
         try {
@@ -1837,7 +1865,7 @@ var plugins = (() => {
         { segments, getTaskStatus: /* @__PURE__ */ __name(() => null, "getTaskStatus") },
         []
       ).task;
-      const shown2 = (
+      const shown2 = asFields(
         /** @type {Task} */
         untitled(after, now, line.props?.[META_KEY]) ?? after
       );
@@ -1847,7 +1875,7 @@ var plugins = (() => {
         ...userStatus(held.status) ? { status: "open" } : {},
         ...Object.fromEntries(
           /** @type {const} */
-          ["start", "due"].filter((k) => k in held).map((k) => [k, shown2[k]])
+          ["start", "due", "priority"].filter((k) => k in held).map((k) => [k, shown2[k]])
         ),
         ...Object.fromEntries(failed.map((k) => [k, to[k]])),
         ...failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}
@@ -1893,7 +1921,7 @@ var plugins = (() => {
       const line = mainOf(s.lines);
       if (!line) return false;
       const mark = markOf(line, s.rec);
-      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !(k in mark));
+      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || k !== "priority" && !(k in mark));
     }), "unfilled");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
@@ -2078,7 +2106,7 @@ var plugins = (() => {
             if (np && pair && !await inCollection(pair, home.guid)) return "stale";
             dest = { np: np ?? rec, room };
           }
-          const main = !!markOf(first, rec) && mainOf(await rec.getLineItems(false))?.guid === guid;
+          const main = (!!markOf(first, rec) || changed.priority !== void 0 || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && mainOf(await rec.getLineItems(false))?.guid === guid;
           let up;
           let below;
           let line;
@@ -2135,6 +2163,7 @@ var plugins = (() => {
           const finished = status === "done" || status === "canceled";
           if (changed.done === true && !finished) jobs.push(line.setTaskStatus("done"));
           if (changed.done === false && finished) jobs.push(line.setTaskStatus("none"));
+          if (main && changed.priority !== void 0 && "priority" in readFields(rec, sdk.DateTime)) writeField(rec, "priority", String(changed.priority), sdk.DateTime);
           let more = [];
           if (changed.description !== void 0) {
             const texts = noteTexts(changed.description);
@@ -2355,12 +2384,16 @@ ${logRole(kind)}`;
             s.claim.line
           )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
           const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
-          const bare = !/** @type {any} */
-          (col.getConfiguration().fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
-          if (!bare && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+          const conf = (
+            /** @type {any} */
+            col.getConfiguration()
+          );
+          const bare = !(conf.fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
+          const older = !bare && conf.custom?.[NEWER_KEY] !== 2;
+          if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
           await hold();
           all = await scanPair(pair);
-          if (bare) await addViews("migrate", pair);
+          if (bare || older) await addViews("migrate", pair, older);
           const leave = /* @__PURE__ */ __name(async (line, rec) => {
             if (rec) await trashIfEmpty(rec);
             ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
@@ -2616,7 +2649,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       id: t.id,
       projectId: t.project_id,
       updated: String(t.updated),
-      task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
+      task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null, priority: t.priority }),
       markerGuid: comment?.[1] ?? token?.[1] ?? marker,
       reserved
     };
@@ -2849,7 +2882,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       },
       async create(projectId, t, markerGuid) {
         const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
-        const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start) };
+        const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start), ...t.priority === void 0 ? {} : { priority: t.priority } };
         const id = row(await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true }), `PUT /projects/${projectId}/tasks`, "task").id;
         if (t.labels.length) {
           const ids = [];
@@ -2863,13 +2896,14 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         const raw = await getRaw(id);
         if (!raw || outside(raw, projectId)) return "stale";
         const cur = toRemote(raw);
-        if (!sameTask(cur.task, expect)) return "stale";
+        if (!sameTask(comparable(cur.task, expect), expect)) return "stale";
         const body = { ...raw };
         const put2 = /* @__PURE__ */ __name((key, value) => void (body[key] = value), "put");
         if (changed.title !== void 0 && changed.title !== cur.task.title) put2("title", changed.title);
         if (changed.done !== void 0 && changed.done !== cur.task.done) put2("done", changed.done);
         if (changed.due !== void 0 && changed.due !== cur.task.due) put2("due_date", dateOut(changed.due));
         if (changed.start !== void 0 && changed.start !== cur.task.start) put2("start_date", dateOut(changed.start));
+        if (changed.priority !== void 0 && changed.priority !== cur.task.priority) put2("priority", changed.priority);
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []

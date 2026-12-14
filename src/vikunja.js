@@ -6,7 +6,7 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, addressForm, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
+import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
@@ -202,7 +202,7 @@ function toRemote(t) {
     id: t.id,
     projectId: t.project_id,
     updated: String(t.updated),
-    task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null }),
+    task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null, priority: t.priority }),
     markerGuid: comment?.[1] ?? token?.[1] ?? marker,
     reserved,
   };
@@ -474,7 +474,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
 
     async create(projectId, t, markerGuid) {
       const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
-      const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start) };
+      const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start), ...(t.priority === undefined ? {} : { priority: t.priority }) };
       const id = row(await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true }), `PUT /projects/${projectId}/tasks`, "task").id;
       if (t.labels.length) {
         const ids = [];
@@ -489,7 +489,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const raw = await getRaw(id);
       if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: the next run's join reads it as moved
       const cur = toRemote(raw);
-      if (!sameTask(cur.task, expect)) return "stale";
+      if (!sameTask(comparable(cur.task, expect), expect)) return "stale";
       // The full task goes back (Q5): everything the API returned, with only the changed fields replaced.
       const body = { ...raw };
       /** @param {string} key @param {unknown} value */
@@ -498,6 +498,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       if (changed.done !== undefined && changed.done !== cur.task.done) put("done", changed.done);
       if (changed.due !== undefined && changed.due !== cur.task.due) put("due_date", dateOut(changed.due));
       if (changed.start !== undefined && changed.start !== cur.task.start) put("start_date", dateOut(changed.start));
+      if (changed.priority !== undefined && changed.priority !== cur.task.priority) put("priority", changed.priority);
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const dropMarkerLabel = markerGuid !== undefined && rawLabels.some((l) => MARKER_LABEL.test(l.title));
       const marker = markerGuid === undefined ? cur.markerGuid : markerGuid;

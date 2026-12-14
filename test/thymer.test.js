@@ -2295,7 +2295,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     return { w, e, at, run, quiet, remote };
   }
 
-  it("Activate adds the four fields and two views once, and leaves the user's alone", async () => {
+  it("Activate adds the plugin's fields and two views once, and leaves the user's alone", async () => {
     const t = fakeSdk();
     t.addCollection("C1");
     const mine = { id: "f1", label: "Due", type: "datetime", active: true, read_only: false };
@@ -2305,9 +2305,10 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const pair = /** @type {Pair} */ ({ id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true });
     await store.ensureRecords(pair, { activate: true });
     const conf = t.conf("C1");
-    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"], ["vs_line", "Vikunja line", "text"]]);
+    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"], ["vs_priority", "Vikunja priority", "choice"], ["vs_line", "Vikunja line", "text"]]);
     assert.deepEqual(conf.views.map((/** @type {any} */ v) => [v.id, v.type, v.group_by_field_id]), [["v1", "table", undefined], ["vs_table", "table", null], ["vs_board", "board", "vs_status"]]);
-    assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels"]]);
+    assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels", "vs_priority"]]);
+    assert.deepEqual(conf.fields.find((/** @type {any} */ f) => f.id === "vs_priority").choices.map((/** @type {any} */ c) => [c.id, c.label]), [["0", "None"], ["1", "Low"], ["2", "Medium"], ["3", "High"], ["4", "Urgent"], ["5", "Do now"]]);
     t.reset();
     await store.ensureRecords(pair, { activate: true });
     await store.migrate(pair);
@@ -2331,7 +2332,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const s = await synced([{ title: "A" }]);
     Object.assign(s.w.t.conf("C1"), { fields: [], views: [] });
     await s.w.store.migrate(s.w.pair);
-    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [5, 2]);
+    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [6, 2]);
   });
 
   it("a synced main task fills the fields; a sub-task has none; a user field named like ours stays", async () => {
@@ -3009,6 +3010,124 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.equal(s.w.t.values(a.rec).vs_status, "done");
     await (await s.w.t.data.getLineItem(above))?.delete();
     assert.equal((await cur(s.w, a.guid)).done, false);
+  });
+
+  /** The line as an older build left it: no priority in the base, the stamp or the field. @param {World} w @param {string} guid @param {string} rec */
+  const unprioritised = (w, guid, rec) => {
+    const props = w.t.raw(guid).props;
+    const meta = JSON.parse(props[META]);
+    delete meta.base.priority;
+    props[META] = JSON.stringify(meta);
+    const stamp = JSON.parse(props[FIELDS_META]);
+    delete stamp.priority;
+    props[FIELDS_META] = JSON.stringify(stamp);
+    w.t.setValue(rec, "vs_priority", null);
+  };
+  /** @param {World} w @param {string} guid */
+  const baseOf = (w, guid) => JSON.parse(w.t.raw(guid).props[META]).base;
+
+  it("priority: a base without one (an older build's) takes Vikunja's in a full run and nothing is written to Vikunja", async () => {
+    const s = await synced([{ title: "A", priority: 2 }]);
+    const [a] = s.at;
+    unprioritised(s.w, a.guid, a.rec);
+    s.e.remote.resetCounters();
+    const r = await s.e.go();
+    assert.deepEqual([r.halted, r.errors, r.counts.stale, r.counts.conflicts, s.e.remote.writes], [undefined, [], 0, 0, 0]);
+    assert.deepEqual([baseOf(s.w, a.guid).priority, s.w.t.values(a.rec).vs_priority, s.remote(a.id).priority], [2, "2", 2]);
+    await s.quiet();
+  });
+
+  it("priority: a table edit reaches Vikunja and a Vikunja change the table; an empty or unknown value is no edit", async () => {
+    const s = await synced([{ title: "A", priority: 1 }]);
+    const [a] = s.at;
+    assert.equal(s.w.t.values(a.rec).vs_priority, "1");
+    s.w.t.setValue(a.rec, "vs_priority", "4");
+    await s.run();
+    assert.deepEqual([s.remote(a.id).priority, baseOf(s.w, a.guid).priority], [4, 4]);
+    s.e.remote.edit(a.id, { priority: 0 });
+    await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_priority, "0");
+    for (const bad of [null, "9"]) {
+      s.w.t.setValue(a.rec, "vs_priority", bad);
+      s.e.remote.resetCounters();
+      await s.run();
+      assert.deepEqual([s.remote(a.id).priority, s.e.remote.writes], [0, 0], `value ${bad}`);
+    }
+  });
+
+  it("priority: a line that is not the note's main task keeps Vikunja's, whatever the field holds", async () => {
+    const w = await world();
+    const e = engine(w);
+    const id = e.remote.seed(1, task({ title: "P", priority: 1 }));
+    const sub = e.remote.seed(1, task({ title: "S", priority: 3, parent: id }));
+    await e.go();
+    const l = /** @type {any} */ ((await w.store.list(w.pair)).find((x) => x.meta?.vikunjaId === sub));
+    assert.equal(l.task.priority, 3);
+    w.t.setValue(l.recordGuid, "vs_priority", "5");
+    await e.go();
+    assert.deepEqual([(await cur(w, l.guid)).priority, /** @type {any} */ (e.remote.row(sub)).task.priority], [3, 3]);
+    e.remote.edit(sub, { priority: 2 });
+    await e.go();
+    assert.equal((await cur(w, l.guid)).priority, 2);
+  });
+
+  it("priority: a conflict keeps the field value, also while the base holds no priority; the pick ends on both", async () => {
+    for (const older of [false, true]) {
+      const s = await synced([{ title: "A", priority: 1 }]);
+      const [a] = s.at;
+      if (older) unprioritised(s.w, a.guid, a.rec);
+      s.w.t.setValue(a.rec, "vs_priority", "4");
+      s.e.remote.edit(a.id, { priority: 2 });
+      for (let i = 0; i < 2; i++) {
+        await s.run();
+        assert.deepEqual([s.w.t.values(a.rec).vs_priority, s.remote(a.id).priority], ["4", 2], `older ${older}, run ${i}`);
+        assert.deepEqual((await s.w.store.readLog(s.w.pair, "conflict")).map((r) => [r.entry.field, r.entry.local, r.entry.remote]), [["priority", 4, 2]]);
+      }
+      const [row0] = await s.w.store.readLog(s.w.pair, "conflict");
+      await s.w.store.pick(s.w.pair, "conflict", /** @type {any} */ (row0).id, older ? "local" : "remote");
+      await s.run();
+      const want = older ? 4 : 2;
+      assert.deepEqual([s.w.t.values(a.rec).vs_priority, s.remote(a.id).priority, baseOf(s.w, a.guid).priority], [String(want), want, want]);
+      await s.quiet();
+    }
+  });
+
+  it("priority: set on a note before its first sync reaches Vikunja", async () => {
+    const w = await world();
+    const e = engine(w);
+    const g = w.t.addLine(w.target, { segments: [tx("New")] });
+    w.t.setValue(w.target, "vs_priority", "3");
+    await e.go();
+    const id = JSON.parse(w.t.raw(g).props[META]).vikunjaId;
+    assert.equal(/** @type {any} */ (e.remote.row(id)).task.priority, 3);
+    assert.equal(w.t.values(w.target).vs_priority, "3");
+  });
+
+  it("priority: the promoted child never takes the removed main task's", async () => {
+    const s = await synced([{ title: "A", priority: 4 }]);
+    const [a] = s.at;
+    const child = await s.w.store.create(s.w.pair, task({ title: "C" }), null, a.guid);
+    await s.w.store.remove(a.guid, s.w.pair);
+    assert.equal((await cur(s.w, child)).priority, undefined);
+    assert.equal(s.w.t.values(a.rec).vs_priority, null);
+  });
+
+  it("priority: an existing collection gets the field and its place in the plugin's views at load, once", async () => {
+    const s = await synced([{ title: "A" }]);
+    const conf = s.w.t.conf("C1");
+    const strip = (/** @type {string[]} */ ids) => ids.filter((x) => x !== "vs_priority" && x !== "vs_assignees");
+    conf.fields = conf.fields.filter((/** @type {any} */ f) => strip([f.id]).length);
+    for (const v of conf.views) v.field_ids = strip(v.field_ids);
+    delete conf.custom.vikunjaSyncFields; // as an older build left it
+    conf.views.push({ id: "mine", label: "Mine", type: "table", field_ids: ["title"] });
+    conf.views = conf.views.filter((/** @type {any} */ v) => v.id !== "vs_board"); // deleted by the user: stays deleted
+    await s.w.store.migrate(s.w.pair);
+    const now = () => s.w.t.conf("C1");
+    assert.ok(now().fields.some((/** @type {any} */ f) => f.id === "vs_priority"));
+    assert.deepEqual(now().views.map((/** @type {any} */ v) => [v.id, v.field_ids.includes("vs_priority")]), [["vs_table", true], ["mine", false]]);
+    now().fields = now().fields.filter((/** @type {any} */ f) => f.id !== "vs_priority");
+    await s.quiet();
+    assert.ok(!now().fields.some((/** @type {any} */ f) => f.id === "vs_priority"), "deleted by the user: stays deleted");
   });
 });
 

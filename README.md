@@ -65,13 +65,15 @@ your collection.
 ## Table and board views
 
 Activate pair adds to the collection the fields "Vikunja status", "Vikunja
-due", "Vikunja start" and "Vikunja labels". It also adds the views "Table" and
-"Board", with the board grouped by status. After an upgrade, a load does the
-same for a collection that has none of these fields. Your own fields and views
-stay as they are. A view or field of the plugin that you delete stays deleted.
+due", "Vikunja start", "Vikunja labels" and "Vikunja priority". It also adds
+the views "Table" and "Board", with the board grouped by status. After an
+upgrade, a load does the same for a collection that has none of these fields.
+A collection that has the older fields gets the newer one, once, also in those
+two views. Your own fields and views stay as they are. A view or field of the
+plugin that you delete stays deleted at the next load.
 
-A fifth field, "Vikunja line", stands in no view: it records which task the
-other four show. Leave it alone.
+One more field, "Vikunja line", stands in no view: it records which task the
+other fields show. Leave it alone.
 
 The fields show the first top-level task of each note. An edit in a field, for
 example a card that you drag to Done, goes to the task line and to Vikunja on
@@ -84,6 +86,10 @@ Known limits:
 
 * If you change a value on the task line and in the field between two runs,
   the line wins.
+* A task line cannot state a priority. Only the field of a note's first
+  top-level task sets it. Every other task keeps Vikunja's priority.
+* If you set a priority on a task that the plugin has just sent to Vikunja,
+  and no later run has read it back, the two values can show as a conflict.
 * A new title typed in a table cell renames the note and does not sync.
 * A card that you add with "+ New" has no task line and does not sync.
 * These views have not run in a live Thymer workspace yet.
@@ -311,12 +317,14 @@ Both ways:
   them into a space or a line break, or removes them. An emoji made of several
   parts shows as separate parts in Thymer. Vikunja keeps your characters until
   you change that text in Thymer;
-* subtasks (task lines under task lines).
+* subtasks (task lines under task lines);
+* priority, in the field "Vikunja priority" ([views](#table-and-board-views)).
+  An empty field changes nothing.
 
 Not synced:
 
-* Vikunja-only fields (priority, reminders, percent done, assignees, repeat
-  rule, color, favorite). They stay in Vikunja. Every update keeps them.
+* Vikunja-only fields. These are reminders, percent done, assignees, repeat
+  rule, color and favorite. They stay in Vikunja. Every update keeps them.
 * Labels that are not valid hashtags. They stay in Vikunja. A Thymer hashtag
   with another character, such as `_`, stays on its line and is not sent.
 * Attachments and comments. The plugin does not touch them.
