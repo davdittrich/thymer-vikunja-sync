@@ -1820,6 +1820,15 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual([w.t.name(kept.rec), w.t.name(gone.rec)], ["A", undefined]);
   });
 
+  it("thymer-todo-ozz: a user field whose id starts with vs_ keeps its note", async () => {
+    const w = await world();
+    w.t.conf("C1").fields.push({ id: "vs_mine", label: "Mine", type: "text", active: true, read_only: false });
+    const a = await own(w, "A");
+    w.t.setValue(a.rec, "vs_mine", "keep me");
+    await w.store.remove(a.guid, w.pair);
+    assert.equal(w.t.name(a.rec), "A");
+  });
+
   it("a move under a task of another note trashes the emptied note; an unparented line stays in its note", async () => {
     const w = await world();
     const p = await own(w, "P");

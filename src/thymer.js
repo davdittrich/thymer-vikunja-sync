@@ -533,13 +533,13 @@ export function createTaskStore(sdk) {
   }
   /**
    * A record that holds nothing: blank lines only, no role, nothing that links to it and no field value of the user's.
-   * The title, what Thymer writes itself and the plugin's `vs_` fields are not the user's. @param {PluginRecord} rec
+   * The title, what Thymer writes itself and the plugin's own five fields are not the user's. @param {PluginRecord} rec
    */
   async function isSpare(rec) {
     const lines = await rec.getLineItems(false);
     if (claimOf(lines) || !lines.every(isBlankLine) || (await rec.getBackReferenceRecords()).length) return false;
     const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? [])
-      .filter((f) => !f.read_only && f.id !== "title" && !f.id.startsWith("vs_")).map((f) => f.id));
+      .filter((f) => !f.read_only && f.id !== "title" && !FIELDS_ADDED.some((x) => x.id === f.id)).map((f) => f.id));
     return !rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0);
   }
   /** What a task leaves behind goes to the trash when it holds nothing. @param {PluginRecord} rec @returns {Promise<boolean>} true: the record stays */
