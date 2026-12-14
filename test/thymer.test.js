@@ -1735,6 +1735,14 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual([w.t.name(a.rec), w.t.name(b.rec)], ["B", "Mine"]);
   });
 
+  it("thymer-todo-4ne: a rename that fails does not block the meta write", async () => {
+    const w = await world();
+    const a = await own(w, "A");
+    w.t.inject("setTitle", new Error("no rename"));
+    await w.store.setMeta(a.guid, m({ title: "B" }));
+    assert.deepEqual([w.t.name(a.rec), (await row(w, a.guid)).meta.base.title], ["A", "B"]);
+  });
+
   it("a sub-task, or a later top-level task of the note, never renames the note", async () => {
     const w = await world();
     const a = await own(w, "A");

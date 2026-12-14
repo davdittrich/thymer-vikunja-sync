@@ -661,9 +661,11 @@ export function createTaskStore(sdk) {
       // A note named as its task follows the task's title; a note the user renamed keeps its name. Renamed first: a
       // failed meta write is retried, and the old base no longer has to match.
       if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
-        const name = rec.prop("title");
-        ok("setMeta", [name]);
-        name?.set(title);
+        try {
+          rec.prop("title")?.set(title);
+        } catch {
+          // the name stays: the link's meta must not wait for it (thymer-todo-4ne)
+        }
       }
       ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },

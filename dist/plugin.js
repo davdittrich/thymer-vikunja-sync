@@ -1837,9 +1837,10 @@ var plugins = (() => {
           if (meta && title === void 0 && was) ok("setMeta", [await line.setMetaProperty(NAMED_KEY, JSON.stringify(was))]);
           const rec = line.getRecord();
           if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
-            const name = rec.prop("title");
-            ok("setMeta", [name]);
-            name?.set(title);
+            try {
+              rec.prop("title")?.set(title);
+            } catch {
+            }
           }
           ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
         },
