@@ -623,9 +623,10 @@ row carries `attachments`, so no run lists them per task.
     for another `vid` counts as empty.
 *   A stamp counts only if its ID is known or among the task's attachments. Any
     other line is new, so a moved, copied or restored line is uploaded.
-*   One pass per task: claim new lines by name and size, upload the rest, add
-    the missing lines, then delete. A stop between an upload and its stamp
-    therefore uploads nothing twice.
+*   One pass per task: claim new lines by name, size and content, upload the
+    rest, add the missing lines, then delete. A stop between an upload and its
+    stamp therefore uploads nothing twice. The plan reads both files of a
+    possible claim: two files with one name and size but other bytes stay two.
 *   A deleted line, or a deleted attachment: delete mode removes the other side.
     Flag mode removes nothing and keeps the ID known, so it is not added again.
 *   The writes are planned writes. Deletions count for the breaker. Vikunja's

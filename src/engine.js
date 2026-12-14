@@ -406,11 +406,13 @@ function newFiles(l, vid) {
 
 /**
  * The attachment writes of one task that was read (design: Attachments). A stamp counts only where its ID is known or
- * among the task's attachments; every other file line is new. New lines claim by name and size first, then the missing
- * lines are added, then the deletions are named. `keep` is what stays known if nothing is written.
+ * among the task's attachments; every other file line is new. New lines claim an attachment of the same name, size and
+ * bytes first (`match`: a name and a size say nothing of the content, thymer-todo-bm8), then the missing lines are
+ * added, then the deletions are named. `keep` is what stays known if nothing is written.
  * @param {LocalFile[]} files @param {Set<number>} known @param {Attachment[]} attachments @param {Pair["deleteMode"]} mode
+ * @param {(f: LocalFile, a: Attachment) => Promise<boolean>} match
  */
-function filePlan(files, known, attachments, mode) {
+async function filePlan(files, known, attachments, mode, match) {
   const there = new Set(attachments.map((a) => a.id));
   const stamped = files.filter((f) => f.id !== null && (known.has(f.id) || there.has(f.id)));
   const held = new Set(stamped.map((f) => /** @type {number} */ (f.id)));
@@ -426,7 +428,13 @@ function filePlan(files, known, attachments, mode) {
       big.push(f.name);
       continue;
     }
-    const a = attachments.find((x) => !held.has(x.id) && x.name === f.name && x.size === f.size);
+    let a;
+    for (const x of attachments.filter((x) => !held.has(x.id) && x.name === f.name && x.size === f.size)) {
+      if (await match(f, x)) {
+        a = x;
+        break;
+      }
+    }
     if (a) {
       claim.push({ file: f, id: a.id });
       held.add(a.id);
@@ -446,6 +454,13 @@ function filePlan(files, known, attachments, mode) {
 
 /** An attachment call that was not made or did nothing. */
 const SKIPPED = Symbol("skipped");
+
+/** @param {ArrayBuffer} a @param {ArrayBuffer} b */
+function sameBytes(a, b) {
+  const x = new Uint8Array(a);
+  const y = new Uint8Array(b);
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
 
 /**
  * Task states, in the order of the design: parked, double claim, linked, adopt-local,
@@ -1346,9 +1361,15 @@ async function run(pair, deps, opts, rep) {
    * @param {string} title @param {LocalTask | undefined} l the line as listed @param {number | undefined} listed its task's ID, undefined for a new one
    * @param {Attachment[]} attachments @param {() => { guid: string | undefined, vid: number | undefined }} at the line and task when the step runs
    */
-  const files = (title, l, listed, attachments, at) => {
+  const files = async (title, l, listed, attachments, at) => {
     const known = knownOf(l, listed);
-    const p = filePlan(l?.files ?? [], known, attachments, pair.deleteMode);
+    /** @param {LocalFile} f @param {Attachment} a */
+    const match = async (f, a) => {
+      const mine = await store.readFile(f.guid);
+      const theirs = mine && (await transfer(() => remote.download(/** @type {number} */ (listed), a.id)));
+      return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
+    };
+    const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match);
     p.big.forEach(tooBig);
     /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
     const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
@@ -1419,9 +1440,9 @@ async function run(pair, deps, opts, rep) {
       },
     });
   };
-  for (const { l, r } of j.pairs) if (r.attachments) files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
-  for (const { l } of newLocal) if (l.files) files(l.task.title, l, undefined, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
-  for (const r of newRemote) files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+  for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+  for (const { l } of newLocal) if (l.files) await files(l.task.title, l, undefined, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
+  for (const r of newRemote) await files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
 
   steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
   const plan = steps.flatMap((s) => s.writes);

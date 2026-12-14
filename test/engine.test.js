@@ -3266,6 +3266,19 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep([names(w, a.id), stamps(w, a.guid), w.remote.calls.filter((c) => c === "attach" || c === "detach")], [["v.txt"], [f], []]);
   });
 
+  it("thymer-todo-bm8: a file of the same name and size but other content is no claim: both files reach both sides", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    w.remote.addAttachment(a.id, "report.txt", "BBB");
+    w.store.addFileLine(a.guid, "report.txt", "AAA");
+    await run(w);
+    const text = async (/** @type {number} */ id) => new TextDecoder().decode(await w.remote.download(a.id, id));
+    const there = await Promise.all(w.remote.attachments(a.id).map(([id]) => text(/** @type {number} */ (id))));
+    const here = await Promise.all((w.store.line(a.guid)?.files ?? []).map(async (f) => new TextDecoder().decode((await w.store.readFile(f.guid))?.data)));
+    deep([there.sort(), here.sort()], [["AAA", "BBB"], ["AAA", "BBB"]]);
+    await settle(w);
+  });
+
   for (const deleteMode of /** @type {const} */ (["delete", "flag"])) {
     it(`rule 5: a deleted file line, ${deleteMode} mode`, async () => {
       const w = await world({ pair: { deleteMode } });

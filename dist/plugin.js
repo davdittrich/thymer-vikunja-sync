@@ -227,7 +227,7 @@ var plugins = (() => {
     return (l.files ?? []).some((f) => f.name !== null && f.size <= MAX_FILE_BYTES && !(f.id !== null && ids.has(f.id)));
   }
   __name(newFiles, "newFiles");
-  function filePlan(files, known, attachments, mode) {
+  async function filePlan(files, known, attachments, mode, match) {
     const there = new Set(attachments.map((a) => a.id));
     const stamped = files.filter((f) => f.id !== null && (known.has(f.id) || there.has(f.id)));
     const held = new Set(stamped.map((f) => (
@@ -246,7 +246,13 @@ var plugins = (() => {
         big.push(f.name);
         continue;
       }
-      const a = attachments.find((x) => !held.has(x.id) && x.name === f.name && x.size === f.size);
+      let a;
+      for (const x of attachments.filter((x2) => !held.has(x2.id) && x2.name === f.name && x2.size === f.size)) {
+        if (await match(f, x)) {
+          a = x;
+          break;
+        }
+      }
       if (a) {
         claim.push({ file: f, id: a.id });
         held.add(a.id);
@@ -268,6 +274,12 @@ var plugins = (() => {
   }
   __name(filePlan, "filePlan");
   var SKIPPED = /* @__PURE__ */ Symbol("skipped");
+  function sameBytes(a, b) {
+    const x = new Uint8Array(a);
+    const y = new Uint8Array(b);
+    return x.length === y.length && x.every((v, i) => v === y[i]);
+  }
+  __name(sameBytes, "sameBytes");
   async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false) {
     const { store, remote, cache } = deps;
     const localByGuid = new Map(local.map((l) => [l.guid, l]));
@@ -1134,9 +1146,18 @@ var plugins = (() => {
         return SKIPPED;
       }
     }, "transfer");
-    const files = /* @__PURE__ */ __name((title, l, listed, attachments, at) => {
+    const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
       const known = knownOf(l, listed);
-      const p = filePlan(l?.files ?? [], known, attachments, pair.deleteMode);
+      const match = /* @__PURE__ */ __name(async (f, a) => {
+        const mine = await store.readFile(f.guid);
+        const theirs = mine && await transfer(() => remote.download(
+          /** @type {number} */
+          listed,
+          a.id
+        ));
+        return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
+      }, "match");
+      const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match);
       p.big.forEach(tooBig);
       const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
       const writes = [
@@ -1219,9 +1240,9 @@ var plugins = (() => {
         }
       });
     }, "files");
-    for (const { l, r } of j.pairs) if (r.attachments) files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
-    for (const { l } of newLocal) if (l.files) files(l.task.title, l, void 0, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
-    for (const r of newRemote) files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+    for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+    for (const { l } of newLocal) if (l.files) await files(l.task.title, l, void 0, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
+    for (const r of newRemote) await files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
     steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
     const plan = steps.flatMap((s) => s.writes);
     const links = Math.max(j.pairs.length + j.lostRemote.length + j.lostLocal.length, cache.knownLinks.size);
