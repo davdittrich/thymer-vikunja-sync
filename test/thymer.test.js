@@ -2305,9 +2305,9 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const pair = /** @type {Pair} */ ({ id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true });
     await store.ensureRecords(pair, { activate: true });
     const conf = t.conf("C1");
-    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"], ["vs_priority", "Vikunja priority", "choice"], ["vs_line", "Vikunja line", "text"]]);
+    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"], ["vs_priority", "Vikunja priority", "choice"], ["vs_assignees", "Vikunja assignees", "text"], ["vs_line", "Vikunja line", "text"]]);
     assert.deepEqual(conf.views.map((/** @type {any} */ v) => [v.id, v.type, v.group_by_field_id]), [["v1", "table", undefined], ["vs_table", "table", null], ["vs_board", "board", "vs_status"]]);
-    assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels", "vs_priority"]]);
+    assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels", "vs_priority", "vs_assignees"]]);
     assert.deepEqual(conf.fields.find((/** @type {any} */ f) => f.id === "vs_priority").choices.map((/** @type {any} */ c) => [c.id, c.label]), [["0", "None"], ["1", "Low"], ["2", "Medium"], ["3", "High"], ["4", "Urgent"], ["5", "Do now"]]);
     t.reset();
     await store.ensureRecords(pair, { activate: true });
@@ -2332,7 +2332,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const s = await synced([{ title: "A" }]);
     Object.assign(s.w.t.conf("C1"), { fields: [], views: [] });
     await s.w.store.migrate(s.w.pair);
-    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [6, 2]);
+    assert.deepEqual([s.w.t.conf("C1").fields.length, s.w.t.conf("C1").views.length], [7, 2]);
   });
 
   it("a synced main task fills the fields; a sub-task has none; a user field named like ours stays", async () => {
@@ -3128,6 +3128,36 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     now().fields = now().fields.filter((/** @type {any} */ f) => f.id !== "vs_priority");
     await s.quiet();
     assert.ok(!now().fields.some((/** @type {any} */ f) => f.id === "vs_priority"), "deleted by the user: stays deleted");
+  });
+
+  it("assignees: the main task's field follows Vikunja, an edit in it is overwritten and never sent", async () => {
+    const s = await synced([{ title: "A", assignees: "ann, bob" }]);
+    const [a] = s.at;
+    assert.equal(s.w.t.values(a.rec).vs_assignees, "ann, bob");
+    s.w.t.setValue(a.rec, "vs_assignees", "me");
+    s.e.remote.resetCounters();
+    await s.run();
+    assert.deepEqual([s.e.remote.writes, s.remote(a.id).assignees, (await cur(s.w, a.guid)).assignees], [0, "ann, bob", "ann, bob"]);
+    assert.deepEqual(await s.w.store.readLog(s.w.pair, "conflict"), []);
+    s.e.remote.edit(a.id, { assignees: "cy" });
+    await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_assignees, "cy");
+    await s.run({ kind: "incremental" }); // the task is not listed: the field stays
+    assert.equal(s.w.t.values(a.rec).vs_assignees, "cy");
+    s.e.remote.edit(a.id, { assignees: "" });
+    await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_assignees, "");
+    await s.quiet();
+  });
+
+  it("assignees: only a note's main task has the field", async () => {
+    const w = await world();
+    const e = engine(w);
+    const id = e.remote.seed(1, task({ title: "P", assignees: "" }));
+    e.remote.seed(1, task({ title: "S", assignees: "bob", parent: id }));
+    await e.go();
+    const main = /** @type {any} */ ((await w.store.list(w.pair)).find((x) => x.meta?.vikunjaId === id));
+    assert.equal(w.t.values(main.recordGuid).vs_assignees ?? "", "");
   });
 });
 

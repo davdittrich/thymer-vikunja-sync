@@ -802,6 +802,22 @@ describe("Vikunja adapter: get, update", () => {
     eq(await remote.update(id, { title: "C" }, old), "done");
     eq(s.raw(id).priority, 1);
   });
+
+  it("assignees: names, else usernames, sorted and comma separated; an update keeps them and never sends the text", async () => {
+    const s = fakeServer();
+    const people = [{ id: 1, username: "zed", name: "" }, { id: 2, username: "u2", name: "Ann" }];
+    const id = s.seed(1, { assignees: people });
+    const none = s.seed(1, { assignees: null });
+    const { remote } = make(s);
+    const got = (await remote.get(id)).task;
+    eq(got.assignees, "Ann, zed");
+    eq((await remote.get(none)).task.assignees, "");
+    s.log.length = 0;
+    eq(await remote.update(id, { title: "B" }, got), "done");
+    deep(s.log.find((e) => e.method === "POST")?.body.assignees, people);
+    const { assignees, ...old } = (await remote.get(id)).task;
+    eq(await remote.update(id, { title: "C" }, old), "done");
+  });
 });
 
 // ---------------------------------------------------------------- marker, reserved labels, park

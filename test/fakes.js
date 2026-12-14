@@ -160,7 +160,7 @@ export function fakeStore() {
     server: roleRecords(pair, "target")[0]?.server ?? null,
   });
   /** The line as the adapter reads it: a field the line has no value for comes from its link. @param {Line} l */
-  const seen = (l) => normalize({ ...l.task, parent: null, priority: l.task.priority ?? l.meta?.base?.priority });
+  const seen = (l) => normalize({ ...l.task, parent: null, priority: l.task.priority ?? l.meta?.base?.priority, assignees: l.meta?.base?.assignees });
   /** @param {Line} l @param {Pair} pair */
   const inScope = (l, pair) => {
     const r = records.get(l.recordGuid);

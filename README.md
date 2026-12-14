@@ -65,10 +65,10 @@ your collection.
 ## Table and board views
 
 Activate pair adds to the collection the fields "Vikunja status", "Vikunja
-due", "Vikunja start", "Vikunja labels" and "Vikunja priority". It also adds
-the views "Table" and "Board", with the board grouped by status. After an
+due", "Vikunja start", "Vikunja labels", "Vikunja priority" and "Vikunja
+assignees". It also adds the views "Table" and "Board", with the board grouped by status. After an
 upgrade, a load does the same for a collection that has none of these fields.
-A collection that has the older fields gets the newer one, once, also in those
+A collection that has the older fields gets the newer two, once, also in those
 two views. Your own fields and views stay as they are. A view or field of the
 plugin that you delete stays deleted at the next load.
 
@@ -321,10 +321,17 @@ Both ways:
 * priority, in the field "Vikunja priority" ([views](#table-and-board-views)).
   An empty field changes nothing.
 
+From Vikunja to Thymer only:
+
+* assignees, in the text field "Vikunja assignees" of a note's first top-level
+  task. The field shows each name, or the user name where there is no name.
+  The plugin does not send an edit in this field, and overwrites it when it
+  next writes that task.
+
 Not synced:
 
-* Vikunja-only fields. These are reminders, percent done, assignees, repeat
-  rule, color and favorite. They stay in Vikunja. Every update keeps them.
+* Vikunja-only fields: reminders, percent done, repeat rule, color and
+  favorite. They stay in Vikunja. Every update keeps them.
 * Labels that are not valid hashtags. They stay in Vikunja. A Thymer hashtag
   with another character, such as `_`, stays on its line and is not sent.
 * Attachments and comments. The plugin does not touch them.

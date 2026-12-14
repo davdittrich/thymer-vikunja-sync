@@ -186,8 +186,9 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
 function untitled(task, meta, stored) {
   const b = meta?.base;
   const old = meta?.v === 1 && startOnly(meta);
-  // No line can state a priority: it is the link's, unless the record's field says more (`combine`).
-  let t = b?.priority === undefined ? task : { ...task, priority: b.priority };
+  // No line can state a priority or an assignee: they are the link's, unless the record's priority field says more
+  // (`combine`).
+  let t = { ...task, ...(b?.priority === undefined ? {} : { priority: b.priority }), ...(b?.assignees === undefined ? {} : { assignees: b.assignees }) };
   if (t.start === null) {
     const start = b ? b.start : json(stored)?.start;
     if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
@@ -347,13 +348,16 @@ const noteTexts = (d) => (d === "" ? [] : d.split("\n"));
 // A note's main task, its first top-level task line, is mirrored into record fields. The line meta `fields` is the
 // stamp: what the line read as, after the plugin last wrote the fields. A field counts as edited by the user only
 // while the stamp names this record and the field differs from it; then it wins over a line that still equals the stamp.
-// The priority has no place on the line, so its field wins whenever it differs from the stamp (`combine`).
+// The priority has no place on the line, so its field wins whenever it differs from the stamp (`combine`). The
+// assignees' field only shows the link's value: an edit in it is overwritten.
 
-const FIELD_KEYS = /** @type {const} */ (["status", "due", "start", "labels", "priority"]);
+const FIELD_KEYS = /** @type {const} */ (["status", "due", "start", "labels", "priority", "assignees"]);
+/** The fields whose value no line states. */
+const LINELESS = new Set(["priority", "assignees"]);
 /** The plugin's field per key; fields are read and written by id, never by label. */
-const FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels", priority: "vs_priority" };
+const FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels", priority: "vs_priority", assignees: "vs_assignees" };
 /** The field ids added after the first release: an older build's collection gets them once, at load. */
-const NEWER_IDS = [FIELD_ID.priority];
+const NEWER_IDS = [FIELD_ID.priority, FIELD_ID.assignees];
 /** The collection's custom key that says it has had the newer fields, so one the user deletes stays deleted. */
 const NEWER_KEY = "vikunjaSyncFields";
 /** The record's side of the stamp: the guid of the main task the fields hold (thymer-todo-bcc). */
@@ -370,6 +374,7 @@ const FIELDS_ADDED = [
   field(FIELD_ID.start, "Vikunja start", "datetime"),
   field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
   field(FIELD_ID.priority, "Vikunja priority", "choice", { choices: ["None", "Low", "Medium", "High", "Urgent", "Do now"].map((label, i) => choice(String(i), label, String(i))) }),
+  field(FIELD_ID.assignees, "Vikunja assignees", "text"),
   field(LINE_FIELD, "Vikunja line", "text"), // in no view: the line the other four hold the values of
 ];
 /** @param {string} id @param {string} label @param {string} type @param {string | null} group */
@@ -395,7 +400,7 @@ function completed(conf, upgrade) {
 }
 
 /** A task's values as the fields hold them. @param {Task} t */
-const asFields = (t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === undefined ? undefined : String(t.priority) });
+const asFields = (t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === undefined ? undefined : String(t.priority), assignees: t.assignees });
 
 /** The field's priority; undefined where it holds none or a choice the plugin does not know, which is no edit. @param {unknown} v */
 const priorityOf = (v) => (typeof v === "string" && /^[0-5]$/.test(v) ? Number(v) : undefined);
@@ -411,6 +416,7 @@ function readFields(rec, DT) {
     const p = props.get(FIELD_ID[k]);
     if (!p) continue;
     if (k === "status" || k === "priority") out[k] = p.choice();
+    else if (k === "assignees") out[k] = p.text() ?? "";
     else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
     else {
       const dt = p.datetime();
@@ -456,7 +462,7 @@ function combine(task, fields, mark, own) {
   const line = /** @type {Record<string, any>} */ (asFields(task));
   // a field still holding what a refused write left is no edit (thymer-todo-2wn)
   const stale = (/** @type {string} */ k) => !!mark?.pending && k in mark.pending && same(fields[k], mark.pending[k]);
-  const edited = !mark ? [] : FIELD_KEYS.filter((k) => k !== "priority" && k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+  const edited = !mark ? [] : FIELD_KEYS.filter((k) => !LINELESS.has(k) && k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
   const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
   const priority = priorityOf(fields.priority);
   const set = priority !== undefined && !stale("priority") && (mark && "priority" in mark ? !same(fields.priority, mark.priority) : own);
@@ -679,8 +685,9 @@ export function createTaskStore(sdk) {
     const own = !anew && ownFields(line, rec);
     const want = combine(task, fields, mark, own);
     const to = /** @type {Record<string, any>} */ (asFields(want));
-    // No priority stated: the field stays, a waiting conflict's value among them. Another line's value goes.
+    // Nothing stated: the field stays, a waiting priority conflict's value among them. Another line's value goes.
     if (to.priority === undefined) to.priority = own ? fields.priority : null;
+    if (to.assignees === undefined) to.assignees = own ? fields.assignees : "";
     const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
     for (const k of tried) {
       try {
@@ -750,8 +757,8 @@ export function createTaskStore(sdk) {
     const line = mainOf(s.lines);
     if (!line) return false;
     const mark = markOf(line, s.rec);
-    // only the fields a line states: the stamp holds no priority while the link has none
-    return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || (k !== "priority" && !(k in mark)));
+    // only the fields a line states: the others come with the link, at its next sync
+    return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || (!LINELESS.has(k) && !(k in mark)));
   });
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {

@@ -4,9 +4,10 @@
 
 /**
  * @typedef {{ title: string, done: boolean, due: string | null, start: string | null,
- *   labels: string[], description: string, parent: number | null, priority?: number }} Task
+ *   labels: string[], description: string, parent: number | null, priority?: number, assignees?: string }} Task
  *   `parent` is the parent's Vikunja ID. The store leaves it null; the engine fills it. `priority` (0-5) is absent
- *   where nothing states it: a base of an older build, a new line with an empty field.
+ *   where nothing states it: a base of an older build, a new line with an empty field. `assignees` (names, comma
+ *   separated) goes from Vikunja to Thymer only: a line's value is always its link's.
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
  * @typedef {{ v: number, vikunjaId: number, base: Task, moving?: string }} Meta
  *   `moving`: a 0.1.0 start date is coming off the line (thymer-todo-8x7).
@@ -141,9 +142,9 @@ export const META_VERSION = 2; // 2: a single date on a line is the due date; 1 
 export const TESTED_VERSION = "v2.8.0";
 
 // The shared rules (bj6.21): vikunja.js, thymer.js and test/fakes.js import these, never copy them.
-export const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent", "priority"]);
+export const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent", "priority", "assignees"]);
 /** The fields a task may lack: absent is "not stated", never a default. */
-const OPTIONAL = /** @type {const} */ (["priority"]);
+const OPTIONAL = /** @type {const} */ (["priority", "assignees"]);
 /** `cur` without the optional fields `expect` does not state, so a base of an older build still matches. @param {Task} cur @param {Task} expect @returns {Task} */
 export const comparable = (cur, expect) => ({ ...cur, ...Object.fromEntries(OPTIONAL.filter((f) => expect[f] === undefined).map((f) => [f, undefined])) });
 
@@ -243,6 +244,7 @@ export function normalize(raw) {
     description: storable(raw.description ?? "").split("\n").map((s) => s.trimEnd()).join("\n").trim(), // no adapter stores a trailing blank (bj6.109)
     parent: raw.parent ?? null,
     ...(inRange(raw.priority, 0, 5) ? { priority: raw.priority } : {}),
+    ...(typeof raw.assignees === "string" ? { assignees: storable(raw.assignees).replace(/\s+/g, " ").trim() } : {}),
   };
 }
 
@@ -958,9 +960,10 @@ async function run(pair, deps, opts, rep) {
   // The two create shapes (bj6.172). A new Vikunja task for a line carries the line's marker from the start.
   /** @param {string} guid @param {Task} t */
   const createTask = async (guid, t) => {
-    const id = await remote.create(pair.projectId, t, guid);
+    const { assignees, ...sent } = t; // never sent: the new task has none, so its base states none yet
+    const id = await remote.create(pair.projectId, sent, guid);
     link(guid, id);
-    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: sent });
   };
   /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
    * base holds only what the meta write itself leaves on the line: store.create writes the done status and the

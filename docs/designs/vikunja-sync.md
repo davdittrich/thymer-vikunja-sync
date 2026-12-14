@@ -131,9 +131,10 @@ the goal fails. The goal's test must rule out its false pass.
     canceled Thymer task counts as done), due date, start date (from a date
     range, else the "Vikunja start" field and the link data), labels (those that are valid hashtags), description (plain leaf
     note lines under the task), and subtasks (task lines under task lines).
-    Priority syncs both ways through the "Vikunja priority" field. Vikunja-only
-    fields (reminders, percent done, assignees, repeat rule, color, favorite)
-    and non-hashtag labels stay in Vikunja and are kept by every update. Each mapping ships only after its open question passes.
+    Priority syncs both ways through the "Vikunja priority" field. Assignees go
+    to the "Vikunja assignees" field and never back. Vikunja-only fields
+    (reminders, percent done, repeat rule, color, favorite) and non-hashtag
+    labels stay in Vikunja and are kept by every update. Each mapping ships only after its open question passes.
     *   Check: per field, a round trip edits it on each side and compares.
     *   False pass: a Vikunja-only field silently reset by an update. Ruled
         out by checking those fields after every update test.
@@ -342,6 +343,7 @@ form, so a value that converts the same way on both sides never looks changed.
 | description | plain leaf note lines directly under the task | `description` as plain text, marker removed | trimmed, line breaks as `\n`, no trailing blank on a line; blank characters as below |
 | parent | nearest ancestor task line in scope | the parent relation to a task in the pair | the parent's Vikunja ID, or none |
 | priority | the `vs_priority` field of a note's main task; every other line takes the link's | `priority` | 0 to 5, or not stated; never a default |
+| assignees | the link's; the `vs_assignees` field only shows it | `assignees` names, else user names | sorted, comma separated, or not stated |
 
 **Blank characters.** A live probe of every code point in planes 0 and 1 (and
 the tag characters) showed what Thymer drops from a line: `00`-`1F`, `7F`-`A0`,
@@ -636,10 +638,10 @@ address.
 `ensureRecords(activate)` adds the fields and two views to the pair's
 collection, each only when its ID is missing. `migrate` does so for a
 collection with none of the fields. A collection with the older fields gets
-`vs_priority`, once: the collection's custom key `vikunjaSyncFields` records
-it, so a deletion by the user holds. The fields are
+`vs_priority` and `vs_assignees`, once: the collection's custom key
+`vikunjaSyncFields` records it, so a deletion by the user holds. The fields are
 `vs_status` (choice: Open or Done), `vs_due`, `vs_start`, `vs_labels` and
-`vs_priority` (choice: IDs 0 to 5).
+`vs_priority` (choice: IDs 0 to 5) and `vs_assignees` (text).
 
 The views are `vs_table` and `vs_board`; the newer field IDs are added to them
 where missing. The user's own fields and views never change. One more field,

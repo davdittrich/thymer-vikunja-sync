@@ -180,6 +180,9 @@ const withMarker = (html, guid) => html.replace(OLD_ESCAPE, UNMARKED).replace(CO
  */
 const pairParents = (t) => (t.related_tasks?.parenttask ?? []).filter((/** @type {{ project_id?: number }} */ p) => p.project_id === undefined || p.project_id === t.project_id).map((/** @type {{ id: number }} */ p) => p.id);
 
+/** The assignees as one text: names, else usernames. @param {Array<{ name?: string, username?: string }> | null} users */
+const names = (users) => (users ?? []).map((u) => u.name || u.username || "").filter(Boolean).sort().join(", ");
+
 /** @param {any} t a Vikunja task as the API returns it @returns {RemoteTask} */
 function toRemote(t) {
   /** @type {string[]} */ const labels = [];
@@ -202,7 +205,7 @@ function toRemote(t) {
     id: t.id,
     projectId: t.project_id,
     updated: String(t.updated),
-    task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null, priority: t.priority }),
+    task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null, priority: t.priority, assignees: "assignees" in t ? names(t.assignees) : undefined }),
     markerGuid: comment?.[1] ?? token?.[1] ?? marker,
     reserved,
   };

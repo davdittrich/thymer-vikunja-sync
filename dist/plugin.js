@@ -42,11 +42,11 @@ var plugins = (() => {
   var TESTED_VERSION = "v2.8.0";
   var FIELDS = (
     /** @type {const} */
-    ["title", "done", "due", "start", "labels", "description", "parent", "priority"]
+    ["title", "done", "due", "start", "labels", "description", "parent", "priority", "assignees"]
   );
   var OPTIONAL = (
     /** @type {const} */
-    ["priority"]
+    ["priority", "assignees"]
   );
   var comparable = /* @__PURE__ */ __name((cur, expect) => ({ ...cur, ...Object.fromEntries(OPTIONAL.filter((f) => expect[f] === void 0).map((f) => [f, void 0])) }), "comparable");
   var same = /* @__PURE__ */ __name((a, b) => JSON.stringify(a) === JSON.stringify(b), "same");
@@ -116,7 +116,8 @@ var plugins = (() => {
       description: storable(raw.description ?? "").split("\n").map((s) => s.trimEnd()).join("\n").trim(),
       // no adapter stores a trailing blank (bj6.109)
       parent: raw.parent ?? null,
-      ...inRange(raw.priority, 0, 5) ? { priority: raw.priority } : {}
+      ...inRange(raw.priority, 0, 5) ? { priority: raw.priority } : {},
+      ...typeof raw.assignees === "string" ? { assignees: storable(raw.assignees).replace(/\s+/g, " ").trim() } : {}
     };
   }
   __name(normalize, "normalize");
@@ -792,9 +793,10 @@ var plugins = (() => {
     counts.conflicts = open.length;
     rep.conflicts = open;
     const createTask = /* @__PURE__ */ __name(async (guid, t) => {
-      const id = await remote.create(pair.projectId, t, guid);
+      const { assignees, ...sent } = t;
+      const id = await remote.create(pair.projectId, sent, guid);
       link(guid, id);
-      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: sent });
     }, "createTask");
     const createLine = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
       const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
@@ -1413,7 +1415,7 @@ var plugins = (() => {
   function untitled(task, meta, stored) {
     const b = meta?.base;
     const old = meta?.v === 1 && startOnly(meta);
-    let t = b?.priority === void 0 ? task : { ...task, priority: b.priority };
+    let t = { ...task, ...b?.priority === void 0 ? {} : { priority: b.priority }, ...b?.assignees === void 0 ? {} : { assignees: b.assignees } };
     if (t.start === null) {
       const start = b ? b.start : json(stored)?.start;
       if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
@@ -1550,10 +1552,11 @@ var plugins = (() => {
   var noteTexts = /* @__PURE__ */ __name((d) => d === "" ? [] : d.split("\n"), "noteTexts");
   var FIELD_KEYS = (
     /** @type {const} */
-    ["status", "due", "start", "labels", "priority"]
+    ["status", "due", "start", "labels", "priority", "assignees"]
   );
-  var FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels", priority: "vs_priority" };
-  var NEWER_IDS = [FIELD_ID.priority];
+  var LINELESS = /* @__PURE__ */ new Set(["priority", "assignees"]);
+  var FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels", priority: "vs_priority", assignees: "vs_assignees" };
+  var NEWER_IDS = [FIELD_ID.priority, FIELD_ID.assignees];
   var NEWER_KEY = "vikunjaSyncFields";
   var LINE_FIELD = "vs_line";
   var lineToken = /* @__PURE__ */ __name((rec) => rec.getAllProperties().find((p) => p.guid === LINE_FIELD), "lineToken");
@@ -1565,6 +1568,7 @@ var plugins = (() => {
     field(FIELD_ID.start, "Vikunja start", "datetime"),
     field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
     field(FIELD_ID.priority, "Vikunja priority", "choice", { choices: ["None", "Low", "Medium", "High", "Urgent", "Do now"].map((label, i) => choice(String(i), label, String(i))) }),
+    field(FIELD_ID.assignees, "Vikunja assignees", "text"),
     field(LINE_FIELD, "Vikunja line", "text")
     // in no view: the line the other four hold the values of
   ];
@@ -1586,7 +1590,7 @@ var plugins = (() => {
     return { ...conf, fields: all, views: [...views, ...added], custom: { ...conf.custom, [NEWER_KEY]: 2 } };
   }
   __name(completed, "completed");
-  var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === void 0 ? void 0 : String(t.priority) }), "asFields");
+  var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels, priority: t.priority === void 0 ? void 0 : String(t.priority), assignees: t.assignees }), "asFields");
   var priorityOf = /* @__PURE__ */ __name((v) => typeof v === "string" && /^[0-5]$/.test(v) ? Number(v) : void 0, "priorityOf");
   var userStatus = /* @__PURE__ */ __name((status) => typeof status === "string" && status !== "open" && status !== "done", "userStatus");
   function readFields(rec, DT) {
@@ -1596,6 +1600,7 @@ var plugins = (() => {
       const p = props.get(FIELD_ID[k]);
       if (!p) continue;
       if (k === "status" || k === "priority") out[k] = p.choice();
+      else if (k === "assignees") out[k] = p.text() ?? "";
       else if (k === "labels") out[k] = normalize({ labels: p.texts().map((x) => x.replace(/^#/, "")) }).labels;
       else {
         const dt = p.datetime();
@@ -1633,7 +1638,7 @@ var plugins = (() => {
       asFields(task)
     );
     const stale = /* @__PURE__ */ __name((k) => !!mark?.pending && k in mark.pending && same(fields[k], mark.pending[k]), "stale");
-    const edited = !mark ? [] : FIELD_KEYS.filter((k) => k !== "priority" && k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+    const edited = !mark ? [] : FIELD_KEYS.filter((k) => !LINELESS.has(k) && k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
     const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
     const priority = priorityOf(fields.priority);
     const set = priority !== void 0 && !stale("priority") && (mark && "priority" in mark ? !same(fields.priority, mark.priority) : own);
@@ -1831,6 +1836,7 @@ var plugins = (() => {
         asFields(want)
       );
       if (to.priority === void 0) to.priority = own ? fields.priority : null;
+      if (to.assignees === void 0) to.assignees = own ? fields.assignees : "";
       const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
       for (const k of tried) {
         try {
@@ -1921,7 +1927,7 @@ var plugins = (() => {
       const line = mainOf(s.lines);
       if (!line) return false;
       const mark = markOf(line, s.rec);
-      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || k !== "priority" && !(k in mark));
+      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !LINELESS.has(k) && !(k in mark));
     }), "unfilled");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
@@ -2624,6 +2630,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   var OLD_ESCAPE = /&#0*91;(?=thymer:)/gi;
   var withMarker = /* @__PURE__ */ __name((html, guid) => html.replace(OLD_ESCAPE, UNMARKED).replace(COMMENT, "").replace(TOKEN_TAIL, (m) => BR_TOKEN_END.test(m) ? "</p>" : "") + (guid ? `<p>[thymer:${guid}]</p>` : ""), "withMarker");
   var pairParents = /* @__PURE__ */ __name((t) => (t.related_tasks?.parenttask ?? []).filter((p) => p.project_id === void 0 || p.project_id === t.project_id).map((p) => p.id), "pairParents");
+  var names = /* @__PURE__ */ __name((users) => (users ?? []).map((u) => u.name || u.username || "").filter(Boolean).sort().join(", "), "names");
   function toRemote(t) {
     const labels = [];
     const reserved = [];
@@ -2649,7 +2656,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       id: t.id,
       projectId: t.project_id,
       updated: String(t.updated),
-      task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null, priority: t.priority }),
+      task: normalize({ title: t.title, done: t.done, due: t.due_date, start: t.start_date, labels, description: htmlToText(html), parent: parents.length ? Math.min(...parents) : null, priority: t.priority, assignees: "assignees" in t ? names(t.assignees) : void 0 }),
       markerGuid: comment?.[1] ?? token?.[1] ?? marker,
       reserved
     };

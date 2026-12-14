@@ -22,7 +22,7 @@ describe("bj6.21: one owner for shared rules", () => {
   });
 
   it("FIELDS covers every Task key", () => {
-    assert.deepEqual([...engine.FIELDS].sort(), Object.keys(task({ priority: 0 })).sort());
+    assert.deepEqual([...engine.FIELDS].sort(), Object.keys(task({ priority: 0, assignees: "" })).sort());
   });
 
   it("no other module defines a rule again", () => {
