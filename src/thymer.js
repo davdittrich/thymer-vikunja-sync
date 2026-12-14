@@ -161,7 +161,7 @@ export function readMeta(stored) {
   const base = /** @type {Record<string, unknown>} */ (normalize(m.base));
   // A field the engine left unknown (a waiting conflict) is absent from the JSON and stays unknown, never a default (bj6.33).
   for (const f of Object.keys(base)) if (!(f in m.base)) base[f] = undefined;
-  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base) };
+  return { v: m.v, vikunjaId: m.vikunjaId, base: /** @type {Task} */ (base), ...(typeof m.moving === "string" ? { moving: m.moving } : {}) };
 }
 
 /** A restore line's mark (bj6.186), as a LocalTask field; exported for the fake store. @param {unknown} meta the stored meta, parsed or not @returns {{ restores?: string }} */
@@ -177,14 +177,18 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
  * The line read against its meta. A blank line is no task yet (null). A linked one keeps its last synced title:
  * Vikunja takes no empty title, and a blank line is no deletion. An undo can leave one (live run, bj6.17).
  * A single date on a line is the due date. Only a range states a start: else it is the link's (thymer-todo-wy8).
- * @param {Task} task @param {{ v: number, base: Task } | null} meta @returns {Task | null}
+ * 0.1.0 wrote a start alone as the line's date, so under its `v: 1` link to a start with no due date the line's lone
+ * date is the start, and no date means the user removed it (thymer-todo-8x7). `moving` is set while the plugin takes
+ * that date off: then only the date it names is the start, and no date means the meta's.
+ * @param {Task} task @param {Meta | null} meta @returns {Task | null}
  */
 function untitled(task, meta) {
   const b = meta?.base;
+  const old = meta?.v === 1 && startOnly(meta);
   let t = task;
-  if (meta && b && t.start === null && typeof b.start === "string") {
-    // 0.1.0 wrote a start alone as the line's date; such a link is `v: 1` until that date is off the line
-    t = meta.v === 1 && b.due === null && t.due !== null ? { ...t, start: t.due, due: null } : { ...t, start: b.start };
+  if (t.start === null) {
+    if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
+    else if (!(old && meta.moving === undefined) && typeof b?.start === "string") t = { ...t, start: b.start };
   }
   return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
 }
@@ -665,18 +669,22 @@ export function createTaskStore(sdk) {
     for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
   }
   /** Takes a lone date off the line where it is `start`, the 0.1.0 form of a start with no due date (thymer-todo-wy8).
+   * The meta names the date first (`moving`), so a stop between reads the start from it.
    * @param {string} op @param {PluginLineItem} line @param {string | null} start @returns {Promise<boolean>} true: the line holds no lone date now */
   async function undate(op, line, start) {
     const { task } = readLine(sdk, line, []);
     if (task.start !== null || task.due === null) return task.due === null;
     if (task.due !== start) return false;
+    ok(op, [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: start }))]);
     ok(op, [await line.setSegments(/** @type {any} */ (setDates(/** @type {Seg[]} */ (line.segments), null, null, sdk.DateTime)))]);
     return true;
   }
-  /** The task lines of 0.1.0 links to a start with no due date. @param {Scanned[]} all */
+  /** The task lines whose 0.1.0 start is still to move: it stands as the line's date, or a move stopped. @param {Scanned[]} all */
   const oldStarts = (all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
     const m = readMeta(l.props?.[META_KEY]);
-    return m?.v === 1 && startOnly(m) && l.getTaskStatus() !== null;
+    if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
+    const { start, due } = readLine(sdk, l, []).task;
+    return due === null ? m.moving !== undefined : start === null && due === m.base.start;
   });
   /** The records of the pair's collection whose main task has no stamp for the fields it sits in. @param {Scanned[]} all */
   const unfilled = (all) => all.filter(inScope).filter((s) => {
@@ -924,6 +932,9 @@ export function createTaskStore(sdk) {
       if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
       if (move || changed.description !== undefined) tails.clear(); // moves and note edits reshape the cached tails
       /** @type {Promise<unknown>[]} */ const jobs = [];
+      // Dates written under a 0.1.0 start's meta are read as today's: only the date it replaces is still that start.
+      const link = readMeta(line.props?.[META_KEY]);
+      if (link?.v === 1 && startOnly(link) && (changed.start !== undefined || changed.due !== undefined)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: link.moving ?? (read.start === null ? read.due : null) ?? "" })));
       if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
       const status = line.getTaskStatus();
       const finished = status === "done" || status === "canceled";
@@ -970,7 +981,11 @@ export function createTaskStore(sdk) {
       }
       // A 0.1.0 start on the line comes off before the meta stops saying so. It stays `v: 1` where it cannot yet.
       const old = readMeta(line.props?.[META_KEY]);
-      if (meta && old?.v === 1 && startOnly(old) && !(await undate("setMeta", line, /** @type {string} */ (meta.base.start))) && startOnly(meta)) meta = { ...meta, v: 1 };
+      if (meta && old?.v === 1 && startOnly(old)) {
+        const shown = untitled(readLine(sdk, line, []).task, old)?.start;
+        if (old.moving === undefined && shown !== meta.base.start && startOnly(meta)) meta = { ...meta, v: 1 };
+        else await undate("setMeta", line, /** @type {string | null} */ (meta.base.start));
+      }
       if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
       ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
     },
@@ -1240,12 +1255,12 @@ export function createTaskStore(sdk) {
           } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
       }
-      // A 0.1.0 start leaves the line: the date first, then `v`, so a stop between reads the start from the meta. A line
-      // whose date is not that start was edited since: it keeps `v: 1` and is read as before until a sync.
+      // A 0.1.0 start leaves the line, then the meta gets `v`. A line whose date is not that start, or that has none, was
+      // edited since: it keeps `v: 1` and is read as before until a sync.
       for (const l of oldStarts(await scanPair(pair))) {
         await hold();
         const stored = json(l.props?.[META_KEY]);
-        if (await undate("migrate", l, /** @type {Meta} */ (readMeta(l.props?.[META_KEY])).base.start)) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, v: META_VERSION }))]);
+        if (await undate("migrate", l, /** @type {Meta} */ (readMeta(l.props?.[META_KEY])).base.start)) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, moving: undefined, v: META_VERSION }))]);
       }
       // every main task without a stamp for its record gets its fields filled from the line
       for (const s of unfilled(await scanPair(pair))) {

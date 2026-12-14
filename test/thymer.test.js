@@ -2775,6 +2775,39 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
+  for (const first of [true, false]) {
+    it(`thymer-todo-8x7: a start whose date 0.1.0 removed from the line stays cleared, ${first ? "migrate" : "sync"} first`, async () => {
+      const s = await old();
+      for (const x of s.at) s.w.t.raw(x.guid).segments = [tx("x ")];
+      if (first) await s.w.store.migrate(s.w.pair);
+      await s.run();
+      assert.deepEqual(dates(s), [[null, null], [null, null]]);
+      await s.w.store.migrate(s.w.pair);
+      await s.quiet();
+    });
+  }
+
+  for (const side of /** @type {const} */ (["local", "remote"])) {
+    it(`thymer-todo-8x7: a cleared 0.1.0 start that conflicts stays cleared until the pick, then ${side} holds`, async () => {
+      const s = await old([{ title: "A", start: "2026-03-05" }]);
+      const [a] = s.at;
+      s.w.t.raw(a.guid).segments = [tx("A ")];
+      s.e.remote.edit(a.id, { start: "2026-03-09", title: "B" });
+      await s.w.store.migrate(s.w.pair);
+      await s.run();
+      await s.run();
+      assert.deepEqual([(await cur(s.w, a.guid)).start, dates(s)], [null, [["2026-03-09", null]]]);
+      const [row] = await s.w.store.readLog(s.w.pair, "conflict");
+      await s.w.store.pick(s.w.pair, "conflict", /** @type {string} */ (row?.id), side);
+      await s.run();
+      const want = side === "local" ? null : "2026-03-09";
+      assert.deepEqual([(await cur(s.w, a.guid)).start, dates(s)], [want, [[want, null]]]);
+      await s.run();
+      assert.deepEqual(dates(s), [[want, null]]);
+      await s.quiet();
+    });
+  }
+
   it("thymer-todo-wy8: a 0.1.0 start that conflicts keeps its reading until the pick", async () => {
     const s = await old([{ title: "A", start: "2026-03-05" }]);
     const [a] = s.at;

@@ -1392,7 +1392,7 @@ var plugins = (() => {
     return { v: m.v, vikunjaId: m.vikunjaId, base: (
       /** @type {Task} */
       base
-    ) };
+    ), ...typeof m.moving === "string" ? { moving: m.moving } : {} };
   }
   __name(readMeta, "readMeta");
   function restoresOf(meta) {
@@ -1403,9 +1403,11 @@ var plugins = (() => {
   var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
   function untitled(task, meta) {
     const b = meta?.base;
+    const old = meta?.v === 1 && startOnly(meta);
     let t = task;
-    if (meta && b && t.start === null && typeof b.start === "string") {
-      t = meta.v === 1 && b.due === null && t.due !== null ? { ...t, start: t.due, due: null } : { ...t, start: b.start };
+    if (t.start === null) {
+      if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
+      else if (!(old && meta.moving === void 0) && typeof b?.start === "string") t = { ...t, start: b.start };
     }
     return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
   }
@@ -1840,6 +1842,7 @@ var plugins = (() => {
       const { task } = readLine(sdk, line, []);
       if (task.start !== null || task.due === null) return task.due === null;
       if (task.due !== start) return false;
+      ok(op, [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: start }))]);
       ok(op, [await line.setSegments(
         /** @type {any} */
         setDates(
@@ -1855,7 +1858,9 @@ var plugins = (() => {
     __name(undate, "undate");
     const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
       const m = readMeta(l.props?.[META_KEY]);
-      return m?.v === 1 && startOnly(m) && l.getTaskStatus() !== null;
+      if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
+      const { start, due } = readLine(sdk, l, []).task;
+      return due === null ? m.moving !== void 0 : start === null && due === m.base.start;
     }), "oldStarts");
     const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {
       const line = mainOf(s.lines);
@@ -2084,6 +2089,8 @@ var plugins = (() => {
           if (changed.labels !== void 0) segments = setLabels(segments, changed.labels);
           if (move || changed.description !== void 0) tails.clear();
           const jobs = [];
+          const link = readMeta(line.props?.[META_KEY]);
+          if (link?.v === 1 && startOnly(link) && (changed.start !== void 0 || changed.due !== void 0)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: link.moving ?? (read.start === null ? read.due : null) ?? "" })));
           if (!same(segments, line.segments)) jobs.push(line.setSegments(
             /** @type {any} */
             segments
@@ -2132,12 +2139,16 @@ var plugins = (() => {
             }
           }
           const old = readMeta(line.props?.[META_KEY]);
-          if (meta && old?.v === 1 && startOnly(old) && !await undate(
-            "setMeta",
-            line,
-            /** @type {string} */
-            meta.base.start
-          ) && startOnly(meta)) meta = { ...meta, v: 1 };
+          if (meta && old?.v === 1 && startOnly(old)) {
+            const shown2 = untitled(readLine(sdk, line, []).task, old)?.start;
+            if (old.moving === void 0 && shown2 !== meta.base.start && startOnly(meta)) meta = { ...meta, v: 1 };
+            else await undate(
+              "setMeta",
+              line,
+              /** @type {string | null} */
+              meta.base.start
+            );
+          }
           if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
           ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
         },
@@ -2401,7 +2412,7 @@ ${logRole(kind)}`;
               l,
               /** @type {Meta} */
               readMeta(l.props?.[META_KEY]).base.start
-            )) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, v: META_VERSION }))]);
+            )) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, moving: void 0, v: META_VERSION }))]);
           }
           for (const s of unfilled(await scanPair(pair))) {
             await hold();
