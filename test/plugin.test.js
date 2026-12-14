@@ -1076,11 +1076,37 @@ describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
     assert.deepEqual([r.held, r.after, toasts], [["A:server"], undefined, []]);
   });
 
-  test("an inactive pair and a pair leased elsewhere are left alone, without a toast", async () => {
-    assert.deepEqual((await run(false)).held, []);
+  test("an inactive pair and a pair leased elsewhere are left alone", async () => {
+    assert.deepEqual([(await run(false)).held, toasts], [[], []]);
     const r = await run(true, "B");
-    assert.deepEqual([r.held, r.after, toasts], [[], "B", []]);
+    r.p.onUnload(); // drops the retry
+    assert.deepEqual([r.held, r.after], [[], "B"]);
     assert.match(r.p.lastText, /Another window or device/);
+  });
+
+  test("thymer-todo-ypd: a migration blocked by the lease is told and tried again until it runs", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    st.pokeLease(pr, { instance: "B", until: Date.now() + 200_000 }); // a later one would be taken over as a wrong clock's
+    let ran = 0;
+    st.migrate = async (/** @type {Pair} */ _p, hold = async () => {}) => (await hold(), void ran++);
+    const p = make([pr]);
+    p.store = st;
+    await p.migrate();
+    assert.equal(ran, 0);
+    assert.match(toasts[0].message, /has not run.*Another window or device/);
+    t.mock.timers.tick(120_000);
+    for (let i = 0; i < 10; i++) await flush();
+    assert.deepEqual([ran, toasts.length], [0, 2], "still held: told again");
+    st.pokeLease(pr, null);
+    t.mock.timers.tick(120_000);
+    for (let i = 0; i < 10; i++) await flush();
+    t.mock.timers.tick(120_000);
+    for (let i = 0; i < 10; i++) await flush();
+    p.onUnload();
+    assert.deepEqual([ran, toasts.length], [1, 2], "ran once, then no more tries");
   });
 
   test("thymer-todo-f59: a move longer than the lease renews it, and stops when another device holds it", async (/** @type {any} */ t) => {
@@ -1102,7 +1128,8 @@ describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
     const p = make([pr]);
     p.store = st;
     await p.migrate();
-    assert.deepEqual([left, (await st.lease(pr))?.instance, toasts], [[120_000, 120_000, 120_000, 120_000], "B", []]);
+    p.onUnload(); // drops the retry
+    assert.deepEqual([left, (await st.lease(pr))?.instance, toasts.length], [[120_000, 120_000, 120_000, 120_000], "B", 1]);
     assert.match(p.lastText, /Another window or device/);
   });
 

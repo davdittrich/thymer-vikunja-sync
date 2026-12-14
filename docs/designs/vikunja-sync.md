@@ -620,7 +620,9 @@ address.
 *   On load, `migrate` moves each top-level task line of an old target record
     into a record of its own, under the pair's lock and lease. It takes the
     lease only when it has something to move, reads again, renews it between
-    moves and stops when another device holds it. It is idempotent.
+    moves and stops when another device holds it. It is idempotent. A pair held
+    by another window or device is told to the user and tried again after two
+    minutes, until it runs.
 
 ### Record fields (table and board views)
 

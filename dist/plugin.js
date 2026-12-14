@@ -2833,6 +2833,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   var UI_TIMEOUT_MS = 15e3;
   var ASK_MS = 12e4;
   var LOAD_DELAY_MS = 3e3;
+  var MIGRATE_RETRY_MS = 12e4;
   var BUSY = "Another window runs this pair";
   var LEASED = "Another window or device runs this pair";
   var NO_TOKEN = "Set the server address and token in the settings first.";
@@ -3558,9 +3559,9 @@ ${planLines(plan)}`, "Confirm")) return;
         for (const p of held) await releaseLease(p, this.leaseDeps());
       }
     }
-    /** At load: the store moves what an older build stored, for each active pair under its lock and lease. */
-    migrate() {
-      return Promise.all(this.cfg.pairs.filter((p) => p.active).map((p) => this.serial(p, async () => {
+    /** At load: the store moves what an older build stored, for each active pair under its lock and lease. A pair another window or device holds is told and tried again (thymer-todo-ypd). */
+    migrate(pairs = this.cfg.pairs.filter((p) => p.active)) {
+      return Promise.all(pairs.map((p) => this.serial(p, async () => {
         if (this.unloaded || !(await this.store.roles(p)).target.length) return;
         const deps = this.leaseDeps();
         let renewed = null;
@@ -3577,8 +3578,13 @@ ${planLines(plan)}`, "Confirm")) return;
           if (asked) await releaseLease(p, deps);
         }
       }).catch((e) => {
-        this.setStatus(describe(e));
-        if (describe(e) !== BUSY && describe(e) !== LEASED) this.show(describe(e));
+        const text = describe(e);
+        this.setStatus(text);
+        if (text !== BUSY && text !== LEASED) return this.show(text);
+        if (this.unloaded) return;
+        this.show(`The update of the pair's stored data has not run: ${text}. It is tried again in 2 minutes.`);
+        const retry = setTimeout(() => void this.migrate([p]), MIGRATE_RETRY_MS);
+        this.cleanup.push(() => clearTimeout(retry));
       })));
     }
     /** The engine's lease rules for plugin.js's own writes (bj6.266), under their own owner ID (bj6.269). */
