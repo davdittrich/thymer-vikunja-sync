@@ -1811,6 +1811,12 @@ var plugins = (() => {
     }
     __name(claimed, "claimed");
     const tails = /* @__PURE__ */ new Map();
+    let blanks = /* @__PURE__ */ new Map();
+    async function spareFor(pair, name) {
+      for (const r of blanks.get(name) ?? []) if (await inCollection(pair, r.guid, true) && await isSpare(r)) return r;
+      return void 0;
+    }
+    __name(spareFor, "spareFor");
     const tailOf = /* @__PURE__ */ __name((rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: taskRole(claimOf(lines)) }), "tailOf");
     const members = /* @__PURE__ */ new Map();
     async function inCollection(pair, recGuid, fresh2 = false) {
@@ -1854,7 +1860,9 @@ var plugins = (() => {
           members.clear();
           logTails.clear();
           const out = [];
-          for (const s of await scanPair(pair)) {
+          const all = await scanPair(pair);
+          blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
+          for (const s of all) {
             if (!inScope(s)) continue;
             const parents = parentSet(s.lines);
             const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
@@ -1893,10 +1901,11 @@ var plugins = (() => {
             const lines = rec2 ? await rec2.getLineItems(false) : [];
             if (rec2 && !claimOf(lines)) tail = tailOf(rec2, lines);
           }
-          const own = tail ? null : newRecord("create", await collection(pair), task.title);
+          const spare = tail ? void 0 : await spareFor(pair, task.title);
+          const own = tail || spare ? null : newRecord("create", await collection(pair), task.title);
           const { rec, last } = tail ?? (tail = tailOf(
             /** @type {PluginRecord} */
-            own,
+            spare ?? own,
             []
           ));
           const under = parent ? parent.guid : null;

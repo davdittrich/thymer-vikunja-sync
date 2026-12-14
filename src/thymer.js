@@ -653,6 +653,13 @@ export function createTaskStore(sdk) {
 
   /** The last child of each parent (null: top level) in each record `create` appends to, read once per run and moved on by this run's own creates, so N creates cost one read and no rescan (bj6.95, bj6.215). `list`, `remove`, `forgetLinks` and an `update` that moves a line or edits its notes drop it: those reshape a tail, and a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, last: Map<string | null, PluginLineItem>, scoped: boolean }>} */
   const tails = new Map();
+  /** The pair collection's records that held no line of text at the run's `list`, by name: `create` looks here before it makes a record, at no read of its own (thymer-todo-qdz). @type {Map<string, PluginRecord[]>} */
+  let blanks = new Map();
+  /** @param {Pair} pair @param {string} name A spare record of that name: a crash between an earlier create and its line left one. */
+  async function spareFor(pair, name) {
+    for (const r of blanks.get(name) ?? []) if ((await inCollection(pair, r.guid, true)) && (await isSpare(r))) return r;
+    return undefined;
+  }
   /** @param {PluginRecord} rec @param {PluginLineItem[]} lines in tree order, so the last line seen per parent is its last child */
   const tailOf = (rec, lines) => ({ rec, last: new Map(lines.map((l) => [parentOf(l), l])), scoped: taskRole(claimOf(lines)) });
 
@@ -705,7 +712,9 @@ export function createTaskStore(sdk) {
       members.clear();
       logTails.clear();
       /** @type {LocalTask[]} */ const out = [];
-      for (const s of await scanPair(pair)) {
+      const all = await scanPair(pair);
+      blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
+      for (const s of all) {
         if (!inScope(s)) continue;
         const parents = parentSet(s.lines);
         const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
@@ -748,9 +757,10 @@ export function createTaskStore(sdk) {
         const lines = rec ? await rec.getLineItems(false) : [];
         if (rec && !claimOf(lines)) tail = tailOf(rec, lines);
       }
-      // A top-level task with no record to go back to gets its own, named as the task.
-      const own = tail ? null : newRecord("create", await collection(pair), task.title);
-      const { rec, last } = tail ?? (tail = tailOf(/** @type {PluginRecord} */ (own), []));
+      // A top-level task with no record to go back to gets its own, named as the task: a spare one, else a new one.
+      const spare = tail ? undefined : await spareFor(pair, task.title);
+      const own = tail || spare ? null : newRecord("create", await collection(pair), task.title);
+      const { rec, last } = tail ?? (tail = tailOf(/** @type {PluginRecord} */ (spare ?? own), []));
       const under = parent ? parent.guid : null;
       /** @type {PluginLineItem} */ let made;
       try {

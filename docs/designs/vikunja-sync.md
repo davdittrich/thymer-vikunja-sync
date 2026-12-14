@@ -602,7 +602,9 @@ address.
 
 *   A top-level task from Vikunja gets a record of its own, named as the task,
     with the task line first. Subtasks and the description go under it. If the
-    line or its status cannot be written, that record goes to the trash.
+    line or its status cannot be written, that record goes to the trash. An
+    empty record of the same name that the run listed is taken first, so a crash
+    between the two writes leaves none behind.
 *   The record follows the task's title: when the synced title changes, the
     record is renamed if it still has the old title and the line is its first
     top-level task. A record that the user renamed keeps its name. While a title

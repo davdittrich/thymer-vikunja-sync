@@ -2038,6 +2038,36 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual(w.t.kids(card), []);
   });
 
+  it("thymer-todo-qdz: after a crash between creating a note and writing its line, the next run uses that note", async () => {
+    const w = await world();
+    const e = engine(w);
+    e.remote.seed(1, task({ title: "A" }));
+    const named = async () => (await (await w.t.data.getAllCollections())[0]?.getAllRecords() ?? []).filter((r) => r.getName() === "A");
+    w.t.inject("createLineItem", new Error("crash"));
+    w.t.inject("trash", new Error("crash")); // the cleanup of a caught error does not run either
+    await e.go().catch(() => {});
+    const [left] = await named();
+    assert.ok(left && !w.t.kids(left.guid).length, "the crash left an empty note");
+    w.t.inject("createLineItem", undefined);
+    w.t.inject("trash", undefined);
+    await e.go();
+    assert.deepEqual([(await named()).map((r) => r.guid), (await w.store.list(w.pair)).map((l) => l.recordGuid)], [[left.guid], [left.guid]]);
+  });
+
+  it("thymer-todo-qdz: a new task takes no note with a field value of the user's, and a failed write trashes no note it did not make", async () => {
+    const w = await world();
+    w.t.conf("C1").fields = [{ id: "mine", label: "Mine", type: "text", active: true, read_only: false }];
+    const card = w.t.addRecord("C1", "A");
+    w.t.setValue(card, "mine", "x");
+    const spare = w.t.addRecord("C1", "B");
+    await w.store.list(w.pair);
+    const a = await w.store.create(w.pair, task({ title: "A" }), null, null);
+    assert.notEqual(w.t.raw(a).rec, card);
+    w.t.inject("createLineItem", null);
+    await assert.rejects(w.store.create(w.pair, task({ title: "B" }), null, null));
+    assert.equal(w.t.name(spare), "B");
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);
