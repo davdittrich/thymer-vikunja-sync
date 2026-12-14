@@ -291,13 +291,14 @@ function stampOf(line) {
   return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
 }
 
-/** A "file" line as the engine judges it. A stamp of another blob is none: the file was replaced since (thymer-todo-ce9).
- * Without a blob the line keeps its stamp, so it is never read as deleted. @param {PluginLineItem} line */
+/** A "file" line as the engine judges it. A stamp of another blob is none: the file was replaced since (thymer-todo-ce9);
+ * `was` names the attachment it replaced (thymer-todo-5w8). Without a blob the line keeps its stamp, so it is never read
+ * as deleted. @param {PluginLineItem} line */
 async function fileOf(line) {
   const blob = await line.getBlob().catch(() => null);
   const s = stampOf(line);
   const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
-  return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null };
+  return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null, ...(s && id === null ? { was: s.id } : {}) };
 }
 
 // ---------------------------------------------------------------- writing segments

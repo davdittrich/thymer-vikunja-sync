@@ -3368,6 +3368,13 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     assert.equal(s.w.t.raw(s.file)?.blob.fileName, "a.txt", "the line with the new file stays");
     assert.equal(await s.text("a.txt"), "new");
   });
+
+  it("thymer-todo-5w8: a file put on a synced line that is too big to go up keeps the attachment it replaced", async () => {
+    const s = await synced();
+    s.w.t.replaceBlob(s.file, "a.txt", "x".repeat(20 * 1024 * 1024 + 1));
+    const r = await s.e.go();
+    assert.deepEqual([r.halted, r.errors, await s.text("a.txt")], [undefined, [], "aaa"]);
+  });
 });
 
 storeContract("Thymer adapter over the SDK stand-in", async (opts) => {

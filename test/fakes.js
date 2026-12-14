@@ -189,6 +189,9 @@ export function fakeStore() {
     for (const c of lines.values()) if (c.parentGuid === l.guid) moveTree(c, recordGuid);
   };
 
+  /** A file line as the adapter reads it: a stamp of another blob is none, and names what was replaced. @param {any} f */
+  const localFile = ({ guid, name, size, id, blob, stamped }) => ({ guid, name, size, id: stamped === blob ? id : null, blob, ...(id !== null && stamped !== blob ? { was: id } : {}) });
+
   const api = /** @satisfies {TaskStore} */ ({
     async list(pair) {
       await hooks.enter("list", false);
@@ -198,7 +201,7 @@ export function fakeStore() {
           guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: seen(l), // the normal form, as the adapter reads it (bj6.283)
           meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
           ...restoresOf(l.meta),
-          ...(l.files?.length ? { files: l.files.map(({ guid, name, size, id, blob, stamped }) => ({ guid, name, size, id: stamped === blob ? id : null, blob })) } : {}),
+          ...(l.files?.length ? { files: l.files.map(localFile) } : {}),
           ...(l.known ? { known: /** @type {{ vid: number, ids: number[] }} */ (clone(l.known)) } : {}),
         }));
     },

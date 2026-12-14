@@ -3335,6 +3335,24 @@ describe("Attachments (thymer-todo-7r3)", () => {
     await settle(w);
   });
 
+  for (const stated of [BIG, 3]) {
+    it(`thymer-todo-5w8: a replacement that cannot go up keeps the attachment it replaces, in delete mode (${stated === BIG ? "stated" : "found"} too big)`, async () => {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const a = link(w);
+      w.remote.addAttachment(a.id, "report.txt", "old");
+      await run(w);
+      const line = /** @type {any} */ (w.store.line(a.guid)).files[0];
+      // the user puts another file on the line; the stamp still names the old one
+      Object.assign(line, { name: "report.txt", size: stated, data: new TextEncoder().encode("x".repeat(BIG)).buffer, blob: "replaced" });
+      await run(w);
+      await run(w);
+      deep(names(w, a.id), ["report.txt"]);
+      Object.assign(line, { name: "new.txt", size: 3, data: new TextEncoder().encode("new").buffer, blob: "small" }); // a file that fits replaces it in one run
+      await run(w);
+      deep(names(w, a.id), ["new.txt"]);
+    });
+  }
+
   for (const deleteMode of /** @type {const} */ (["delete", "flag"])) {
     it(`rule 5: a deleted file line, ${deleteMode} mode`, async () => {
       const w = await world({ pair: { deleteMode } });

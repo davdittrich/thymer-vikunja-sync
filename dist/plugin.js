@@ -243,10 +243,12 @@ var plugins = (() => {
     const add = [];
     const detach = [];
     const big = [];
+    const waits = /* @__PURE__ */ new Set();
     for (const f of files) {
       if (stamped.includes(f) || f.name === null) continue;
       if (f.size > MAX_FILE_BYTES) {
         big.push(f.name);
+        if (f.was !== void 0) waits.add(f.was);
         continue;
       }
       let a;
@@ -263,9 +265,9 @@ var plugins = (() => {
     }
     for (const a of attachments) {
       if (held.has(a.id)) continue;
-      if (known.has(a.id)) {
+      if (known.has(a.id) || waits.has(a.id)) {
         keep.add(a.id);
-        if (mode === "delete" && sure.has(a.id)) detach.push(a);
+        if (mode === "delete" && sure.has(a.id) && !waits.has(a.id)) detach.push(a);
       } else if (a.size > MAX_FILE_BYTES) big.push(a.name);
       else add.push(a);
     }
@@ -1189,6 +1191,7 @@ var plugins = (() => {
         async run(renew) {
           const { guid, vid } = at();
           if (guid === void 0 || vid === void 0) return;
+          const waits = new Set(p.upload.flatMap((f) => f.was === void 0 ? [] : [f.was]));
           let lost = null;
           const held2 = /* @__PURE__ */ __name(async () => {
             try {
@@ -1231,6 +1234,7 @@ var plugins = (() => {
               continue;
             }
             counts.attached++;
+            if (f.was !== void 0) waits.delete(f.was);
             if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
           }
           for (const a of p.add) {
@@ -1248,6 +1252,7 @@ var plugins = (() => {
             counts.attached++;
           }
           for (const a of p.detach) {
+            if (waits.has(a.id)) continue;
             const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
             if (res === SKIPPED || !done(res)) continue;
             next.delete(a.id);
@@ -1717,7 +1722,7 @@ var plugins = (() => {
     const blob = await line.getBlob().catch(() => null);
     const s = stampOf(line);
     const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
-    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null };
+    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null, ...s && id === null ? { was: s.id } : {} };
   }
   __name(fileOf, "fileOf");
   var tx = /* @__PURE__ */ __name((text) => ({ type: "text", text }), "tx");

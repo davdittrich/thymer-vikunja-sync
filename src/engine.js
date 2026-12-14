@@ -18,9 +18,10 @@
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
  *   meta: Meta | null, reserved: ReservedKind[], restores?: string, files?: LocalFile[], known?: Known }} LocalTask
  *   `restores` is the RestoreMark's tombstone row, an addition.
- * @typedef {{ guid: string, name: string | null, size: number, id: number | null, blob: string | null }} LocalFile A
+ * @typedef {{ guid: string, name: string | null, size: number, id: number | null, blob: string | null, was?: number }} LocalFile A
  *   "file" line under a task. `id` is its stamp: the attachment it holds, null where the line holds another file since
- *   (thymer-todo-ce9). `name` and `blob` (the file's own ID in Thymer) are null where Thymer gives no file.
+ *   (thymer-todo-ce9); `was` is then the attachment that file replaced (thymer-todo-5w8). `name` and `blob` (the file's
+ *   own ID in Thymer) are null where Thymer gives no file.
  * @typedef {{ vid: number, ids: number[], at?: number }} Known The attachments of Vikunja task `vid` that had a line:
  *   one of them with no line was deleted in Thymer. `at`: when the set was written; a device that never saw the line
  *   may lack it still, so it deletes only after ORPHAN_GRACE_MS (thymer-todo-mmu).
@@ -435,10 +436,12 @@ async function filePlan(files, known, attachments, mode, match, sure) {
   /** @type {Attachment[]} */ const add = [];
   /** @type {Attachment[]} */ const detach = [];
   /** @type {string[]} */ const big = [];
+  /** The attachments a file replaced that cannot go up: they stay until it can (thymer-todo-5w8). */ const waits = new Set();
   for (const f of files) {
     if (stamped.includes(f) || f.name === null) continue;
     if (f.size > MAX_FILE_BYTES) {
       big.push(f.name);
+      if (f.was !== undefined) waits.add(f.was);
       continue;
     }
     let a;
@@ -455,9 +458,9 @@ async function filePlan(files, known, attachments, mode, match, sure) {
   }
   for (const a of attachments) {
     if (held.has(a.id)) continue;
-    if (known.has(a.id)) {
+    if (known.has(a.id) || waits.has(a.id)) {
       keep.add(a.id); // its line is gone: not added again, and in delete mode removed
-      if (mode === "delete" && sure.has(a.id)) detach.push(a);
+      if (mode === "delete" && sure.has(a.id) && !waits.has(a.id)) detach.push(a);
     } else if (a.size > MAX_FILE_BYTES) big.push(a.name);
     else add.push(a);
   }
@@ -1415,6 +1418,8 @@ async function run(pair, deps, opts, rep) {
       async run(renew) {
         const { guid, vid } = at();
         if (guid === undefined || vid === undefined) return; // no task or no line this run
+        // an attachment a file replaced stays until that file is up (thymer-todo-5w8)
+        const waits = new Set(p.upload.flatMap((f) => (f.was === undefined ? [] : [f.was])));
         /** @type {unknown} */ let lost = null;
         const held = async () => {
           try {
@@ -1453,6 +1458,7 @@ async function run(pair, deps, opts, rep) {
             continue;
           }
           counts.attached++;
+          if (f.was !== undefined) waits.delete(f.was);
           if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
         }
         for (const a of p.add) {
@@ -1470,6 +1476,7 @@ async function run(pair, deps, opts, rep) {
           counts.attached++;
         }
         for (const a of p.detach) {
+          if (waits.has(a.id)) continue;
           const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
           if (res === SKIPPED || !done(res)) continue;
           next.delete(a.id);

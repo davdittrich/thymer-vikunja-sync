@@ -619,6 +619,8 @@ row carries `attachments`, so no run lists them per task.
 *   A file line holds its stamp: the attachment's ID and the ID of the Thymer
     file it was made from. A line that holds another file now has no stamp, so
     the new file is uploaded, and a delete takes only the file the stamp names.
+    In delete mode the attachment it replaced goes only once the replacement is
+    up: one too big, or not taken, keeps it.
     The task line holds the known set `{vid, ids}` in a key of its own. A set
     for another `vid` counts as empty.
 *   A stamp counts only if its ID is known or among the task's attachments. Any
