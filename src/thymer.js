@@ -844,7 +844,11 @@ export function createTaskStore(sdk) {
       tails.clear();
       logTails.clear();
       const col = await collection(pair);
-      const all = await scanPair(pair);
+      let all = await scanPair(pair);
+      // Nothing an older build left: no hold, so a load writes no lease.
+      if (!ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
+      await hold();
+      all = await scanPair(pair); // another device may have moved it while the hold was taken
       for (const role of ROLES) {
         for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
           const claim = /** @type {Claim} */ (s.claim);

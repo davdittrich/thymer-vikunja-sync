@@ -1862,12 +1862,28 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     const { w, a, b } = await old(false);
     let calls = 0;
     await assert.rejects(w.store.migrate(w.pair, async () => {
-      if (++calls === 2) throw new Error("lost");
+      if (++calls === 3) throw new Error("lost"); // the take, the first move, then the second
     }), (/** @type {any} */ e) => isStore(e) && e.message === "lost");
     assert.deepEqual([w.t.raw(a).rec === w.target, w.t.raw(b).rec === w.target], [false, true]);
     calls = 0;
     await w.store.migrate(w.pair, async () => void calls++);
     assert.ok(calls >= 4, `${calls}`); // one line, the claim line and two log records are left to move
+  });
+
+  it("thymer-todo-02h: no hold without work, and what moved while the hold was taken is not moved again", async () => {
+    const { w, a } = await old(false);
+    const other = createTaskStore(/** @type {any} */ (w.t.sdk));
+    let ran = false;
+    await w.store.migrate(w.pair, async () => {
+      if (ran) return;
+      ran = true;
+      await other.migrate(w.pair);
+      w.t.reset();
+    });
+    assert.deepEqual([ran, w.t.calls, w.t.name(w.t.raw(a).rec)], [true, [], "Alpha"]);
+    let calls = 0;
+    await w.store.migrate(w.pair, async () => void calls++);
+    assert.equal(calls, 0);
   });
 
   it("migrate that cannot move a line leaves it and no empty note", async () => {

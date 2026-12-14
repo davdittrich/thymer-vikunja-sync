@@ -1053,12 +1053,23 @@ describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
     await st.ensureRecords(pr, { activate: true });
     if (holder) st.pokeLease(pr, { instance: holder, until: Date.now() + 60_000 });
     /** @type {(string | undefined)[]} */ const held = [];
-    st.migrate = async () => void held.push((await st.lease(pr))?.instance);
+    st.migrate = async (/** @type {Pair} */ _p, hold = async () => {}) => (await hold(), void held.push((await st.lease(pr))?.instance));
     const p = make([pr]);
     p.store = st;
     await p.migrate();
     return { held, after: (await st.lease(pr))?.instance, p };
   }
+
+  test("thymer-todo-02h: a load with nothing to migrate takes no lease", async () => {
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    st.resetCounters();
+    const p = make([pr]);
+    p.store = st;
+    await p.migrate();
+    assert.deepEqual([st.callCount("migrate"), st.callCount("setLease"), st.writes, toasts], [1, 0, 0, []]);
+  });
 
   test("an active pair is migrated under the lease, which is released", async () => {
     const r = await run(true);
@@ -1099,7 +1110,7 @@ describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
     const pr = { ...pair("a"), collectionGuid: "C1" };
     const st = fakeStore();
     await st.ensureRecords(pr, { activate: true });
-    st.migrate = async () => { throw new Error("move boom"); };
+    st.migrate = async (/** @type {Pair} */ _p, hold = async () => {}) => { await hold(); throw new Error("move boom"); };
     const p = make([pr]);
     p.store = st;
     await p.migrate();

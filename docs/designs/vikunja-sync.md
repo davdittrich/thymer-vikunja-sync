@@ -613,9 +613,9 @@ address.
     An unparented line stays at the top level of its record.
 *   A trashed record reads as "gone": Thymer returns neither it nor its lines.
 *   On load, `migrate` moves each top-level task line of an old target record
-    into a record of its own, under the pair's lock and lease. It renews the
-    lease between moves and stops when another device holds it. It is
-    idempotent.
+    into a record of its own, under the pair's lock and lease. It takes the
+    lease only when it has something to move, reads again, renews it between
+    moves and stops when another device holds it. It is idempotent.
 
 ### Conflicts
 

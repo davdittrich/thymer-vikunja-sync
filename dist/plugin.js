@@ -2014,7 +2014,10 @@ ${logRole(kind)}`;
           tails.clear();
           logTails.clear();
           const col = await collection(pair);
-          const all = await scanPair(pair);
+          let all = await scanPair(pair);
+          if (!ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
+          await hold();
+          all = await scanPair(pair);
           for (const role of ROLES) {
             for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
               const claim = (
@@ -3267,16 +3270,18 @@ ${planLines(plan)}`, "Confirm")) return;
       return Promise.all(this.cfg.pairs.filter((p) => p.active).map((p) => this.serial(p, async () => {
         if (this.unloaded || !(await this.store.roles(p)).target.length) return;
         const deps = this.leaseDeps();
-        if (!await takeLease(p, deps)) return this.setStatus(LEASED);
-        let renewed = deps.now();
+        let renewed = null;
+        let asked = false;
         try {
           await this.store.migrate(p, async () => {
-            if (deps.now() - renewed < LEASE_RENEW_MS) return;
-            if (!await renewLease(p, deps)) throw new Error(LEASED);
+            if (renewed !== null && deps.now() - renewed < LEASE_RENEW_MS) return;
+            const step = renewed === null ? takeLease : renewLease;
+            asked = true;
+            if (!await step(p, deps)) throw new Error(LEASED);
             renewed = deps.now();
           });
         } finally {
-          await releaseLease(p, deps);
+          if (asked) await releaseLease(p, deps);
         }
       }).catch((e) => {
         this.setStatus(describe(e));

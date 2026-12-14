@@ -772,16 +772,19 @@ export class Plugin extends AppPlugin {
       // no state record, no lease to take: Activate pair makes one
       if (this.unloaded || !(await this.store.roles(p)).target.length) return;
       const deps = this.leaseDeps();
-      if (!(await takeLease(p, deps))) return this.setStatus(LEASED);
-      let renewed = deps.now();
+      // The store holds before its first write only, so a load with nothing to move takes no lease.
+      /** @type {number | null} */ let renewed = null;
+      let asked = false;
       try {
         await this.store.migrate(p, async () => {
-          if (deps.now() - renewed < LEASE_RENEW_MS) return;
-          if (!(await renewLease(p, deps))) throw new Error(LEASED);
+          if (renewed !== null && deps.now() - renewed < LEASE_RENEW_MS) return;
+          const step = renewed === null ? takeLease : renewLease;
+          asked = true; // takeLease may throw after its write; the release clears only this instance's lease
+          if (!(await step(p, deps))) throw new Error(LEASED);
           renewed = deps.now();
         });
       } finally {
-        await releaseLease(p, deps);
+        if (asked) await releaseLease(p, deps);
       }
     }).catch((e) => {
       this.setStatus(describe(e));
