@@ -1774,7 +1774,10 @@ var plugins = (() => {
       const mark = anew ? null : markOf(line, rec);
       const differs = /* @__PURE__ */ __name((v) => !!mark && FIELD_KEYS.some((k) => k in mark && !same(v[k], mark[k])), "differs");
       let task = untitled(read, old) ?? read;
-      if (meta !== void 0 && (!mark || differs(asFields(task)))) task = untitled(read, meta) ?? read;
+      if (meta) {
+        const next = untitled(read, meta) ?? read;
+        if (!mark || differs(asFields(task)) || next.start === meta.base.start && next.due === meta.base.due) task = next;
+      }
       const fields = readFields(rec, sdk.DateTime);
       if (!Object.keys(fields).length) return;
       const want = combine(task, fields, mark);

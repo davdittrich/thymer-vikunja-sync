@@ -2366,6 +2366,21 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
+  for (const [from, to] of /** @type {const} */ ([["start", "due"], ["due", "start"]])) {
+    it(`thymer-todo-beg: a date that moves from ${from} to ${to} moves its field, and a later table edit syncs`, async () => {
+      const s = await synced([{ title: "A", [from]: "2026-03-05" }]);
+      const [a] = s.at;
+      s.e.remote.edit(a.id, { [from]: null, [to]: "2026-03-05" });
+      await s.run();
+      const held = () => ["vs_start", "vs_due"].map((f) => s.w.t.values(a.rec)[f] ?? null);
+      assert.deepEqual(held(), to === "due" ? [null, date(5)] : [date(5), null]);
+      s.w.t.setValue(a.rec, `vs_${to}`, date(9));
+      await s.run();
+      assert.equal(s.remote(a.id)[to], "2026-03-09");
+      await s.quiet();
+    });
+  }
+
   it("a board drag sets Vikunja done on an incremental run, and ticks the line", async () => {
     const s = await synced([{ title: "A" }]);
     const [a] = s.at;

@@ -618,9 +618,14 @@ export function createTaskStore(sdk) {
     const old = readMeta(line.props?.[META_KEY]);
     const mark = anew ? null : markOf(line, rec);
     const differs = (/** @type {Record<string, any>} */ v) => !!mark && FIELD_KEYS.some((k) => k in mark && !same(v[k], mark[k]));
-    // The stamp was made of the line as the old meta reads it; a line written since reads by the new one.
+    // The stamp was made of the line as the old meta reads it; a line written since reads by the new one. So does a line
+    // that already holds the new meta's dates: a lone date that moved between start and due writes no segment
+    // (thymer-todo-beg).
     let task = untitled(read, old) ?? read;
-    if (meta !== undefined && (!mark || differs(asFields(task)))) task = untitled(read, meta) ?? read;
+    if (meta) {
+      const next = untitled(read, meta) ?? read;
+      if (!mark || differs(asFields(task)) || (next.start === meta.base.start && next.due === meta.base.due)) task = next;
+    }
     const fields = readFields(rec, sdk.DateTime);
     if (!Object.keys(fields).length) return;
     const want = combine(task, fields, mark);
