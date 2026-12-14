@@ -434,7 +434,7 @@ The join gives each task the first state that matches:
     more than 10 minutes ahead turns the grace off. A line that sync delivers
     later than the grace counts as deleted.
 
-    **Rebuild.** When Activate creates or adopts the target record, the target's
+    **Rebuild.** When Activate creates the target record, the target's
     role carries `rebuild`. The record was lost, so this repairs damage. While
     the flag is set, a marked task whose line is gone counts as new. It gets a
     Thymer line again, with no grace wait.
