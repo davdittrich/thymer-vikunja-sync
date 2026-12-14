@@ -126,7 +126,7 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set() }
     );
   }
   __name(newCache, "newCache");
@@ -1150,19 +1150,22 @@ var plugins = (() => {
     const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
       const known = knownOf(l, listed);
       const match = /* @__PURE__ */ __name(async (f, a) => {
-        const mine = await store.readFile(f.guid);
-        const theirs = mine && await transfer(() => remote.download(
+        const mine2 = await store.readFile(f.guid);
+        const theirs2 = mine2 && await transfer(() => remote.download(
           /** @type {number} */
           listed,
           a.id
         ));
-        return !!mine && theirs instanceof ArrayBuffer && sameBytes(mine.data, theirs);
+        return !!mine2 && theirs2 instanceof ArrayBuffer && sameBytes(mine2.data, theirs2);
       }, "match");
       const key = /* @__PURE__ */ __name((vid, id) => `${vid}:${id}`, "key");
       const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
       const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
       for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
-      const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match, sure);
+      const over = /* @__PURE__ */ __name((k) => cache.oversize.has(k), "over");
+      const mine = (l?.files ?? []).map((f) => over(`t:${f.blob}`) ? { ...f, size: Infinity } : f);
+      const theirs = attachments.map((a) => over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a);
+      const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
       p.big.forEach(tooBig);
       const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
       const writes = [
@@ -1214,6 +1217,7 @@ var plugins = (() => {
             if (!data) continue;
             if (data.data.byteLength > MAX_FILE_BYTES) {
               tooBig(data.name);
+              cache.oversize.add(`t:${data.blob}`);
               continue;
             }
             const id = await transfer(() => remote.attach(vid, data, pair.projectId));
@@ -1229,8 +1233,9 @@ var plugins = (() => {
           for (const a of p.add) {
             const data = await transfer(() => remote.download(vid, a.id));
             if (data === SKIPPED) continue;
-            if (data.byteLength > MAX_FILE_BYTES) {
+            if (data === null) {
               tooBig(a.name);
+              cache.oversize.add(`v:${vid}:${a.id}`);
               continue;
             }
             const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held2);
@@ -2960,6 +2965,26 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     };
   }
   __name(toRemote, "toRemote");
+  async function capped(res) {
+    if (!res.body) return new ArrayBuffer(0);
+    const reader = res.body.getReader();
+    const parts = [];
+    let size = Number(res.headers.get("content-length")) || 0;
+    if (size <= MAX_FILE_BYTES) {
+      size = 0;
+      for (let r = await reader.read(); !r.done && size <= MAX_FILE_BYTES; r = await reader.read()) {
+        size += r.value.byteLength;
+        parts.push(r.value);
+      }
+    }
+    if (size <= MAX_FILE_BYTES) return new Blob(
+      /** @type {BlobPart[]} */
+      parts
+    ).arrayBuffer();
+    await reader.cancel();
+    return null;
+  }
+  __name(capped, "capped");
   function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, transferTimeoutMs = TRANSFER_TIMEOUT_MS, pace = {} }) {
     const base = normalizeBaseUrl(baseUrl, origin);
     const api = `${base}/api/v1`;
@@ -3003,7 +3028,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
           redirect: "error",
           signal: AbortSignal.timeout(limit)
         });
-        if (binary && res.ok) bytes = await res.arrayBuffer();
+        if (binary && res.ok) bytes = await capped(res);
         else text = await res.text();
       } catch (e) {
         if (e instanceof TypeError) return { ok: false, err: fail("network", void 0, `${what}: ${e.message}`) };
@@ -3014,7 +3039,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         return { ok: false, err: fail("server", void 0, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${limit} ms` : `${what}: request failed`) };
       }
       if (res.redirected || res.url && new URL(res.url).origin !== baseOrigin) return { ok: false, err: fail("network", void 0, `${what}: the answer came from another origin`) };
-      if (bytes) return { ok: true, body: bytes, headers: res.headers };
+      if (binary && res.ok) return { ok: true, body: bytes, headers: res.headers };
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;

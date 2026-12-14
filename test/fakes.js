@@ -17,7 +17,7 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
-import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, comparable, normalize, sameTask } from "../src/engine.js";
+import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, MAX_FILE_BYTES, comparable, normalize, sameTask } from "../src/engine.js";
 import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -565,7 +565,7 @@ export function fakeRemote(opts = {}) {
       requests++;
       const f = rows.get(id)?.files?.find((x) => x.id === fileId);
       if (!f) throw remoteError("missing");
-      return f.data.slice(0);
+      return f.data.byteLength > MAX_FILE_BYTES ? null : f.data.slice(0); // the adapter reads no further
     },
     async attach(id, f, projectId) {
       const mode = await hooks.enter("attach", true);

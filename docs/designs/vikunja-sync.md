@@ -637,6 +637,9 @@ row carries `attachments`, so no run lists them per task.
     first and writes nothing to a task in another project.
 *   A refused token stops the attachment calls of the run, not the task sync. A
     file over 20 MB is neither moved nor remembered. Each is told once per load.
+*   A stated size is only a hint. A download stops once the body passes 20 MB.
+    A file found too big that way, on either side, is not read again in this
+    load.
 
 ### One record per task
 

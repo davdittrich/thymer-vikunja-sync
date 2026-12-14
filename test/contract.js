@@ -309,7 +309,7 @@ export function remoteContract(label, make) {
       const data = new TextEncoder().encode("abc").buffer;
       const file = /** @type {number} */ (await remote.attach(id, { name: "f.txt", mime: "text/plain", data }, projectId));
       assert.deepEqual((await remote.get(id)).attachments, [{ id: file, name: "f.txt", mime: "text/plain", size: 3 }]);
-      assert.equal(new TextDecoder().decode(await remote.download(id, file)), "abc");
+      assert.equal(new TextDecoder().decode(/** @type {ArrayBuffer} */ (await remote.download(id, file))), "abc");
       // another project's task is not the pair's (thymer-todo-x56)
       assert.deepEqual([await remote.detach(id, file, projectId + 1), await remote.attach(id, { name: "g", mime: "", data }, projectId + 1)], ["stale", "stale"]);
       assert.equal(await remote.detach(id, file, projectId), "done");

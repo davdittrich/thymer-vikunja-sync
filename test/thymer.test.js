@@ -3341,7 +3341,7 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     /** @param {string} name */
     const att = (name) => /** @type {number} */ (e.remote.attachments(id).find((a) => a[1] === name)?.[0]);
     /** @param {string} name */
-    const text = async (name) => new TextDecoder().decode(await e.remote.download(id, att(name)));
+    const text = async (name) => new TextDecoder().decode(/** @type {ArrayBuffer} */ (await e.remote.download(id, att(name))));
     return { ...s, e, id, att, text };
   }
 

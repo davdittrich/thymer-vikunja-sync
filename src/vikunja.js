@@ -6,7 +6,7 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
+import { HASHTAG, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
@@ -213,6 +213,27 @@ function toRemote(t) {
   };
 }
 
+/**
+ * A file's bytes, or null past MAX_FILE_BYTES: the size a task row states is not the body's, so the body is read no
+ * further than the limit (thymer-todo-dow). @param {Response} res @returns {Promise<ArrayBuffer | null>}
+ */
+async function capped(res) {
+  if (!res.body) return new ArrayBuffer(0);
+  const reader = res.body.getReader();
+  /** @type {Uint8Array[]} */ const parts = [];
+  let size = Number(res.headers.get("content-length")) || 0;
+  if (size <= MAX_FILE_BYTES) {
+    size = 0;
+    for (let r = await reader.read(); !r.done && size <= MAX_FILE_BYTES; r = await reader.read()) {
+      size += r.value.byteLength;
+      parts.push(r.value);
+    }
+  }
+  if (size <= MAX_FILE_BYTES) return new Blob(/** @type {BlobPart[]} */ (parts)).arrayBuffer();
+  await reader.cancel();
+  return null;
+}
+
 // ---------------------------------------------------------------- the remote
 
 /**
@@ -280,7 +301,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       res = await doFetch(api + path + (query ? `?${new URLSearchParams(query)}` : ""), {
         method, headers, body: form ?? (body === undefined ? undefined : JSON.stringify(body)), redirect: "error", signal: AbortSignal.timeout(limit),
       });
-      if (binary && res.ok) bytes = await res.arrayBuffer();
+      if (binary && res.ok) bytes = await capped(res);
       else text = await res.text();
     } catch (e) {
       if (e instanceof TypeError) return { ok: false, err: fail("network", undefined, `${what}: ${e.message}`) };
@@ -288,7 +309,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return { ok: false, err: fail("server", undefined, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${limit} ms` : `${what}: request failed`) };
     }
     if (res.redirected || (res.url && new URL(res.url).origin !== baseOrigin)) return { ok: false, err: fail("network", undefined, `${what}: the answer came from another origin`) };
-    if (bytes) return { ok: true, body: bytes, headers: res.headers };
+    if (binary && res.ok) return { ok: true, body: bytes, headers: res.headers };
     /** @type {any} */ let data = null;
     try {
       data = text ? JSON.parse(text) : null;

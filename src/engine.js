@@ -31,10 +31,11 @@
  * @typedef {{ local: Task, remote: Task }} Expect
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
  *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
- *   seen: Set<string> }} Cache
+ *   seen: Set<string>, oversize: Set<string> }} Cache
  *   `knownRecords` (guid to record GUID) is an addition to the design's Cache: a tombstone
  *   of a deleted Thymer line needs the record the line lived in. `seen` ("vid:id"): the attachments this device saw a
- *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu).
+ *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu). `oversize` ("v:vid:id", "t:blob"): the
+ *   files found over MAX_FILE_BYTES only when moved, though their stated size is less; not read again (thymer-todo-dow).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing", status?: number,
  *   message: string }} RemoteError
  * @typedef {{ class: "store", op: string, message: string }} StoreError
@@ -113,10 +114,11 @@
  *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<"done" | "stale">,
  *   remove(id: number, projectId?: number): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
- *   download(taskId: number, fileId: number): Promise<ArrayBuffer>,
+ *   download(taskId: number, fileId: number): Promise<ArrayBuffer | null>,
  *   attach(taskId: number, file: FileData, projectId: number): Promise<number | null | "stale">,
  *   detach(taskId: number, fileId: number, projectId: number): Promise<"done" | "stale">,
  * }} TaskRemote
+ *   `download` answers null for a file over MAX_FILE_BYTES and reads no further (thymer-todo-dow).
  *   `attach` answers the new attachment's ID, null where the server did not take the file. `attach` and `detach`
  *   answer "stale" with no write for a task in another project (thymer-todo-x56).
  *   `onRequest` is an addition: the hook runs before every request attempt, so the engine can renew its lease or stop
@@ -278,7 +280,7 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set() });
 }
 
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
@@ -1382,7 +1384,11 @@ async function run(pair, deps, opts, rep) {
     const old = deps.now() - (l?.known?.at ?? 0) >= ORPHAN_GRACE_MS;
     const sure = new Set([...known].filter((id) => old || cache.seen.has(key(listed, id))));
     for (const f of l?.files ?? []) if (f.id !== null) cache.seen.add(key(listed, f.id));
-    const p = await filePlan(l?.files ?? [], known, attachments, pair.deleteMode, match, sure);
+    // a file found too big when it was moved counts as big, whatever size is stated (thymer-todo-dow)
+    const over = (/** @type {string} */ k) => cache.oversize.has(k);
+    const mine = (l?.files ?? []).map((f) => (over(`t:${f.blob}`) ? { ...f, size: Infinity } : f));
+    const theirs = attachments.map((a) => (over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a));
+    const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
     p.big.forEach(tooBig);
     /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
     const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
@@ -1431,6 +1437,7 @@ async function run(pair, deps, opts, rep) {
           if (!data) continue;
           if (data.data.byteLength > MAX_FILE_BYTES) {
             tooBig(data.name); // the size Thymer states is a client's hint
+            cache.oversize.add(`t:${data.blob}`);
             continue;
           }
           const id = await transfer(() => remote.attach(vid, data, pair.projectId));
@@ -1446,8 +1453,9 @@ async function run(pair, deps, opts, rep) {
         for (const a of p.add) {
           const data = await transfer(() => remote.download(vid, a.id));
           if (data === SKIPPED) continue;
-          if (data.byteLength > MAX_FILE_BYTES) {
-            tooBig(a.name);
+          if (data === null) {
+            tooBig(a.name); // the size the task row states is no limit on the body
+            cache.oversize.add(`v:${vid}:${a.id}`);
             continue;
           }
           const res = await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }, held);

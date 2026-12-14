@@ -900,8 +900,22 @@ describe("Vikunja adapter: attachments", () => {
       init?.signal?.addEventListener("abort", () => (clearTimeout(t), reject(init.signal?.reason)));
     });
     const { remote } = make(s, { fetch: slow, extra: { timeoutMs: 5, transferTimeoutMs: 5000 } });
-    eq(new TextDecoder().decode(await remote.download(id, 1)), "abc");
+    eq(new TextDecoder().decode(/** @type {ArrayBuffer} */ (await remote.download(id, 1))), "abc");
     await assert.rejects(remote.get(id), (/** @type {any} */ e) => /timeout/.test(e.message));
+  });
+
+  it("thymer-todo-dow: a download stops past 20 MB, whatever size the task row states, and answers null", async () => {
+    const MB = 1024 * 1024;
+    let pulled = 0;
+    /** @param {Record<string, string>} headers */
+    const big = (headers) => new Response(new ReadableStream({ pull(c) { if (++pulled > 40) c.close(); else c.enqueue(new Uint8Array(MB)); } }), { headers });
+    for (const headers of /** @type {Record<string, string>[]} */ ([{}, { "content-length": String(40 * MB) }])) {
+      pulled = 0;
+      const s = fakeServer({ onRequest: (e) => (e.method === "GET" && /\/attachments\/\d+$/.test(e.path) ? big(headers) : undefined) });
+      const id = s.seed(1, {});
+      eq(await make(s).remote.download(id, 1), null);
+      assert.ok(pulled < 30, `${pulled} MB read, headers ${JSON.stringify(headers)}`); // the stream reads a little ahead
+    }
   });
 
   it("the token help names the attachment rights", async () => {

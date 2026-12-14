@@ -3307,13 +3307,28 @@ describe("Attachments (thymer-todo-7r3)", () => {
     });
   }
 
+  it("thymer-todo-dow: a file found too big only when moved is not moved again in this load, on either side", async () => {
+    const w = await world();
+    const a = link(w);
+    const huge = "x".repeat(BIG);
+    w.remote.addAttachment(a.id, "big.bin", huge, { size: 1 }); // the row states 1 byte
+    w.store.addFileLine(a.guid, "huge.bin", huge, { size: 1 });
+    reset(w);
+    const r = await run(w);
+    deep([r.halted, r.errors, w.remote.calls.filter((c) => c === "download"), w.store.calls.filter((c) => c === "readFile").length], [undefined, [], ["download"], 1]);
+    deep(r.warnings?.map((t) => /over 20 MB.*(big\.bin|huge\.bin)/.test(t)), [true, true]);
+    reset(w);
+    await run(w);
+    deep([w.remote.calls.filter((c) => c === "download"), w.store.calls.filter((c) => c === "readFile"), w.store.fileLines(a.guid), w.store.line(a.guid)?.known], [[], [], [["huge.bin", null]], undefined]);
+  });
+
   it("thymer-todo-bm8: a file of the same name and size but other content is no claim: both files reach both sides", async () => {
     const w = await world({ pair: { deleteMode: "delete" } });
     const a = link(w);
     w.remote.addAttachment(a.id, "report.txt", "BBB");
     w.store.addFileLine(a.guid, "report.txt", "AAA");
     await run(w);
-    const text = async (/** @type {number} */ id) => new TextDecoder().decode(await w.remote.download(a.id, id));
+    const text = async (/** @type {number} */ id) => new TextDecoder().decode(/** @type {ArrayBuffer} */ (await w.remote.download(a.id, id)));
     const there = await Promise.all(w.remote.attachments(a.id).map(([id]) => text(/** @type {number} */ (id))));
     const here = await Promise.all((w.store.line(a.guid)?.files ?? []).map(async (f) => new TextDecoder().decode((await w.store.readFile(f.guid))?.data)));
     deep([there.sort(), here.sort()], [["AAA", "BBB"], ["AAA", "BBB"]]);
