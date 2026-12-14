@@ -2394,6 +2394,43 @@ describe("Thymer adapter: plugin data stays out of the user's collection (thymer
     assert.deepEqual([r.halted, r.counts.deleted, r.counts.parked, r.counts.created, e.remote.writes, e.remote.tasks(1).length], ["server", 0, 0, 0, 0, 1]);
   });
 
+  /** The pair's second role record, as another device's Activate makes it. @param {Awaited<ReturnType<typeof world>>} w @param {string} role @param {Record<string, any>} [props] */
+  const second = async (w, role, props = {}) => {
+    w.t.addCollection("D2");
+    await (await w.t.data.getAllCollections()).find((c) => c.getGuid() === "D2")?.saveConfiguration(/** @type {any} */ ({ custom: { vikunjaSyncData: true } }));
+    const rec = w.t.addRecord("D2", `Vikunja sync: ${role}`);
+    w.t.addLine(rec, { type: "text", props: { [ROLE]: JSON.stringify({ role, projectId: 1, collectionGuid: "C1" }), ...props } });
+    return rec;
+  };
+
+  it("thymer-todo-a8z: the migration time on any state record holds, not only the winning one's", async () => {
+    const w = await world();
+    await second(w, "target", { "davdittrich.vikunja-sync.migrated": "7" });
+    assert.equal((await w.store.roles(w.pair)).migrated, 7);
+  });
+
+  it("thymer-todo-4s5: a rebuild is asked only when every state record asks it", async () => {
+    const w = await world();
+    assert.equal((await w.store.roles(w.pair)).rebuild, true);
+    await second(w, "target");
+    assert.equal((await w.store.roles(w.pair)).rebuild, false);
+  });
+
+  it("thymer-todo-p84: an entry in a second log record is read, picked and dropped", async () => {
+    const w = await world();
+    const tomb = { guid: "g2", vikunjaId: 4, side: /** @type {const} */ ("thymer"), recordGuid: "r1", at: 7, reason: /** @type {const} */ ("deleted"), survivor: task({ title: "S" }), base: null, mode: /** @type {const} */ ("flag") };
+    const mine = await w.store.log(w.pair, "tombstone", tomb);
+    const theirs = await second(w, "tombstones");
+    const other = w.t.addLine(theirs, { type: "text", props: { "davdittrich.vikunja-sync.entry": JSON.stringify({ kind: "tombstone", entry: tomb }) } });
+    await w.store.roles(w.pair); // every run starts with it
+    const ids = async () => (await w.store.readLog(w.pair, "tombstone")).map((r) => r.id).sort();
+    assert.deepEqual(await ids(), [mine, other].sort());
+    await w.store.pick(w.pair, "tombstone", other, undefined);
+    assert.equal((await w.store.readLog(w.pair, "tombstone")).find((r) => r.id === other)?.picked, true);
+    await w.store.dropLog(w.pair, "tombstone", [other]);
+    assert.deepEqual(await ids(), [mine]);
+  });
+
   it("a claim belongs to the collection it names: two pairs on one project do not share records", async () => {
     const w = await world();
     const other = { ...w.pair, id: "q", collectionGuid: "C2" };

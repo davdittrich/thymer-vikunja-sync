@@ -602,12 +602,15 @@ const serverOn = (claim) => {
 /** @param {Scanned[]} all @param {Pair} pair @returns {Roles} */
 const rolesOf = (all, pair) => {
   const target = claims(all, pair, "target");
-  const migrated = json(target[0]?.claim?.line.props?.[MIGRATED_KEY]);
+  // Two devices can each have made a state record, and the winner may be the new, empty one. What the other knows
+  // still holds: the latest migration (thymer-todo-a8z), and that there is nothing to rebuild (thymer-todo-4s5).
+  const stamps = target.map((s) => json(s.claim?.line.props?.[MIGRATED_KEY])).filter((m) => typeof m === "number");
+  const migrated = stamps.length ? Math.max(...stamps) : undefined;
   return {
-    target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim),
+    target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target.length > 0 && target.every((s) => s.claim?.rebuild === true), server: serverOn(target[0]?.claim),
     // an older build's claim (`claims` counts one only in the pair's own collection): `migrate` is still to run
     ...(ROLES.some((role) => claims(all, pair, role).some((s) => s.claim?.collectionGuid === undefined)) ? { older: true } : {}),
-    ...(typeof migrated === "number" ? { migrated } : {}),
+    ...(migrated === undefined ? {} : { migrated }),
   };
 };
 /** The JSON of a role line's claim. The target Activate creates carries `rebuild` until a clean run (bj6.99). @param {Role} role @param {Pair} pair @param {boolean} rebuild */
@@ -896,6 +899,14 @@ export function createTaskStore(sdk) {
   async function logHolder(pair, kind) {
     const role = logRole(kind);
     return { role, holder: await claimed(pair, role) };
+  }
+  /** The lines of every log record of the kind, the writing one first: another device can have made its own
+   * (thymer-todo-p84). The others are those the last scan saw. @param {Pair} pair @param {LogKind} kind */
+  async function logLines(pair, kind) {
+    const { role, holder } = await logHolder(pair, kind);
+    if (!holder) return [];
+    const others = (known.get(pair.id)?.[role] ?? []).filter((g) => g !== holder.rec.guid);
+    return [holder.lines, ...(await Promise.all(others.map(async (g) => (await data.getRecord(g)?.getLineItems(false)) ?? [])))];
   }
   /** Delete log entries with every line below them, children first; an id not in `lines` is ignored. @param {PluginLineItem[]} lines @param {string[]} ids @param {string} op */
   async function dropEntries(lines, ids, op) {
@@ -1239,21 +1250,18 @@ export function createTaskStore(sdk) {
     },
 
     async readLog(pair, kind) {
-      const { holder } = await logHolder(pair, kind);
-      return holder ? logRows(holder.lines, kind) : [];
+      return (await logLines(pair, kind)).flatMap((lines) => logRows(lines, kind));
     },
 
     async pick(pair, kind, id, side) {
-      const { holder } = await logHolder(pair, kind);
-      const line = holder?.lines.find((l) => l.guid === id && json(l.props?.[ENTRY_KEY])?.kind === kind);
+      const line = (await logLines(pair, kind)).flat().find((l) => l.guid === id && json(l.props?.[ENTRY_KEY])?.kind === kind);
       if (!line) throw storeError("pick", "the entry is gone");
       ok("pick", [await line.setMetaProperty(PICK_KEY, JSON.stringify(side ?? true))]);
     },
 
     async dropLog(pair, kind, ids) {
-      const { holder } = await logHolder(pair, kind);
       // a copy goes with the old line it replaced, which would surface again
-      if (holder) await dropEntries(holder.lines, [...ids, ...twins(holder.lines).filter(([, copy]) => ids.includes(copy.guid)).map(([old]) => old.guid)], "dropLog");
+      for (const lines of await logLines(pair, kind)) await dropEntries(lines, [...ids, ...twins(lines).filter(([, copy]) => ids.includes(copy.guid)).map(([old]) => old.guid)], "dropLog");
     },
 
     async server(pair) {

@@ -2050,16 +2050,17 @@ var plugins = (() => {
   }, "serverOn");
   var rolesOf = /* @__PURE__ */ __name((all, pair) => {
     const target = claims(all, pair, "target");
-    const migrated = json(target[0]?.claim?.line.props?.[MIGRATED_KEY]);
+    const stamps = target.map((s) => json(s.claim?.line.props?.[MIGRATED_KEY])).filter((m) => typeof m === "number");
+    const migrated = stamps.length ? Math.max(...stamps) : void 0;
     return {
       target: target.map((s) => s.rec.guid),
       conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid),
       tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid),
-      rebuild: target[0]?.claim?.rebuild === true,
+      rebuild: target.length > 0 && target.every((s) => s.claim?.rebuild === true),
       server: serverOn(target[0]?.claim),
       // an older build's claim (`claims` counts one only in the pair's own collection): `migrate` is still to run
       ...ROLES.some((role) => claims(all, pair, role).some((s) => s.claim?.collectionGuid === void 0)) ? { older: true } : {},
-      ...typeof migrated === "number" ? { migrated } : {}
+      ...migrated === void 0 ? {} : { migrated }
     };
   }, "rolesOf");
   var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...rebuild ? { rebuild } : {} }), "claimJson");
@@ -2336,6 +2337,13 @@ var plugins = (() => {
       return { role, holder: await claimed(pair, role) };
     }
     __name(logHolder, "logHolder");
+    async function logLines(pair, kind) {
+      const { role, holder } = await logHolder(pair, kind);
+      if (!holder) return [];
+      const others = (known.get(pair.id)?.[role] ?? []).filter((g) => g !== holder.rec.guid);
+      return [holder.lines, ...await Promise.all(others.map(async (g) => await data.getRecord(g)?.getLineItems(false) ?? []))];
+    }
+    __name(logLines, "logLines");
     async function dropEntries(lines, ids, op) {
       logTails.clear();
       const byGuid = new Map(lines.map((l) => [l.guid, l]));
@@ -2672,18 +2680,15 @@ ${logRole(kind)}`;
           return made.guid;
         },
         async readLog(pair, kind) {
-          const { holder } = await logHolder(pair, kind);
-          return holder ? logRows(holder.lines, kind) : [];
+          return (await logLines(pair, kind)).flatMap((lines) => logRows(lines, kind));
         },
         async pick(pair, kind, id, side) {
-          const { holder } = await logHolder(pair, kind);
-          const line = holder?.lines.find((l) => l.guid === id && json(l.props?.[ENTRY_KEY])?.kind === kind);
+          const line = (await logLines(pair, kind)).flat().find((l) => l.guid === id && json(l.props?.[ENTRY_KEY])?.kind === kind);
           if (!line) throw storeError("pick", "the entry is gone");
           ok("pick", [await line.setMetaProperty(PICK_KEY, JSON.stringify(side ?? true))]);
         },
         async dropLog(pair, kind, ids) {
-          const { holder } = await logHolder(pair, kind);
-          if (holder) await dropEntries(holder.lines, [...ids, ...twins(holder.lines).filter(([, copy]) => ids.includes(copy.guid)).map(([old]) => old.guid)], "dropLog");
+          for (const lines of await logLines(pair, kind)) await dropEntries(lines, [...ids, ...twins(lines).filter(([, copy]) => ids.includes(copy.guid)).map(([old]) => old.guid)], "dropLog");
         },
         async server(pair) {
           return serverOn((await claimed(pair, "target"))?.claim);
