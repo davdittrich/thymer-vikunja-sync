@@ -35,6 +35,7 @@ var plugins = (() => {
   var LEASE_CONFIRM_MS = 2e3;
   var LEASE_FUTURE_CAP_MS = 24e4;
   var ORPHAN_GRACE_MS = 10 * 6e4;
+  var MIGRATE_SETTLE_MS = 24 * 36e5;
   var TIMEOUT_MS = 2e4;
   var RETRY_MAX_MS = [1e3, 4e3, 16e3];
   var RETRY_AFTER_CAP_MS = 6e4;
@@ -126,7 +127,7 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map() }
     );
   }
   __name(newCache, "newCache");
@@ -280,7 +281,7 @@ var plugins = (() => {
   __name(filePlan, "filePlan");
   var SKIPPED = /* @__PURE__ */ Symbol("skipped");
   var digest = /* @__PURE__ */ __name(async (a) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", a)).join(), "digest");
-  async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false) {
+  async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false, settling = false) {
     const { store, remote, cache } = deps;
     const localByGuid = new Map(local.map((l) => [l.guid, l]));
     const remoteById = new Map(remoteTasks.map((r) => [r.id, r]));
@@ -478,7 +479,9 @@ var plugins = (() => {
       );
       if (!rebuild && !cache.knownLinks.has(guid) && deps.now() - Date.parse(r.updated) < ORPHAN_GRACE_MS) continue;
       const loc = await store.locate(pair, guid);
-      if (loc === "in-scope") j.skipped++;
+      const since = loc === "gone" && settling && !rebuild ? cache.missing.get(guid) ?? deps.now() : null;
+      if (since !== null) cache.missing.set(guid, since);
+      if (loc === "in-scope" || since !== null && deps.now() - since < ORPHAN_GRACE_MS) j.skipped++;
       else if (rebuild && loc === "gone") {
         j.newRemote.push(r);
         j.goneKnown.push(guid);
@@ -654,7 +657,17 @@ var plugins = (() => {
       /** @type {string} */
       row.entry.guid
     ));
-    const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true);
+    const j = await join(
+      pair,
+      deps,
+      opts.kind,
+      local,
+      remoteTasks,
+      isComplete,
+      new Set(conflictRows.map((row) => row.entry.guid)),
+      roles.rebuild === true,
+      roles.older === true || roles.migrated !== void 0 && deps.now() - roles.migrated < MIGRATE_SETTLE_MS
+    );
     counts.skipped += j.skipped;
     const { localByGuid, remoteById } = j;
     let retry = false;
@@ -1358,6 +1371,7 @@ var plugins = (() => {
     for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
     for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g);
+    for (const g of [...localByGuid.keys(), ...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g);
     const linked = new Set(cache.knownLinks.values());
     for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
     for (const k of cache.oversize) if (k.startsWith("v:") && !linked.has(Number(k.split(":")[1]))) cache.oversize.delete(k);
@@ -1565,6 +1579,7 @@ var plugins = (() => {
   var PICK_KEY = `${META_KEY}.pick`;
   var NAMED_KEY = `${META_KEY}.named`;
   var FROM_KEY = `${META_KEY}.from`;
+  var MIGRATED_KEY = `${META_KEY}.migrated`;
   var FIELDS_KEY = `${META_KEY}.fields`;
   var ATTACHMENT_KEY = `${META_KEY}.attachment`;
   var KNOWN_KEY = `${META_KEY}.attachments`;
@@ -2011,7 +2026,17 @@ var plugins = (() => {
   }, "serverOn");
   var rolesOf = /* @__PURE__ */ __name((all, pair) => {
     const target = claims(all, pair, "target");
-    return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
+    const migrated = json(target[0]?.claim?.line.props?.[MIGRATED_KEY]);
+    return {
+      target: target.map((s) => s.rec.guid),
+      conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid),
+      tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid),
+      rebuild: target[0]?.claim?.rebuild === true,
+      server: serverOn(target[0]?.claim),
+      // an older build's claim (`claims` counts one only in the pair's own collection): `migrate` is still to run
+      ...ROLES.some((role) => claims(all, pair, role).some((s) => s.claim?.collectionGuid === void 0)) ? { older: true } : {},
+      ...typeof migrated === "number" ? { migrated } : {}
+    };
   }, "rolesOf");
   var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...rebuild ? { rebuild } : {} }), "claimJson");
   var taskRole = /* @__PURE__ */ __name((claim) => !claim || claim.role === "target", "taskRole");
@@ -2336,13 +2361,7 @@ var plugins = (() => {
         },
         async locate(pair, guid) {
           const line = await located(guid);
-          if (!line) {
-            const unmoved = [...(workspace ?? /* @__PURE__ */ new Map()).values()].some((l) => {
-              const c = claimOf([l]);
-              return c?.projectId === pair.projectId && c.collectionGuid === void 0;
-            });
-            return unmoved ? "in-scope" : "gone";
-          }
+          if (!line) return "gone";
           const rec = line.getRecord();
           if (!await inCollection(pair, rec.guid)) return "elsewhere";
           if (!taskRole(claimOf(await rec.getLineItems(false)))) return "elsewhere";
@@ -2697,7 +2716,7 @@ ${logRole(kind)}`;
          * move there whole. One move per claim, so there are never zero or two of them.
          */
         async migrate(pair, hold = async () => {
-        }) {
+        }, now = Date.now) {
           tails.clear();
           logTails.clear();
           const col = await collection(pair);
@@ -2776,6 +2795,8 @@ ${logRole(kind)}`;
                   after = await k.move(s.rec, after);
                   ok("migrate", [after]);
                 }
+                ok("migrate", [await /** @type {Claim} */
+                winner.claim.line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
                 for (const l of await s.rec.getLineItems(false)) {
                   if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
                   const title = titleOf(l);

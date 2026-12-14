@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createTaskStore, recordCollection } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
-import { FORGOTTEN, newCache, releaseLease, sync, takeLease } from "../src/engine.js";
+import { FORGOTTEN, newCache, ORPHAN_GRACE_MS, releaseLease, sync, takeLease } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
 
 /**
@@ -1248,7 +1248,7 @@ function engine(w, baseUrl = "https://v.example") {
   const go = (o = {}) => {
     return sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false, ...o });
   };
-  return { remote, go };
+  return { remote, go, box };
 }
 
 describe("Thymer adapter under the engine", () => {
@@ -1922,30 +1922,45 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual([w.t.calls, e.remote.writes, e.remote.tasks(1).length], [[], 0, 3]);
   });
 
-  it("thymer-todo-d9e: a line gone while the old target record still claims the pair is not judged until migrate ran", async () => {
+  // thymer-todo-d9e: another device moved the line out, and this one has seen it leave but not yet the note it went to.
+  for (const [when, migrated] of /** @type {const} */ ([["before migrate", null], ["after migrate", 0], ["24 h after migrate", 24 * 3600_000]])) {
+    it(`thymer-todo-d9e: a line gone ${when} counts as gone only after this load found it missing for the grace time`, async () => {
+      const { w, e, b } = await old(false);
+      w.pair.deleteMode = "delete";
+      if (migrated !== null) await w.store.migrate(w.pair, undefined, () => e.box.t - migrated);
+      const beta = () => e.remote.tasks(1).some((/** @type {any} */ r) => r.task.title === "Beta");
+      await /** @type {any} */ (await w.t.data.getLineItem(b))?.delete();
+      const waits = migrated !== 24 * 3600_000;
+      const r = await e.go();
+      assert.deepEqual([r.halted, r.counts.deleted + r.counts.parked, beta()], [undefined, waits ? 0 : 1, waits]);
+      e.box.t += ORPHAN_GRACE_MS - 1;
+      assert.equal((await e.go()).counts.deleted, 0, "still within the grace time");
+      e.box.t += 1;
+      assert.deepEqual([(await e.go()).counts.deleted, beta()], [waits ? 1 : 0, false], "a real deletion syncs");
+    });
+  }
+
+  it("thymer-todo-d9e: an older build's claim in a collection that is no longer paired holds no deletion back", async () => {
     const { w, e, b } = await old(false);
     w.pair.deleteMode = "delete";
-    const beta = () => e.remote.tasks(1).some((/** @type {any} */ r) => r.task.title === "Beta");
-    // another device moved the line out, and this one has seen it leave but not yet the note it went to
+    await w.store.migrate(w.pair, undefined, () => e.box.t - 24 * 3600_000);
+    w.t.addCollection("C9");
+    w.t.claim(w.t.addRecord("C9", "Vikunja: old"), "target");
     await /** @type {any} */ (await w.t.data.getLineItem(b))?.delete();
-    const r = await e.go();
-    assert.deepEqual([r.halted, r.counts.deleted, r.counts.parked, beta()], [undefined, 0, 0, true]);
-    assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), []);
-    await w.store.migrate(w.pair);
-    const after = await e.go();
-    assert.deepEqual([after.halted, after.counts.deleted, beta()], [undefined, 1, false], "a real deletion syncs once migrated");
+    assert.equal((await e.go()).counts.deleted, 1);
   });
 
   it("migrate moves the claim line with lease and server, and the log records, to the data collection", async () => {
     const { w, claim, entry } = await old(false);
-    const before = await w.store.roles(w.pair);
-    await w.store.migrate(w.pair);
+    const { older, ...before } = await w.store.roles(w.pair);
+    assert.equal(older, true);
+    await w.store.migrate(w.pair, undefined, () => 7);
     const [data] = w.t.dataCollections();
     assert.ok(data);
     const state = w.t.raw(claim).rec;
     assert.deepEqual([w.t.name(state), w.t.colOf(state), w.t.name(w.target)], ["Vikunja sync: state", data.guid, undefined], "the emptied record is trashed");
     assert.deepEqual([w.t.colOf(w.conflicts), w.t.colOf(w.tombstones)], [data.guid, data.guid]);
-    assert.deepEqual(await w.store.roles(w.pair), { ...before, target: [state] });
+    assert.deepEqual(await w.store.roles(w.pair), { ...before, target: [state], migrated: 7 });
     assert.deepEqual(await w.store.lease(w.pair), { instance: "A", until: 5, server: "https://v.example" });
     assert.deepEqual((await w.store.readLog(w.pair, "conflict")).map((x) => x.id), [entry]);
   });

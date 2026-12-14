@@ -440,9 +440,12 @@ The join gives each task the first state that matches:
 
     **Migration.** The grace measures the task's age. It does not cover an old
     task that `migrate` on another device moves into a new note: a device that
-    receives the move before the note finds it nowhere. While an older build's
-    role claim (one that names no collection) is still there, a missing task
-    is not judged. Its deletion waits until `migrate` finishes.
+    receives the move before the note finds it nowhere. `migrate` stores the
+    time on the target claim line before it moves task lines. While an older
+    build's claim is in the pair's collection, or for 24 hours after that time
+    (`MIGRATE_SETTLE_MS`), a marked task whose line is missing counts as
+    deleted only once this load has found it missing for `ORPHAN_GRACE_MS`.
+    A claim in a collection that is no longer paired does not count.
 
     **Rebuild.** When Activate creates the target record, the target's
     role carries `rebuild`. The record was lost, so this repairs damage. While

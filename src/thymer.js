@@ -47,6 +47,8 @@ const PICK_KEY = `${META_KEY}.pick`;
 const NAMED_KEY = `${META_KEY}.named`;
 /** The record an older build's claim line was moved out of, until that record is trashed or kept (thymer-todo-6ur). */
 const FROM_KEY = `${META_KEY}.from`;
+/** On the target claim line: when `migrate` last moved task lines into notes of their own (thymer-todo-d9e). */
+const MIGRATED_KEY = `${META_KEY}.migrated`;
 /** The field stamp on a main task's line: the record and what its fields held after the last write. */
 const FIELDS_KEY = `${META_KEY}.fields`;
 /** A file line's stamp: the Vikunja attachment it holds. */
@@ -600,7 +602,13 @@ const serverOn = (claim) => {
 /** @param {Scanned[]} all @param {Pair} pair @returns {Roles} */
 const rolesOf = (all, pair) => {
   const target = claims(all, pair, "target");
-  return { target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim) };
+  const migrated = json(target[0]?.claim?.line.props?.[MIGRATED_KEY]);
+  return {
+    target: target.map((s) => s.rec.guid), conflicts: claims(all, pair, "conflicts").map((s) => s.rec.guid), tombstones: claims(all, pair, "tombstones").map((s) => s.rec.guid), rebuild: target[0]?.claim?.rebuild === true, server: serverOn(target[0]?.claim),
+    // an older build's claim (`claims` counts one only in the pair's own collection): `migrate` is still to run
+    ...(ROLES.some((role) => claims(all, pair, role).some((s) => s.claim?.collectionGuid === undefined)) ? { older: true } : {}),
+    ...(typeof migrated === "number" ? { migrated } : {}),
+  };
 };
 /** The JSON of a role line's claim. The target Activate creates carries `rebuild` until a clean run (bj6.99). @param {Role} role @param {Pair} pair @param {boolean} rebuild */
 const claimJson = (role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...(rebuild ? { rebuild } : {}) });
@@ -939,16 +947,7 @@ export function createTaskStore(sdk) {
 
     async locate(pair, guid) {
       const line = await located(guid);
-      // While an older build's claim (one that names no collection) is still there, `migrate` may be moving the line
-      // into a note this device has not received yet: it is not judged until the move is done (thymer-todo-d9e). The
-      // miss has just read every line.
-      if (!line) {
-        const unmoved = [...(workspace ?? new Map()).values()].some((l) => {
-          const c = claimOf([l]);
-          return c?.projectId === pair.projectId && c.collectionGuid === undefined;
-        });
-        return unmoved ? "in-scope" : "gone";
-      }
+      if (!line) return "gone";
       const rec = line.getRecord();
       if (!(await inCollection(pair, rec.guid))) return "elsewhere";
       if (!taskRole(claimOf(await rec.getLineItems(false)))) return "elsewhere";
@@ -1317,7 +1316,7 @@ export function createTaskStore(sdk) {
      * record of its own; the claim line, with lease and server, into a record of the data collection; the log records
      * move there whole. One move per claim, so there are never zero or two of them.
      */
-    async migrate(pair, hold = async () => {}) {
+    async migrate(pair, hold = async () => {}, now = Date.now) {
       tails.clear();
       logTails.clear();
       const col = await collection(pair);
@@ -1398,6 +1397,8 @@ export function createTaskStore(sdk) {
               after = await k.move(s.rec, after);
               ok("migrate", [after]);
             }
+            // before the moves: a device that sees a line leave and not yet its note waits (thymer-todo-d9e)
+            ok("migrate", [await /** @type {Claim} */ (winner.claim).line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
             for (const l of await s.rec.getLineItems(false)) {
               if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
               const title = titleOf(l);

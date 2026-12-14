@@ -33,7 +33,8 @@
  * @typedef {{ local: Task, remote: Task }} Expect
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
  *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
- *   seen: Set<string>, oversize: Set<string> }} Cache
+ *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number> }} Cache
+ *   `missing`: when this load first found a linked line gone while a migration settles (thymer-todo-d9e).
  *   `knownRecords` (guid to record GUID) is an addition to the design's Cache: a tombstone
  *   of a deleted Thymer line needs the record the line lived in. `seen` ("vid:id"): the attachments this device saw a
  *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu). `oversize` ("v:vid:id", "t:blob"): the
@@ -56,7 +57,9 @@
  * @typedef {"conflict" | "history" | "tombstone"} LogKind
  * @typedef {{ id: string, entry: any, picked: "local" | "remote" | "both" | boolean | null, incomplete?: true }} LogRow
  *   `incomplete` (an addition, bj6.204): a conflict entry with a choice line missing.
- * @typedef {{ target: string[], conflicts: string[], tombstones: string[], rebuild?: boolean, server: string | null }} Roles
+ * @typedef {{ target: string[], conflicts: string[], tombstones: string[], rebuild?: boolean, server: string | null,
+ *   older?: boolean, migrated?: number }} Roles
+ *   `older`: an older build's claim is still in the pair's collection; `migrated`: when `migrate` last moved task lines.
  *   Record GUIDs that claim each role, lowest first. `rebuild` (an addition, bj6.99): Activate created the
  *   target, so a marked task whose line is gone is damage to repair, not a deletion; set until a clean complete run.
  *   `server` (an addition, bj6.260): what `server` returns, read with the same scan.
@@ -77,7 +80,7 @@
  *   pick(pair: Pair, kind: "conflict" | "tombstone", id: string, side?: "local" | "remote"): Promise<void>,
  *   roles(pair: Pair): Promise<Roles>,
  *   ensureRecords(pair: Pair, opts?: { activate?: boolean }): Promise<Roles>,
- *   migrate(pair: Pair, hold?: () => Promise<void>): Promise<void>,
+ *   migrate(pair: Pair, hold?: () => Promise<void>, now?: () => number): Promise<void>,
  *   clearRebuild(pair: Pair): Promise<void>,
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
@@ -167,6 +170,8 @@ export const LEASE_RENEW_MS = 30_000;
 const LEASE_CONFIRM_MS = 2_000;
 const LEASE_FUTURE_CAP_MS = 240_000;
 export const ORPHAN_GRACE_MS = 10 * 60_000;
+/** How long after `migrate` moved task lines a line found gone waits ORPHAN_GRACE_MS first (thymer-todo-d9e). */
+export const MIGRATE_SETTLE_MS = 24 * 3600_000;
 export const TIMEOUT_MS = 20_000;
 export const RETRY_MAX_MS = [1_000, 4_000, 16_000];
 export const RETRY_AFTER_CAP_MS = 60_000;
@@ -286,7 +291,7 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map() });
 }
 
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
@@ -485,9 +490,10 @@ const digest = async (a) => new Uint8Array(await globalThis.crypto.subtle.digest
  * @param {LocalTask[]} local @param {RemoteTask[]} remoteTasks @param {boolean} isComplete
  * @param {Set<string>} [openGuids] lines with an open conflict: their base is not what Vikunja holds
  * @param {boolean} [rebuild] Roles.rebuild: a task whose line is gone gets a new line (bj6.99)
+ * @param {boolean} [settling] a migration may still be on its way to this device (thymer-todo-d9e)
  * @returns {Promise<Join>}
  */
-async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = new Set(), rebuild = false) {
+async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = new Set(), rebuild = false, settling = false) {
   const { store, remote, cache } = deps;
   const localByGuid = new Map(local.map((l) => [l.guid, l]));
   const remoteById = new Map(remoteTasks.map((r) => [r.id, r]));
@@ -672,7 +678,11 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     const loc = await store.locate(pair, guid);
     // A task still here is not gone, only missing from the listing: another device moved it while this one listed
     // (thymer-todo-s41). It is judged again at the next run.
-    if (loc === "in-scope") j.skipped++;
+    // A line `migrate` moved into a new note may reach this device after the note leaves the old one: while a migration
+    // settles, a line counts as gone once this load has found it missing for the grace time (thymer-todo-d9e).
+    const since = loc === "gone" && settling && !rebuild ? (cache.missing.get(guid) ?? deps.now()) : null;
+    if (since !== null) cache.missing.set(guid, since);
+    if (loc === "in-scope" || (since !== null && deps.now() - since < ORPHAN_GRACE_MS)) j.skipped++;
     else if (rebuild && loc === "gone") {
       // the target record was deleted and made again: damage, not a deletion; the task gets a new line (bj6.99)
       j.newRemote.push(r);
@@ -856,7 +866,8 @@ async function run(pair, deps, opts, rep) {
   const tombRows = await store.readLog(pair, "tombstone");
   const conflictRows = await store.readLog(pair, "conflict");
   const tombsOf = groupBy(tombRows, (row) => /** @type {string} */ (row.entry.guid));
-  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true);
+  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true,
+    roles.older === true || (roles.migrated !== undefined && deps.now() - roles.migrated < MIGRATE_SETTLE_MS));
   counts.skipped += j.skipped;
   const { localByGuid, remoteById } = j;
   /** a task left for the next run must be listed again: the watermark stays */
@@ -1595,6 +1606,7 @@ async function run(pair, deps, opts, rep) {
   for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
   for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
   for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g); // a record only for a link (bj6.223)
+  for (const g of [...localByGuid.keys(), ...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g); // found again, or judged
   // so are the attachments seen or found too big of a task (thymer-todo-5ce): `vid:id` and `v:vid:id`
   const linked = new Set(cache.knownLinks.values());
   for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
