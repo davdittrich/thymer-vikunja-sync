@@ -198,6 +198,25 @@ export function storeContract(label, make) {
       await assert.rejects(store.pick(pair, "tombstone", "gone"), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store");
     });
 
+    it("attachments: add, read, stamp, remember and remove a file of a task", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A" });
+      const guid = await store.create(pair, t, { v: 2, vikunjaId: 1, base: t }, null);
+      const data = new TextEncoder().encode("abc").buffer;
+      assert.equal(await store.addFile(pair, guid, { id: 7, name: "f.txt", mime: "text/plain", data }), "done");
+      const line = async () => (await store.list(pair)).find((x) => x.guid === guid);
+      const [f] = (await line())?.files ?? [];
+      assert.ok(f);
+      assert.deepEqual([f.name, f.size, f.id], ["f.txt", 3, 7]);
+      assert.equal(new TextDecoder().decode((await store.readFile(f.guid))?.data), "abc");
+      assert.equal(await store.stampFile(pair, f.guid, 8), "done");
+      await store.setKnown(guid, { vid: 1, ids: [8] });
+      assert.deepEqual((await line())?.known, { vid: 1, ids: [8] });
+      assert.equal(await store.removeFile(pair, f.guid, 7), "stale");
+      assert.equal(await store.removeFile(pair, f.guid, 8), "done");
+      assert.equal((await line())?.files, undefined);
+    });
+
     it("rejects only with a typed StoreError", async () => {
       const { store } = await make();
       await assert.rejects(store.setMeta("missing", null), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store");
@@ -280,6 +299,17 @@ export function remoteContract(label, make) {
       assert.equal(await remote.remove(id, projectId), "done");
       assert.equal(await remote.park(id, "deleted", projectId), "done");
       await assert.rejects(remote.park(id, "deleted"), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "missing");
+    });
+
+    it("attachments: a task row lists them; attach, download and detach", async () => {
+      const { remote, projectId } = await make();
+      const id = await remote.create(projectId, task(), null);
+      const data = new TextEncoder().encode("abc").buffer;
+      const file = /** @type {number} */ (await remote.attach(id, { name: "f.txt", mime: "text/plain", data }));
+      assert.deepEqual((await remote.get(id)).attachments, [{ id: file, name: "f.txt", mime: "text/plain", size: 3 }]);
+      assert.equal(new TextDecoder().decode(await remote.download(id, file)), "abc");
+      await remote.detach(id, file);
+      assert.deepEqual((await remote.get(id)).attachments, []);
     });
 
     it("remove, then get rejects missing", async () => {

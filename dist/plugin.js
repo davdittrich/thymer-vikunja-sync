@@ -38,6 +38,8 @@ var plugins = (() => {
   var TIMEOUT_MS = 2e4;
   var RETRY_MAX_MS = [1e3, 4e3, 16e3];
   var RETRY_AFTER_CAP_MS = 6e4;
+  var TRANSFER_TIMEOUT_MS = 6e4;
+  var MAX_FILE_BYTES = 20 * 1024 * 1024;
   var META_VERSION = 2;
   var TESTED_VERSION = "v2.8.0";
   var FIELDS = (
@@ -124,13 +126,13 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set() }
     );
   }
   __name(newCache, "newCache");
   var zeroCounts = /* @__PURE__ */ __name(() => (
     /** @type {Counts} */
-    { created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0 }
+    { created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 }
   ), "zeroCounts");
   var isLoopback = /* @__PURE__ */ __name((host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]", "isLoopback");
   var isSafeUrl = /* @__PURE__ */ __name((u) => u.protocol === "https:" || u.protocol === "http:" && isLoopback(u.hostname), "isSafeUrl");
@@ -219,6 +221,53 @@ var plugins = (() => {
     ), conflicts };
   }
   __name(mergeFields, "mergeFields");
+  var knownOf = /* @__PURE__ */ __name((l, vid) => new Set(l?.known && l.known.vid === vid ? l.known.ids : []), "knownOf");
+  function newFiles(l, vid) {
+    const ids = knownOf(l, vid);
+    return (l.files ?? []).some((f) => f.name !== null && f.size <= MAX_FILE_BYTES && !(f.id !== null && ids.has(f.id)));
+  }
+  __name(newFiles, "newFiles");
+  function filePlan(files, known, attachments, mode) {
+    const there = new Set(attachments.map((a) => a.id));
+    const stamped = files.filter((f) => f.id !== null && (known.has(f.id) || there.has(f.id)));
+    const held = new Set(stamped.map((f) => (
+      /** @type {number} */
+      f.id
+    )));
+    const keep = new Set(held);
+    const claim = [];
+    const upload = [];
+    const add = [];
+    const detach = [];
+    const big = [];
+    for (const f of files) {
+      if (stamped.includes(f) || f.name === null) continue;
+      if (f.size > MAX_FILE_BYTES) {
+        big.push(f.name);
+        continue;
+      }
+      const a = attachments.find((x) => !held.has(x.id) && x.name === f.name && x.size === f.size);
+      if (a) {
+        claim.push({ file: f, id: a.id });
+        held.add(a.id);
+      } else upload.push(f);
+    }
+    for (const a of attachments) {
+      if (held.has(a.id)) continue;
+      if (known.has(a.id)) {
+        keep.add(a.id);
+        if (mode === "delete") detach.push(a);
+      } else if (a.size > MAX_FILE_BYTES) big.push(a.name);
+      else add.push(a);
+    }
+    const drop = mode === "delete" ? stamped.filter((f) => !there.has(
+      /** @type {number} */
+      f.id
+    )) : [];
+    return { claim, upload, add, detach, drop, big, keep };
+  }
+  __name(filePlan, "filePlan");
+  var SKIPPED = /* @__PURE__ */ Symbol("skipped");
   async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false) {
     const { store, remote, cache } = deps;
     const localByGuid = new Map(local.map((l) => [l.guid, l]));
@@ -344,7 +393,7 @@ var plugins = (() => {
       let r = remoteById.get(vid);
       if (!r) {
         const pg = l.parentGuid === null ? null : localByGuid.get(l.parentGuid)?.meta?.vikunjaId;
-        if (!isComplete && l.meta && !openGuids.has(l.guid) && (pg === void 0 ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
+        if (!isComplete && l.meta && !openGuids.has(l.guid) && !newFiles(l, vid) && (pg === void 0 ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
           r = { id: vid, projectId: pair.projectId, updated: "", task: l.meta.base, markerGuid: l.guid, reserved: [] };
         } else {
           const res = await resolve(vid);
@@ -1061,6 +1110,110 @@ var plugins = (() => {
         }
       });
     }
+    let refused = false;
+    const warn = /* @__PURE__ */ __name((key, text) => {
+      if (cache.told.has(key)) return;
+      cache.told.add(key);
+      (rep.warnings ??= []).push(text);
+    }, "warn");
+    const tooBig = /* @__PURE__ */ __name((name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`), "tooBig");
+    const transfer = /* @__PURE__ */ __name(async (call) => {
+      if (refused) return SKIPPED;
+      try {
+        return await call();
+      } catch (e) {
+        if (!isTyped(e)) throw e;
+        if (e.class === "auth") {
+          refused = true;
+          warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
+        } else if (
+          /** @type {RemoteError} */
+          e.status === 413
+        ) warn("413", "Attachments: the server or a proxy refused a file as too large.");
+        else if (e.class !== "missing") throw e;
+        return SKIPPED;
+      }
+    }, "transfer");
+    const files = /* @__PURE__ */ __name((title, l, listed, attachments, at) => {
+      const known = knownOf(l, listed);
+      const p = filePlan(l?.files ?? [], known, attachments, pair.deleteMode);
+      p.big.forEach(tooBig);
+      const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
+      const writes = [
+        ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
+        ...p.upload.map((f) => write("create", "vikunja", f.guid, f.name)),
+        ...p.add.map((a) => write("create", "thymer", a.id, a.name)),
+        ...p.detach.map((a) => write("delete", "vikunja", a.id, a.name)),
+        ...p.drop.map((f) => write("delete", "thymer", f.guid, f.name))
+      ];
+      const sorted = /* @__PURE__ */ __name((ids) => [...ids].sort((a, b) => a - b), "sorted");
+      if (!writes.length) {
+        if (same(sorted(known), sorted(p.keep))) return;
+        writes.push({ op: "link", side: "thymer", ref: l?.guid ?? "", title });
+      }
+      steps.push({
+        stage: 90,
+        writes,
+        async run() {
+          const { guid, vid } = at();
+          if (guid === void 0 || vid === void 0) return;
+          const next = new Set(p.keep);
+          const done = /* @__PURE__ */ __name((res) => {
+            if (res === "stale") counts.stale++;
+            return res === "done";
+          }, "done");
+          for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id))) next.add(c.id);
+          for (const f of p.upload) {
+            const data = refused ? null : await store.readFile(f.guid);
+            if (!data) continue;
+            if (data.data.byteLength > MAX_FILE_BYTES) {
+              tooBig(data.name);
+              continue;
+            }
+            const id = await transfer(() => remote.attach(vid, data));
+            if (id === SKIPPED) continue;
+            if (id === null) {
+              warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
+              continue;
+            }
+            counts.attached++;
+            if (done(await store.stampFile(pair, f.guid, id))) next.add(id);
+          }
+          for (const a of p.add) {
+            const data = await transfer(() => remote.download(vid, a.id));
+            if (data === SKIPPED) continue;
+            if (data.byteLength > MAX_FILE_BYTES) tooBig(a.name);
+            else if (done(await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }))) {
+              next.add(a.id);
+              counts.attached++;
+            }
+          }
+          for (const a of p.detach) {
+            if (await transfer(() => remote.detach(vid, a.id)) === SKIPPED) continue;
+            next.delete(a.id);
+            counts.detached++;
+          }
+          const left = /* @__PURE__ */ new Set();
+          for (const f of p.drop) {
+            if (done(await store.removeFile(
+              pair,
+              f.guid,
+              /** @type {number} */
+              f.id
+            ))) counts.detached++;
+            else left.add(f.id);
+          }
+          for (const f of p.drop) if (!left.has(f.id)) next.delete(
+            /** @type {number} */
+            f.id
+          );
+          if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next) });
+        }
+      });
+    }, "files");
+    for (const { l, r } of j.pairs) if (r.attachments) files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+    for (const { l } of newLocal) if (l.files) files(l.task.title, l, void 0, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
+    for (const r of newRemote) files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
     steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
     const plan = steps.flatMap((s) => s.writes);
     const links = Math.max(j.pairs.length + j.lostRemote.length + j.lostLocal.length, cache.knownLinks.size);
@@ -1304,6 +1457,8 @@ var plugins = (() => {
   var NAMED_KEY = `${META_KEY}.named`;
   var FROM_KEY = `${META_KEY}.from`;
   var FIELDS_KEY = `${META_KEY}.fields`;
+  var ATTACHMENT_KEY = `${META_KEY}.attachment`;
+  var KNOWN_KEY = `${META_KEY}.attachments`;
   var WAS_KEY = `${META_KEY}.was`;
   var DATA_KEY = "vikunjaSyncData";
   var ROLES = (
@@ -1484,6 +1639,17 @@ var plugins = (() => {
     return lines.filter((l) => entryOf(l) && task(l));
   }
   __name(taskEntries, "taskEntries");
+  function knownOn(line) {
+    const k = json(line.props?.[KNOWN_KEY]);
+    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger) } } : {};
+  }
+  __name(knownOn, "knownOn");
+  async function fileOf(line) {
+    const blob = await line.getBlob().catch(() => null);
+    const id = json(line.props?.[ATTACHMENT_KEY]);
+    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id: Number.isInteger(id) ? id : null };
+  }
+  __name(fileOf, "fileOf");
   var tx = /* @__PURE__ */ __name((text) => ({ type: "text", text }), "tx");
   var isBlank = /* @__PURE__ */ __name((s) => s.type === "text" && !/\S/.test(s.text), "isBlank");
   var isBlankLine = /* @__PURE__ */ __name((l) => l.type === "text" && l.getTaskStatus() === null && /** @type {Seg[]} */
@@ -2027,13 +2193,15 @@ var plugins = (() => {
             const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
             const kids = groupBy(s.lines, (l) => l.parent_guid);
             const main = mainOf(s.lines);
+            const filesOf = groupBy(s.lines.filter((l) => l.type === "file"), (l) => taskAncestor(l, byGuid));
             for (const l of s.lines) {
               if (l.getTaskStatus() === null) continue;
+              const files = await Promise.all((filesOf.get(l.guid) ?? []).map(fileOf));
               const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
               const meta = readMeta(l.props?.[META_KEY]);
               let titled = untitled(task, meta, l.props?.[META_KEY]);
               if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
-              if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
+              if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]), ...files.length ? { files } : {}, ...knownOn(l) });
             }
           }
           return out;
@@ -2255,13 +2423,14 @@ var plugins = (() => {
           const title = titleOf(line);
           const above = parentOf(line);
           const up = above ? await fresh("remove", above) : rec;
+          const own = /* @__PURE__ */ __name((k) => isNote(k, parents) || k.type === "file" && !parents.has(k.guid), "own");
           let after = line;
           for (const k of kids) {
-            if (isNote(k, parents)) continue;
+            if (own(k)) continue;
             after = await k.move(up, after);
             ok("remove", [after]);
           }
-          ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
+          ok("remove", await Promise.all(kids.filter(own).map((k) => k.delete())));
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
           const wasMain = mainOf(lines)?.guid === guid;
           ok("remove", [await line.delete()]);
@@ -2350,7 +2519,10 @@ ${logRole(kind)}`;
           }, "stamp");
           await stamp2(FORGETTING);
           for (const s of all.filter(inScope)) {
-            for (const l of s.lines) if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
+            for (const l of s.lines) {
+              for (const key of [ATTACHMENT_KEY, KNOWN_KEY]) if (l.props?.[key] !== void 0) ok("forgetLinks", [await l.setMetaProperty(key, null)]);
+              if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
+            }
           }
           for (const s of claims(all, pair, "tombstones")) {
             for (const l of s.lines) {
@@ -2496,6 +2668,59 @@ ${logRole(kind)}`;
           }
           members.clear();
         },
+        async readFile(guid) {
+          const blob = await (await fresh("readFile", guid)).getBlob();
+          const bytes = blob ? await blob.download() : null;
+          return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes } : null;
+        },
+        async addFile(pair, taskGuid, file) {
+          const blob = await data.uploadBlob(new File([file.data], file.name, { type: file.mime }));
+          if (!blob) throw storeError("addFile", `"${file.name}" was not uploaded`);
+          const task = await lineOf(data, taskGuid);
+          if (!task || task.getTaskStatus() === null) return "stale";
+          const rec = task.getRecord();
+          if (await outside(pair, rec.guid)) return "stale";
+          const lines = await rec.getLineItems(false);
+          const parents = parentSet(lines);
+          const kids = lines.filter((l) => l.parent_guid === taskGuid);
+          const sub = kids.findIndex((l) => l.getTaskStatus() !== null);
+          const after = kids.slice(0, sub < 0 ? kids.length : sub).filter((l) => l.type === "file" || isNote(l, parents)).at(-1) ?? null;
+          tails.clear();
+          const line = await createLine(rec, task, after, "file", [], null);
+          ok("addFile", [line]);
+          const made = (
+            /** @type {PluginLineItem} */
+            line
+          );
+          try {
+            ok("addFile", [await made.setBlob(blob)]);
+            ok("addFile", [await made.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(file.id))]);
+          } catch (e) {
+            await made.delete();
+            throw e;
+          }
+          return "done";
+        },
+        async stampFile(pair, guid, id) {
+          const line = await lineOf(data, guid);
+          if (!line || line.type !== "file" || await outside(pair, line.getRecord().guid)) return "stale";
+          ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(id))]);
+          return "done";
+        },
+        async removeFile(pair, guid, id) {
+          const line = await lineOf(data, guid);
+          if (!line) return "done";
+          const rec = line.getRecord();
+          if (line.type !== "file" || json(line.props?.[ATTACHMENT_KEY]) !== id || await outside(pair, rec.guid)) return "stale";
+          if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
+          tails.clear();
+          ok("removeFile", [await line.delete()]);
+          return "done";
+        },
+        async setKnown(taskGuid, known2) {
+          const line = await lineOf(data, taskGuid);
+          if (line) ok("setKnown", [await line.setMetaProperty(KNOWN_KEY, JSON.stringify(known2))]);
+        },
         async clearRebuild(pair) {
           const target = await claimed(pair, "target");
           if (!target?.claim) throw storeError("clearRebuild", "target record missing");
@@ -2526,7 +2751,7 @@ ${logRole(kind)}`;
   var COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
   var TOKEN_TAIL = /(?:^|<p>\s*|<br\s*\/?>\s*)\[thymer:([^\]\s[]+)\](?:\s*<br\s*\/?>)?(?:\s*<\/p>)?(?:\s*(?:<p>\s*<\/p>|<br\s*\/?>))*\s*$/;
   var FIX = {
-    auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete.",
+    auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete. tasks_attachments: read one, create, delete.",
     rate: "The server asked the plugin to slow down. Wait a minute, then try again.",
     server: "The server answered with an error. Check the Vikunja server log, then try again.",
     missing: "A required endpoint was not found. Check that the address is the Vikunja root (the part before /api/v1) and that Vikunja is up to date."
@@ -2653,6 +2878,9 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     if (token) html = html.slice(0, token.index);
     const parents = pairParents(t);
     return {
+      // a task row carries its attachments: one without the key says nothing about them
+      ..."attachments" in t ? { attachments: (t.attachments ?? []).map((a) => ({ id: a.id, name: a.file?.name ?? "", mime: a.file?.mime ?? "", size: a.file?.size ?? 0 })) } : {},
+      // one with no file record is still there
       id: t.id,
       projectId: t.project_id,
       updated: String(t.updated),
@@ -2662,7 +2890,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     };
   }
   __name(toRemote, "toRemote");
-  function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, pace = {} }) {
+  function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, transferTimeoutMs = TRANSFER_TIMEOUT_MS, pace = {} }) {
     const base = normalizeBaseUrl(baseUrl, origin);
     const api = `${base}/api/v1`;
     const baseOrigin = new URL(base).origin;
@@ -2671,7 +2899,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     const hasId = /* @__PURE__ */ __name((b) => b !== null && typeof b === "object" && !Array.isArray(b) && typeof b.id === "number", "hasId");
     const isNamed = /* @__PURE__ */ __name((b) => hasId(b) && typeof b.title === "string", "isNamed");
     const absentOrAll = /* @__PURE__ */ __name((v, ok2) => v === void 0 || v === null || Array.isArray(v) && v.every(ok2), "absentOrAll");
-    const isRow = /* @__PURE__ */ __name((b) => isNamed(b) && absentOrAll(b.labels, isNamed) && absentOrAll(b.related_tasks?.parenttask, hasId), "isRow");
+    const isRow = /* @__PURE__ */ __name((b) => isNamed(b) && absentOrAll(b.labels, isNamed) && absentOrAll(b.related_tasks?.parenttask, hasId) && absentOrAll(b.attachments, hasId), "isRow");
     const arr = /* @__PURE__ */ __name((r, what) => {
       if (r.body === null) return [];
       if (Array.isArray(r.body) && r.body.every(isRow)) return r.body;
@@ -2684,7 +2912,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     let tail = Promise.resolve();
     let labelIndex = null;
     let hook = null;
-    async function once(method, path, { query, body, auth = true }) {
+    async function once(method, path, { query, body, form, binary = false, auth = true }) {
+      const limit = form || binary ? transferTimeoutMs : timeoutMs;
       const at = Math.max(now(), (pace.at ?? -Infinity) + MIN_GAP_MS);
       pace.at = at;
       if (at > now()) await sleep(at - now());
@@ -2694,25 +2923,28 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       if (auth) headers.authorization = `Bearer ${token}`;
       if (body !== void 0) headers["content-type"] = "application/json";
       let res;
-      let text;
+      let text = "";
+      let bytes = null;
       try {
         res = await doFetch(api + path + (query ? `?${new URLSearchParams(query)}` : ""), {
           method,
           headers,
-          body: body === void 0 ? void 0 : JSON.stringify(body),
+          body: form ?? (body === void 0 ? void 0 : JSON.stringify(body)),
           redirect: "error",
-          signal: AbortSignal.timeout(timeoutMs)
+          signal: AbortSignal.timeout(limit)
         });
-        text = await res.text();
+        if (binary && res.ok) bytes = await res.arrayBuffer();
+        else text = await res.text();
       } catch (e) {
         if (e instanceof TypeError) return { ok: false, err: fail("network", void 0, `${what}: ${e.message}`) };
         const name = (
           /** @type {any} */
           e?.name
         );
-        return { ok: false, err: fail("server", void 0, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${timeoutMs} ms` : `${what}: request failed`) };
+        return { ok: false, err: fail("server", void 0, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${limit} ms` : `${what}: request failed`) };
       }
       if (res.redirected || res.url && new URL(res.url).origin !== baseOrigin) return { ok: false, err: fail("network", void 0, `${what}: the answer came from another origin`) };
+      if (bytes) return { ok: true, body: bytes, headers: res.headers };
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -2977,6 +3209,18 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         }
         await request("DELETE", `/tasks/${id}`);
         return "done";
+      },
+      async download(taskId, fileId) {
+        return (await request("GET", `/tasks/${taskId}/attachments/${fileId}`, { binary: true })).body;
+      },
+      async attach(taskId, file) {
+        const form = new FormData();
+        form.append("files", new Blob([file.data], { type: file.mime || "application/octet-stream" }), file.name);
+        const made = (await request("PUT", `/tasks/${taskId}/attachments`, { form, rateOnly: true })).body?.success?.[0];
+        return typeof made?.id === "number" ? made.id : null;
+      },
+      async detach(taskId, fileId) {
+        await request("DELETE", `/tasks/${taskId}/attachments/${fileId}`);
       },
       onRequest(fn) {
         hook = fn;
@@ -3245,6 +3489,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         }
         if (report) {
           this.setStatus(describeReport(report));
+          for (const w of report.warnings ?? []) this.show(w);
           const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");
           const d = this.dispatch(pair, stale ? { type: "token" } : { type: "finished", report });
           if (d.run) this.autoRun(pair, d.run);

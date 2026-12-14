@@ -15,13 +15,20 @@
  *   The meta of a line a restore created before its task exists: the tombstone row it restores (bj6.186). No
  *   `vikunjaId`, so it reads as no Meta and the line stays new; the meta write of its task replaces it.
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
- *   meta: Meta | null, reserved: ReservedKind[], restores?: string }} LocalTask
+ *   meta: Meta | null, reserved: ReservedKind[], restores?: string, files?: LocalFile[], known?: Known }} LocalTask
  *   `restores` is the RestoreMark's tombstone row, an addition.
+ * @typedef {{ guid: string, name: string | null, size: number, id: number | null }} LocalFile A "file" line under a
+ *   task. `id` is its stamp: the attachment it holds. `name` is null where Thymer gives no file.
+ * @typedef {{ vid: number, ids: number[] }} Known The attachments of Vikunja task `vid` that had a line: one of them
+ *   with no line was deleted in Thymer.
+ * @typedef {{ id: number, name: string, mime: string, size: number }} Attachment
+ * @typedef {{ name: string, mime: string, data: ArrayBuffer }} FileData
  * @typedef {{ id: number, projectId: number, updated: string, task: Task,
- *   markerGuid: string | null, reserved: ReservedKind[] }} RemoteTask
+ *   markerGuid: string | null, reserved: ReservedKind[], attachments?: Attachment[] }} RemoteTask
+ *   `attachments` is absent where the task was not read in this run: then nothing is known about them.
  * @typedef {{ local: Task, remote: Task }} Expect
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
- *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask> }} Cache
+ *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string> }} Cache
  *   `knownRecords` (guid to record GUID) is an addition to the design's Cache: a tombstone
  *   of a deleted Thymer line needs the record the line lived in.
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing", status?: number,
@@ -68,6 +75,11 @@
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
  *   forgetLinks(pair: Pair): Promise<void>,
+ *   readFile(guid: string): Promise<FileData | null>,
+ *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }): Promise<"done" | "stale">,
+ *   stampFile(pair: Pair, guid: string, id: number): Promise<"done" | "stale">,
+ *   removeFile(pair: Pair, guid: string, id: number): Promise<"done" | "stale">,
+ *   setKnown(taskGuid: string, known: Known): Promise<void>,
  * }} TaskStore
  *   `update` takes the pair so a move into another collection's record reads as stale (bj6.111); so do `remove`
  *   (an addition, bj6.241) and `park` (bj6.280): a line moved out of the collection or into a log record is not
@@ -95,7 +107,11 @@
  *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<"done" | "stale">,
  *   remove(id: number, projectId?: number): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
+ *   download(taskId: number, fileId: number): Promise<ArrayBuffer>,
+ *   attach(taskId: number, file: FileData): Promise<number | null>,
+ *   detach(taskId: number, fileId: number): Promise<void>,
  * }} TaskRemote
+ *   `attach` answers the new attachment's ID, null where the server did not take the file.
  *   `onRequest` is an addition: the hook runs before every request attempt, so the engine can renew its lease or stop
  *   the run inside a slow step (bj6.150); its throw ends the request unsent. `null` removes it.
  *   `projectId` of `update`, `park` and `remove` (an addition, bj6.201, bj6.239): a task in another project is not the
@@ -111,12 +127,13 @@
  *   confirmBreaker: boolean, confirmedPlan?: PlannedWrite[] }} Opts
  * @typedef {{ created: number, updated: number, linked: number, adopted: number, parked: number,
  *   deleted: number, restored: number, repaired: number, conflicts: number, skipped: number,
- *   stale: number }} Counts
+ *   stale: number, attached: number, detached: number }} Counts
  * @typedef {{ kind: Opts["kind"], mode: Opts["mode"], durationMs: number, counts: Counts,
  *   plan?: PlannedWrite[], breaker?: PlannedWrite[], conflicts: ConflictEntry[],
  *   errors: (RemoteError | StoreError)[], cycles: number,
  *   halted?: "config" | "lease" | "breaker" | "error" | "inactive" | "target-missing" | "plan-changed" | "server" | "cancelled" | "incomplete",
- *   reason?: string, watermark?: string }} Report
+ *   reason?: string, watermark?: string, warnings?: string[] }} Report
+ *   `warnings`: what a run left out and tells once per plugin load (`Cache.told`).
  *   `reason` (a short text for a `config`, `server` or `incomplete` halt) is an addition. `server` (bj6.196): the links belong to
  *   another server address than `config.baseUrl`; `cancelled` (bj6.209): `deps.cancelled` said stop. `cycles` counts the lines and tasks
  *   on a parent cycle: a warning, not an error.
@@ -138,6 +155,11 @@ export const ORPHAN_GRACE_MS = 10 * 60_000;
 export const TIMEOUT_MS = 20_000;
 export const RETRY_MAX_MS = [1_000, 4_000, 16_000];
 export const RETRY_AFTER_CAP_MS = 60_000;
+/** One attempt to move a file: longer than a request, and with the longest retry wait of a download still under the
+ * 90 s a lease renewal leaves. */
+export const TRANSFER_TIMEOUT_MS = 60_000;
+/** A larger file stays where it is. */
+export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const META_VERSION = 2; // 2: a single date on a line is the due date; 1 also wrote a lone start there
 export const TESTED_VERSION = "v2.8.0";
 
@@ -249,10 +271,10 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set() });
 }
 
-const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0 });
+const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
 
 /** @param {string} host */
 export const isLoopback = (host) => host === "localhost" || /^127(\.\d{1,3}){3}$/.test(host) || host === "[::1]";
@@ -369,6 +391,58 @@ function mergeFields(Lv, Rv, B) {
  * @typedef {{ stage: number, depth?: number, writes: PlannedWrite[], run: () => Promise<void> }} Step
  *   `depth` orders the steps of one stage, parents first (bj6.287).
  */
+
+/** The stored known attachments of a line, none where they are another task's. @param {LocalTask | undefined} l @param {number | undefined} vid */
+const knownOf = (l, vid) => new Set(l?.known && l.known.vid === vid ? l.known.ids : []);
+
+/** A file line the known set does not account for: the task must be read before the line can be judged. @param {LocalTask} l @param {number} vid */
+function newFiles(l, vid) {
+  const ids = knownOf(l, vid);
+  return (l.files ?? []).some((f) => f.name !== null && f.size <= MAX_FILE_BYTES && !(f.id !== null && ids.has(f.id)));
+}
+
+/**
+ * The attachment writes of one task that was read (design: Attachments). A stamp counts only where its ID is known or
+ * among the task's attachments; every other file line is new. New lines claim by name and size first, then the missing
+ * lines are added, then the deletions are named. `keep` is what stays known if nothing is written.
+ * @param {LocalFile[]} files @param {Set<number>} known @param {Attachment[]} attachments @param {Pair["deleteMode"]} mode
+ */
+function filePlan(files, known, attachments, mode) {
+  const there = new Set(attachments.map((a) => a.id));
+  const stamped = files.filter((f) => f.id !== null && (known.has(f.id) || there.has(f.id)));
+  const held = new Set(stamped.map((f) => /** @type {number} */ (f.id)));
+  const keep = new Set(held);
+  /** @type {Array<{ file: LocalFile, id: number }>} */ const claim = [];
+  /** @type {LocalFile[]} */ const upload = [];
+  /** @type {Attachment[]} */ const add = [];
+  /** @type {Attachment[]} */ const detach = [];
+  /** @type {string[]} */ const big = [];
+  for (const f of files) {
+    if (stamped.includes(f) || f.name === null) continue;
+    if (f.size > MAX_FILE_BYTES) {
+      big.push(f.name);
+      continue;
+    }
+    const a = attachments.find((x) => !held.has(x.id) && x.name === f.name && x.size === f.size);
+    if (a) {
+      claim.push({ file: f, id: a.id });
+      held.add(a.id);
+    } else upload.push(f);
+  }
+  for (const a of attachments) {
+    if (held.has(a.id)) continue;
+    if (known.has(a.id)) {
+      keep.add(a.id); // its line is gone: not added again, and in delete mode removed
+      if (mode === "delete") detach.push(a);
+    } else if (a.size > MAX_FILE_BYTES) big.push(a.name);
+    else add.push(a);
+  }
+  const drop = mode === "delete" ? stamped.filter((f) => !there.has(/** @type {number} */ (f.id))) : [];
+  return { claim, upload, add, detach, drop, big, keep };
+}
+
+/** An attachment call that was not made or did nothing. */
+const SKIPPED = Symbol("skipped");
 
 /**
  * Task states, in the order of the design: parked, double claim, linked, adopt-local,
@@ -487,7 +561,7 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
       // included if the parent line is linked (bj6.338), may lean on that: an edit needs the task as it is, and a deleted conflict row left a base that is
       // not what Vikunja holds (bj6.295).
       const pg = l.parentGuid === null ? null : localByGuid.get(l.parentGuid)?.meta?.vikunjaId;
-      if (!isComplete && l.meta && !openGuids.has(l.guid) && (pg === undefined ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
+      if (!isComplete && l.meta && !openGuids.has(l.guid) && !newFiles(l, vid) && (pg === undefined ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
         r = { id: vid, projectId: pair.projectId, updated: "", task: l.meta.base, markerGuid: l.guid, reserved: [] };
       } else {
         const res = await resolve(vid);
@@ -1238,6 +1312,111 @@ async function run(pair, deps, opts, rep) {
       },
     });
   }
+
+  // Attachments, after every task write (design: Attachments).
+  let refused = false; // a token without attachment rights: no more attachment calls this run
+  /** @param {string} key @param {string} text */
+  const warn = (key, text) => {
+    if (cache.told.has(key)) return;
+    cache.told.add(key);
+    (rep.warnings ??= []).push(text);
+  };
+  /** @param {string} name */
+  const tooBig = (name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`);
+  /** One attachment call: a refused token, a file or task that is gone and a body the server finds too large skip
+   * it; any other failure ends the run like every remote error. @template T @param {() => Promise<T>} call */
+  const transfer = async (call) => {
+    if (refused) return SKIPPED;
+    try {
+      return await call();
+    } catch (e) {
+      if (!isTyped(e)) throw e;
+      if (e.class === "auth") {
+        refused = true;
+        warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
+      } else if (/** @type {RemoteError} */ (e).status === 413) warn("413", "Attachments: the server or a proxy refused a file as too large.");
+      else if (e.class !== "missing") throw e;
+      return SKIPPED;
+    }
+  };
+  /**
+   * @param {string} title @param {LocalTask | undefined} l the line as listed @param {number | undefined} listed its task's ID, undefined for a new one
+   * @param {Attachment[]} attachments @param {() => { guid: string | undefined, vid: number | undefined }} at the line and task when the step runs
+   */
+  const files = (title, l, listed, attachments, at) => {
+    const known = knownOf(l, listed);
+    const p = filePlan(l?.files ?? [], known, attachments, pair.deleteMode);
+    p.big.forEach(tooBig);
+    /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
+    const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
+    const writes = [
+      ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
+      ...p.upload.map((f) => write("create", "vikunja", f.guid, f.name)),
+      ...p.add.map((a) => write("create", "thymer", a.id, a.name)),
+      ...p.detach.map((a) => write("delete", "vikunja", a.id, a.name)),
+      ...p.drop.map((f) => write("delete", "thymer", f.guid, f.name)),
+    ];
+    const sorted = (/** @type {Set<number>} */ ids) => [...ids].sort((a, b) => a - b);
+    if (!writes.length) {
+      if (same(sorted(known), sorted(p.keep))) return;
+      writes.push({ op: "link", side: "thymer", ref: l?.guid ?? "", title });
+    }
+    steps.push({
+      stage: 90,
+      writes,
+      async run() {
+        const { guid, vid } = at();
+        if (guid === undefined || vid === undefined) return; // no task or no line this run
+        const next = new Set(p.keep);
+        /** @param {"done" | "stale"} res */
+        const done = (res) => {
+          if (res === "stale") counts.stale++;
+          return res === "done";
+        };
+        for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id))) next.add(c.id);
+        for (const f of p.upload) {
+          const data = refused ? null : await store.readFile(f.guid);
+          if (!data) continue;
+          if (data.data.byteLength > MAX_FILE_BYTES) {
+            tooBig(data.name); // the size Thymer states is a client's hint
+            continue;
+          }
+          const id = await transfer(() => remote.attach(vid, data));
+          if (id === SKIPPED) continue;
+          if (id === null) {
+            warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
+            continue;
+          }
+          counts.attached++;
+          if (done(await store.stampFile(pair, f.guid, id))) next.add(id);
+        }
+        for (const a of p.add) {
+          const data = await transfer(() => remote.download(vid, a.id));
+          if (data === SKIPPED) continue;
+          if (data.byteLength > MAX_FILE_BYTES) tooBig(a.name);
+          else if (done(await store.addFile(pair, guid, { id: a.id, name: a.name, mime: a.mime, data }))) {
+            next.add(a.id);
+            counts.attached++;
+          }
+        }
+        for (const a of p.detach) {
+          if ((await transfer(() => remote.detach(vid, a.id))) === SKIPPED) continue;
+          next.delete(a.id);
+          counts.detached++;
+        }
+        /** @type {Set<number | null>} */ const left = new Set();
+        for (const f of p.drop) {
+          if (done(await store.removeFile(pair, f.guid, /** @type {number} */ (f.id)))) counts.detached++;
+          else left.add(f.id);
+        }
+        for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));
+        if (!same(sorted(known), sorted(next))) await store.setKnown(guid, { vid, ids: sorted(next) });
+      },
+    });
+  };
+  for (const { l, r } of j.pairs) if (r.attachments) files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+  for (const { l } of newLocal) if (l.files) files(l.task.title, l, undefined, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
+  for (const r of newRemote) files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
 
   steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
   const plan = steps.flatMap((s) => s.writes);

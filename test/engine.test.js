@@ -3157,3 +3157,190 @@ describe("round G review", () => {
     deep(lt(w, g).labels, ["y", "a_b"]);
   });
 });
+
+describe("Attachments (thymer-todo-7r3)", () => {
+  const BIG = 20 * 1024 * 1024 + 1;
+  /** @param {World} w @param {number} id */
+  const names = (w, id) => w.remote.attachments(id).map((a) => a[1]);
+  /** @param {World} w @param {string} guid */
+  const stamps = (w, guid) => w.store.fileLines(guid).map((f) => f[1]);
+
+  it("both ways: an attachment becomes a file line and a file line an attachment; the next run writes nothing", async () => {
+    const w = await world();
+    const a = link(w);
+    const up = w.remote.addAttachment(a.id, "v.txt", "from vikunja");
+    w.store.addFileLine(a.guid, "t.txt", "from thymer");
+    const r = await run(w);
+    deep([r.halted, r.errors, r.counts.attached], [undefined, [], 2]);
+    deep(names(w, a.id), ["v.txt", "t.txt"]);
+    const own = /** @type {number} */ (w.remote.attachments(a.id)[1]?.[0]);
+    deep(w.store.fileLines(a.guid), [["t.txt", own], ["v.txt", up]]);
+    deep(w.store.line(a.guid)?.known, { vid: a.id, ids: [up, own].sort((x, y) => x - y) });
+    await settle(w);
+  });
+
+  it("a task that is new on either side carries its files in the same run", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "R" }));
+    w.remote.addAttachment(id, "r.txt", "r");
+    const g = w.store.seed(w.target, task({ title: "L" }));
+    w.store.addFileLine(g, "l.txt", "l");
+    await run(w);
+    const made = w.store.tasks(w.pair).find((l) => l.task.title === "R");
+    deep(w.store.fileLines(/** @type {string} */ (made?.guid)).map((f) => f[0]), ["r.txt"]);
+    deep(names(w, /** @type {number} */ (w.store.line(g)?.meta?.vikunjaId)), ["l.txt"]);
+    await settle(w);
+  });
+
+  it("rule 1: a task that was not read keeps its lines; only a read says an attachment is gone", async () => {
+    const w = await world({ pair: { deleteMode: "delete" }, remote: { pageSize: 1 } }); // more than a page: incremental runs list changes only
+    const a = link(w, { title: "A" });
+    link(w, { title: "B" });
+    const f = w.remote.addAttachment(a.id, "v.txt", "v");
+    await run(w);
+    w.remote.removeAttachment(a.id, f);
+    reset(w);
+    await run(w, { kind: "incremental" });
+    deep([w.remote.calls.filter((c) => c === "get").length, stamps(w, a.guid)], [0, [f]]);
+    await run(w);
+    deep(w.store.fileLines(a.guid), []);
+  });
+
+  it("rule 1: a task with a new file line that is not listed is read once, and the file goes up", async () => {
+    const w = await world({ remote: { pageSize: 1 } });
+    const a = link(w, { title: "A" });
+    link(w, { title: "B" });
+    await run(w);
+    w.store.addFileLine(a.guid, "t.txt", "t");
+    reset(w);
+    await run(w, { kind: "incremental" });
+    deep([w.remote.calls.filter((c) => c === "get").length, names(w, a.id)], [1, ["t.txt"]]);
+  });
+
+  it("rule 2: known ids stored for another task count for nothing, so nothing is deleted", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    const f = w.remote.addAttachment(a.id, "v.txt", "v");
+    /** @type {any} */ (w.store.line(a.guid)).known = { vid: a.id + 100, ids: [f] };
+    await run(w);
+    deep([names(w, a.id), stamps(w, a.guid)], [["v.txt"], [f]]);
+  });
+
+  it("rule 3: a file line moved to another task goes up there and stays, also in delete mode", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w, { title: "A" });
+    const b = link(w, { title: "B" });
+    const f = w.remote.addAttachment(a.id, "v.txt", "v");
+    await run(w);
+    const line = /** @type {string} */ (w.store.line(a.guid)?.files?.[0]?.guid);
+    w.store.moveFileLine(line, b.guid);
+    const r = await run(w);
+    deep([r.errors, names(w, b.id)], [[], ["v.txt"]]);
+    const own = w.remote.attachments(b.id)[0]?.[0];
+    assert.notEqual(own, f);
+    deep([w.store.fileLines(b.guid), names(w, a.id)], [[["v.txt", own]], []]);
+    await settle(w);
+  });
+
+  it("rule 4: a stop between the upload and its stamp does not upload twice", async () => {
+    const w = await world();
+    const a = link(w);
+    w.store.addFileLine(a.guid, "t.txt", "t");
+    w.store.fault({ op: "stampFile", error: "server" });
+    eq((await run(w)).halted, "error");
+    w.store.fault(null);
+    w.box.t += 200_000;
+    await run(w);
+    deep([names(w, a.id), stamps(w, a.guid)], [["t.txt"], [w.remote.attachments(a.id)[0]?.[0]]]);
+  });
+
+  it("rule 4: a line that lost its stamp claims its attachment before anything is deleted", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    const f = w.remote.addAttachment(a.id, "v.txt", "same");
+    await run(w);
+    w.store.deleteFileLine(/** @type {string} */ (w.store.line(a.guid)?.files?.[0]?.guid));
+    w.store.addFileLine(a.guid, "v.txt", "same");
+    reset(w);
+    await run(w);
+    deep([names(w, a.id), stamps(w, a.guid), w.remote.calls.filter((c) => c === "attach" || c === "detach")], [["v.txt"], [f], []]);
+  });
+
+  for (const deleteMode of /** @type {const} */ (["delete", "flag"])) {
+    it(`rule 5: a deleted file line, ${deleteMode} mode`, async () => {
+      const w = await world({ pair: { deleteMode } });
+      const a = link(w);
+      const f = w.remote.addAttachment(a.id, "v.txt", "v");
+      await run(w);
+      deep(stamps(w, a.guid), [f]);
+      w.store.deleteFileLine(/** @type {string} */ (w.store.line(a.guid)?.files?.[0]?.guid));
+      await run(w);
+      await run(w);
+      deep([names(w, a.id), w.store.fileLines(a.guid)], [deleteMode === "delete" ? [] : ["v.txt"], []]);
+      await settle(w);
+    });
+
+    it(`rule 5: a deleted attachment, ${deleteMode} mode`, async () => {
+      const w = await world({ pair: { deleteMode } });
+      const a = link(w);
+      const f = w.remote.addAttachment(a.id, "v.txt", "v");
+      await run(w);
+      deep(stamps(w, a.guid), [f]);
+      w.remote.removeAttachment(a.id, f);
+      await run(w);
+      await run(w);
+      deep([names(w, a.id), stamps(w, a.guid)], [[], deleteMode === "delete" ? [] : [f]]);
+      await settle(w);
+    });
+  }
+
+  it("rule 6: attachment writes are planned; a dry run writes nothing and many deletions trip the breaker", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    for (let i = 0; i < 4; i++) w.remote.addAttachment(a.id, `v${i}.txt`, `v${i}`);
+    reset(w);
+    const dry = await run(w, { mode: "dry" });
+    deep(dry.plan?.map((p) => `${p.op} ${p.side}`), Array(4).fill("create thymer"));
+    deep([w.store.writes, w.remote.writes, w.remote.calls.includes("download")], [0, 0, false]);
+    await run(w);
+    for (const f of [.../** @type {any} */ (w.store.line(a.guid)).files]) w.store.deleteFileLine(f.guid);
+    const stopped = await run(w);
+    deep([stopped.halted, stopped.breaker?.map((p) => `${p.op} ${p.side}`), names(w, a.id).length], ["breaker", Array(4).fill("delete vikunja"), 4]);
+    await run(w, { confirmBreaker: true });
+    deep(names(w, a.id), []);
+    for (let i = 0; i < 4; i++) w.remote.addAttachment(a.id, `u${i}.txt`, `u${i}`);
+    await run(w);
+    for (const [id] of w.remote.attachments(a.id)) w.remote.removeAttachment(a.id, /** @type {number} */ (id));
+    const lines = await run(w);
+    deep([lines.halted, lines.breaker?.map((p) => `${p.op} ${p.side}`), w.store.fileLines(a.guid).length], ["breaker", Array(4).fill("delete thymer"), 4]);
+  });
+
+  it("rule 10: a token without attachment rights stops attachment calls only, and is told once", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    const b = link(w, { title: "B" });
+    w.remote.addAttachment(a.id, "a.txt", "a");
+    w.remote.addAttachment(b.id, "b.txt", "b");
+    w.remote.edit(a.id, { title: "A2" });
+    w.remote.fault({ op: "download", error: "auth" });
+    reset(w);
+    const r = await run(w);
+    deep([r.halted, r.errors, lt(w, a.guid).title, w.remote.calls.filter((c) => c === "download").length], [undefined, [], "A2", 1]);
+    eq(r.warnings?.length, 1);
+    assert.match(r.warnings?.[0] ?? "", /token/);
+    eq((await run(w)).warnings, undefined);
+    deep(w.store.fileLines(a.guid), []);
+  });
+
+  it("rule 11: a file over 20 MB is not moved, not remembered, and told once", async () => {
+    const w = await world();
+    const a = link(w);
+    w.remote.addAttachment(a.id, "big.bin", "x", { size: BIG });
+    w.store.addFileLine(a.guid, "huge.bin", "y", { size: BIG });
+    reset(w);
+    const r = await run(w);
+    deep([w.remote.calls.filter((c) => ["download", "attach"].includes(c)), w.store.line(a.guid)?.known], [[], undefined]);
+    deep(r.warnings?.map((t) => /over 20 MB.*(big\.bin|huge\.bin)/.test(t)), [true, true]);
+    eq((await run(w)).warnings, undefined);
+  });
+});

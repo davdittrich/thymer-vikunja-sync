@@ -47,7 +47,7 @@ const tag = (t) => seg("hashtag", t);
 const day = (y, m, d) => seg("datetime", FakeDateTime.dateOnly(y, m - 1, d).value());
 
 /**
- * @typedef {{ guid: string, rec: string, parent: string | null, type: string, segments: any[], props: Record<string, any>, status: string | null }} Raw
+ * @typedef {{ guid: string, rec: string, parent: string | null, type: string, segments: any[], props: Record<string, any>, status: string | null, blob?: any }} Raw
  */
 
 function fakeSdk() {
@@ -114,6 +114,9 @@ function fakeSdk() {
         return { ancestors: up.map((g) => view(/** @type {Raw} */ (lines.get(g)))), descendants: down.map((g) => view(/** @type {Raw} */ (lines.get(g)))) };
       },
       setSegments: async (/** @type {any[]} */ s) => write("setSegments", raw.guid, () => { raw.segments = structuredClone(s); return true; }),
+      // PluginBlob (types.d.ts): guid, fileName, contentType, fileSize, download()
+      getBlob: async () => raw.blob ?? null,
+      setBlob: async (/** @type {any} */ b) => write("setBlob", raw.guid, () => { raw.blob = b; return true; }),
       setTaskStatus: async (/** @type {string} */ s) => write("setTaskStatus", raw.guid, () => { raw.status = s; return true; }),
       setMetaProperty: async (/** @type {string} */ k, /** @type {any} */ v) => write("setMetaProperty", raw.guid, () => { if (v === null) delete raw.props[k]; else raw.props[k] = v; return true; }),
       delete: async () => write("delete", raw.guid, () => {
@@ -221,7 +224,14 @@ function fakeSdk() {
     },
   });
 
+  /** @param {string} fileName @param {string} contentType @param {ArrayBuffer} bytes @param {number} [fileSize] the size is a client's hint */
+  const blob = (fileName, contentType, bytes, fileSize = bytes.byteLength) => ({ guid: gid("b"), fileName, contentType, fileSize, download: async () => bytes.slice(0) });
+
   const data = {
+    uploadBlob: async (/** @type {File} */ f) => {
+      const bytes = await f.arrayBuffer();
+      return write("uploadBlob", null, () => blob(f.name, f.type, bytes));
+    },
     getAllCollections: async () => cols.map(colObj),
     createCollection: async () => write("createCollection", null, () => {
       const c = { guid: gid("c"), name: "New collection", conf: { custom: {} } };
@@ -253,6 +263,12 @@ function fakeSdk() {
       const sibs = kidsOf(rec, o.parent ?? null);
       place(raw, o.parent ?? null, sibs.at(-1) ?? null);
       return raw.guid;
+    },
+    /** The user drops a file under a line. @param {string} rec @param {string | null} parent @param {string} name @param {string} text @param {{ type?: string, size?: number }} [o] */
+    addFile(rec, parent, name, text, o = {}) {
+      const guid = this.addLine(rec, { type: o.type ?? "file", parent, segments: [] });
+      /** @type {Raw} */ (lines.get(guid)).blob = blob(name, "text/plain", new TextEncoder().encode(text).buffer, o.size);
+      return guid;
     },
     /** The user moves a line, with the lines below it, to the end of another record. @param {string} guid @param {string} rec */
     moveLine(guid, rec) {
@@ -3158,6 +3174,98 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await e.go();
     const main = /** @type {any} */ ((await w.store.list(w.pair)).find((x) => x.meta?.vikunjaId === id));
     assert.equal(w.t.values(main.recordGuid).vs_assignees ?? "", "");
+  });
+});
+
+describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
+  const ATT = `${META}.attachment`;
+  const KNOWN = `${META}.attachments`;
+  /** A task with a note line, a subtask and file lines. */
+  async function setup() {
+    const w = await world();
+    const main = w.t.addLine(w.target, { segments: [tx("A")] });
+    const note = w.t.addLine(w.target, { type: "text", parent: main, segments: [tx("note")] });
+    const sub = w.t.addLine(w.target, { parent: main, segments: [tx("S")] });
+    const file = w.t.addFile(w.target, main, "a.txt", "aaa");
+    const nested = w.t.addFile(w.target, note, "b.txt", "bb");
+    const under = w.t.addFile(w.target, sub, "c.txt", "c");
+    const image = w.t.addFile(w.target, main, "i.png", "i", { type: "image" });
+    w.t.addFile(w.target, null, "top.txt", "t");
+    return { w, main, note, sub, file, nested, under, image };
+  }
+
+  it("list reads the file lines under each task, not image lines and none outside a task", async () => {
+    const s = await setup();
+    const main = await row(s.w, s.main);
+    assert.deepEqual(main.files, [{ guid: s.nested, name: "b.txt", size: 2, id: null }, { guid: s.file, name: "a.txt", size: 3, id: null }]); // the order of the note
+    assert.deepEqual((await row(s.w, s.sub)).files.map((/** @type {any} */ f) => f.name), ["c.txt"]);
+    assert.equal(main.known, undefined);
+  });
+
+  it("addFile uploads first, then makes a stamped file line under the task; readFile gives the bytes back", async () => {
+    const s = await setup();
+    s.w.t.reset();
+    const data = new TextEncoder().encode("hello").buffer;
+    assert.equal(await s.w.store.addFile(s.w.pair, s.main, { id: 9, name: "n.txt", mime: "text/plain", data }), "done");
+    assert.deepEqual(s.w.t.calls.map((c) => c.op), ["uploadBlob", "createLineItem", "setBlob", "setMetaProperty"]);
+    const made = (await row(s.w, s.main)).files.find((/** @type {any} */ f) => f.name === "n.txt");
+    assert.deepEqual([made.id, s.w.t.raw(made.guid).type, s.w.t.raw(made.guid).parent], [9, "file", s.main]);
+    const kids = s.w.t.kids(s.w.target, s.main);
+    assert.ok(kids.indexOf(made.guid) < kids.indexOf(s.sub), "before the subtasks");
+    const read = await s.w.store.readFile(made.guid);
+    assert.deepEqual([read?.name, read?.mime, new TextDecoder().decode(read?.data)], ["n.txt", "text/plain", "hello"]);
+    assert.equal((await cur(s.w, s.main)).description, ""); // no file line is description text
+  });
+
+  it("a file line that cannot take its blob or its stamp does not stay", async () => {
+    const s = await setup();
+    const before = s.w.t.kids(s.w.target, s.main);
+    s.w.t.inject("setBlob", false);
+    await assert.rejects(s.w.store.addFile(s.w.pair, s.main, { id: 9, name: "n", mime: "", data: new ArrayBuffer(1) }), (/** @type {unknown} */ e) => isStore(e));
+    assert.deepEqual(s.w.t.kids(s.w.target, s.main), before);
+  });
+
+  it("removeFile takes only the line with that stamp, and never one with lines below it", async () => {
+    const s = await setup();
+    await s.w.store.stampFile(s.w.pair, s.file, 4);
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 5), "stale");
+    const child = s.w.t.addLine(s.w.target, { type: "text", parent: s.file });
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "stale");
+    assert.equal(s.w.t.deletes.length, 0);
+    s.w.t.moveLine(child, s.w.target);
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "done");
+    assert.equal(s.w.t.raw(s.file), undefined);
+  });
+
+  it("rule 8: remove takes the file lines with the task, as it takes the notes", async () => {
+    const s = await setup();
+    await s.w.store.remove(s.main, s.w.pair);
+    assert.deepEqual([s.w.t.raw(s.file), s.w.t.raw(s.image)?.type, s.w.t.raw(s.nested)?.type], [undefined, "image", "file"]);
+  });
+
+  it("forgetLinks forgets the stamps and the known ids", async () => {
+    const s = await setup();
+    await s.w.store.stampFile(s.w.pair, s.file, 4);
+    await s.w.store.setKnown(s.main, { vid: 3, ids: [4] });
+    assert.deepEqual((await row(s.w, s.main)).known, { vid: 3, ids: [4] });
+    await s.w.store.forgetLinks(s.w.pair);
+    assert.deepEqual([s.w.t.raw(s.file).props[ATT], s.w.t.raw(s.main).props[KNOWN]], [undefined, undefined]);
+  });
+
+  it("under the engine: file lines go up, image lines do not, and an attachment comes down", async () => {
+    const s = await setup();
+    const e = engine(s.w);
+    await e.go();
+    const id = JSON.parse(s.w.t.raw(s.main).props[META]).vikunjaId;
+    assert.deepEqual(e.remote.attachments(id).map((a) => a[1]).sort(), ["a.txt", "b.txt"]);
+    e.remote.addAttachment(id, "v.txt", "vv");
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.errors], [undefined, []]);
+    assert.deepEqual((await row(s.w, s.main)).files.map((/** @type {any} */ f) => f.name).sort(), ["a.txt", "b.txt", "v.txt"]);
+    s.w.t.reset();
+    e.remote.resetCounters();
+    await e.go();
+    assert.deepEqual([s.w.t.calls, e.remote.writes], [[], 0]);
   });
 });
 

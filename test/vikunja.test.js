@@ -7,7 +7,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { ENTITY, MIN_GAP_MS, createRemote, htmlToText, normalizeBaseUrl, textToHtml } from "../src/vikunja.js";
-import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, newCache, normalize, sync } from "../src/engine.js";
+import * as engine from "../src/engine.js";
+import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TIMEOUT_MS, newCache, normalize, sync } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
 import { fakeStore, task, task as taskOf } from "./fakes.js";
 
@@ -42,6 +43,8 @@ function fakeServer(o = {}) {
   let clock = 1_800_000_000;
   let nextId = 1;
   let nextLabel = 1;
+  let nextFile = 1;
+  /** @type {Map<number, Blob>} */ const blobs = new Map();
   let inflight = 0;
   let maxInflight = 0;
   /** @type {Map<number, any>} */ const tasks = new Map();
@@ -65,7 +68,7 @@ function fakeServer(o = {}) {
   /** @param {number} projectId @param {any} [over] */
   function blank(projectId, over = {}) {
     const { labels: ls, parent, ...rest } = over;
-    const t = { id: nextId++, project_id: projectId, ...defaults(), labels: null, related_tasks: {}, updated: "", ...rest };
+    const t = { id: nextId++, project_id: projectId, ...defaults(), labels: null, attachments: null, related_tasks: {}, updated: "", ...rest };
     if (ls?.length) t.labels = ls.map((/** @type {string} */ x) => label(x));
     if (parent) t.related_tasks = { parenttask: [{ id: parent, project_id: tasks.get(parent)?.project_id ?? projectId }] };
     bump(t);
@@ -126,6 +129,28 @@ function fakeServer(o = {}) {
         for (const k of Object.keys(defaults())) if (k in body) t[k] = body[k];
         bump(t);
         return json(t);
+      }
+    }
+    if ((m = /^\/tasks\/(\d+)\/attachments(?:\/(\d+))?$/.exec(path))) {
+      const t = tasks.get(Number(m[1]));
+      if (!t) return json({ message: "no" }, 404);
+      const aid = Number(m[2]);
+      const one = (t.attachments ?? []).find((/** @type {any} */ a) => a.id === aid);
+      if (method === "PUT" && !m[2]) {
+        const success = /** @type {FormData} */ (e.init.body).getAll("files").map((f) => {
+          const file = /** @type {File} */ (f);
+          const a = { id: nextFile++, task_id: t.id, file: { name: file.name, mime: file.type, size: file.size } };
+          blobs.set(a.id, file);
+          (t.attachments ??= []).push(a);
+          return a;
+        });
+        return json({ success, errors: null });
+      }
+      if (!one) return json({ message: "no" }, 404);
+      if (method === "GET") return new Response(blobs.get(aid));
+      if (method === "DELETE") {
+        t.attachments = t.attachments.filter((/** @type {any} */ a) => a !== one);
+        return json({ message: "ok" });
       }
     }
     if ((m = /^\/tasks\/(\d+)\/labels\/bulk$/.exec(path)) && method === "POST") {
@@ -817,6 +842,60 @@ describe("Vikunja adapter: get, update", () => {
     deep(s.log.find((e) => e.method === "POST")?.body.assignees, people);
     const { assignees, ...old } = (await remote.get(id)).task;
     eq(await remote.update(id, { title: "C" }, old), "done");
+  });
+});
+
+describe("Vikunja adapter: attachments", () => {
+  const bytes = () => new TextEncoder().encode("abc").buffer;
+  const file = () => ({ name: "f.txt", mime: "text/plain", data: bytes() });
+
+  it("attach sends multipart field files; a row without the key says nothing about attachments", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, {});
+    const { remote } = make(s);
+    s.log.length = 0;
+    eq(await remote.attach(id, file()), 1);
+    const sent = /** @type {Entry} */ (s.log[0]);
+    eq(`${sent.method} ${sent.path}`, `PUT /tasks/${id}/attachments`);
+    eq(sent.headers.get("content-type"), null); // fetch sets it with the boundary
+    deep(/** @type {FormData} */ (sent.init.body).getAll("files").map((f) => /** @type {File} */ (f).name), ["f.txt"]);
+    delete s.raw(id).attachments;
+    eq((await remote.get(id)).attachments, undefined);
+  });
+
+  it("an upload the server does not take answers null", async () => {
+    const s = fakeServer({ onRequest: (e) => (e.method === "PUT" ? json({ success: null, errors: [{ message: "too large" }] }) : undefined) });
+    eq(await make(s).remote.attach(s.seed(1, {}), file()), null);
+  });
+
+  it("an upload is retried only on a rate limit", async () => {
+    for (const [status, puts] of /** @type {const} */ ([[500, 1], [429, 4]])) {
+      const s = fakeServer({ onRequest: statusOn("/tasks/1/attachments", status) });
+      s.seed(1, {});
+      await assert.rejects(make(s).remote.attach(1, file()));
+      eq(s.log.length, puts, `${status}`);
+    }
+  });
+
+  it("a transfer has a longer timeout than a request, under the 90 s step budget", async () => {
+    const transfer = /** @type {any} */ (engine).TRANSFER_TIMEOUT_MS;
+    assert.ok(transfer > TIMEOUT_MS && transfer < 90_000);
+    const s = fakeServer();
+    const id = s.seed(1, {});
+    await make(s).remote.attach(id, file());
+    /** @type {typeof fetch} */
+    const slow = (u, init) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => resolve(s.fetch(u, init)), 60);
+      init?.signal?.addEventListener("abort", () => (clearTimeout(t), reject(init.signal?.reason)));
+    });
+    const { remote } = make(s, { fetch: slow, extra: { timeoutMs: 5, transferTimeoutMs: 5000 } });
+    eq(new TextDecoder().decode(await remote.download(id, 1)), "abc");
+    await assert.rejects(remote.get(id), (/** @type {any} */ e) => /timeout/.test(e.message));
+  });
+
+  it("the token help names the attachment rights", async () => {
+    const s = fakeServer({ onRequest: statusOn("/projects", 401) });
+    assert.match((await make(s).remote.check()).fix ?? "", /tasks_attachments: read one, create, delete/);
   });
 });
 

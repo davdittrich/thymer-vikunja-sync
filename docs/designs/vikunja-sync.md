@@ -131,6 +131,7 @@ the goal fails. The goal's test must rule out its false pass.
     canceled Thymer task counts as done), due date, start date (from a date
     range, else the "Vikunja start" field and the link data), labels (those that are valid hashtags), description (plain leaf
     note lines under the task), and subtasks (task lines under task lines).
+
     Priority syncs both ways through the "Vikunja priority" field. Assignees go
     to the "Vikunja assignees" field and never back. Vikunja-only fields
     (reminders, percent done, repeat rule, color, favorite) and non-hashtag
@@ -205,7 +206,7 @@ the goal fails. The goal's test must rule out its false pass.
     when the window becomes visible again.
 *   CalDAV, unless a REST gap that CalDAV closes appears.
 *   A relay or proxy shipped with the plugin.
-*   Attachments and comments: not synced, not touched.
+*   Comments: not synced, not touched.
 *   Editing Vikunja-only fields in Thymer.
 *   Thymer statuses other than done and canceled: they stay local.
 *   Vikunja relations to unpaired projects: such a subtask shows as a
@@ -343,7 +344,7 @@ form, so a value that converts the same way on both sides never looks changed.
 | description | plain leaf note lines directly under the task | `description` as plain text, marker removed | trimmed, line breaks as `\n`, no trailing blank on a line; blank characters as below |
 | parent | nearest ancestor task line in scope | the parent relation to a task in the pair | the parent's Vikunja ID, or none |
 | priority | the `vs_priority` field of a note's main task; every other line takes the link's | `priority` | 0 to 5, or not stated; never a default |
-| assignees | the link's; the `vs_assignees` field only shows it | `assignees` names, else user names | sorted, comma separated, or not stated |
+| assignees | the link's; the `vs_assignees` field only shows it | `assignees` names, else usernames | sorted, comma separated, or not stated |
 
 **Blank characters.** A live probe of every code point in planes 0 and 1 (and
 the tag characters) showed what Thymer drops from a line: `00`-`1F`, `7F`-`A0`,
@@ -606,6 +607,28 @@ newest 500 per pair are removed, and history lines the same way, in chunks of
 50 with a lease renewal before each. A run with no planned writes holds no
 lease and removes nothing, unless it must clear `rebuild` or store the server
 address.
+
+### Attachments
+
+Each attachment of a Vikunja task is a `file` line under its task line. A task
+row carries `attachments`, so no run lists them per task.
+
+*   Only a row that was read in this run says an attachment is gone. A row built
+    from the stored base carries none, and the run skips that task's files. A
+    task with a file line outside its known set is read once.
+*   A file line holds its stamp, the attachment's ID. The task line holds the
+    known set `{vid, ids}` in a key of its own. A set for another `vid` counts
+    as empty.
+*   A stamp counts only if its ID is known or among the task's attachments. Any
+    other line is new, so a moved, copied or restored line is uploaded.
+*   One pass per task: claim new lines by name and size, upload the rest, add
+    the missing lines, then delete. A stop between an upload and its stamp
+    therefore uploads nothing twice.
+*   A deleted line, or a deleted attachment: delete mode removes the other side.
+    Flag mode removes nothing and keeps the ID known, so it is not added again.
+*   The writes are planned writes. Deletions count for the breaker.
+*   A refused token stops the attachment calls of the run, not the task sync. A
+    file over 20 MB is neither moved nor remembered. Each is told once per load.
 
 ### One record per task
 
@@ -910,6 +933,9 @@ A refused configuration save shows "Thymer did not save the configuration."
     with no status or a 5xx status, up to 3 times with exponential backoff and
     full jitter, or as `Retry-After` says (capped at 60 seconds). Creates retry
     only rate errors. A DELETE answered 404 counts as done.
+*   An upload is multipart (field `files`) and retries as a create does. An
+    upload or a download has a timeout of 60 seconds. A 401 or 403 on one of
+    these calls does not stop syncing.
 *   `/api/v1/info` (no token needed) is read only by "Test connection" and at
     plugin load; a version older than the tested one adds a warning.
 
@@ -922,6 +948,7 @@ A refused configuration save shows "Thymer did not save the configuration."
 | Last full run, instance ID | device storage | per device; losing them costs one full run |
 | Vikunja ID and merge base | meta property on each task line | travels with the task |
 | Thymer GUID | marker on each Vikunja task | travels with the task |
+| Attachment stamp and known set | meta properties on the file line and the task line | a link write does not rebuild them |
 | Record role (target, conflicts, tombstones) and lease | meta properties on a reserved first line of each record (records take no meta, Q2) | shared; found by role, the lowest GUID winning if two claim one role |
 | Server address the links belong to | meta property on the reserved first line of the target record | shared; links made on one server name other tasks on another |
 | Conflicts, history, tombstones | text lines in the two log records of the data collection | out of the user's notes and task views; the settings panel shows conflicts and tombstones |
@@ -1269,9 +1296,12 @@ Task       = { title: string, done: boolean, due: string | null,
 ReservedKind = "deleted" | "moved" | "duplicate" | "unmatched"
 LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
                meta: Meta | null, reserved: ReservedKind[],
-               restores?: string }      // tombstone entry ID of a RestoreMark
+                restores?: string,       // tombstone entry ID of a RestoreMark
+                files?: LocalFile[], known?: { vid, ids } }
+LocalFile  = { guid, name: string | null, size, id: number | null }  // id: stamp
 RemoteTask = { id, projectId, updated: string, task: Task,
-               markerGuid: string | null, reserved: ReservedKind[] }
+                markerGuid: string | null, reserved: ReservedKind[],
+                attachments?: { id, name, mime, size }[] }  // absent: not read
 Meta       = { v: 2, vikunjaId: number, base: Task,
                moving?: string }                      // v: see Dates on a line
 RestoreMark= { v: 2, restores: string, start?: string }  // reads as no Meta
@@ -1340,6 +1370,13 @@ TaskStore (src/thymer.js; fake in test/fakes.js)
   migrate(pair)                                      moves an older build's task lines into
                                                       records of their own; idempotent
   clearRebuild(pair)                                 removes rebuild
+  readFile(guid)                → { name, mime, data } | null
+  addFile(pair, taskGuid, { id, name, mime, data }) → "done" | "stale"
+                                                      uploads, then makes the line
+  stampFile(pair, guid, id)     → "done" | "stale"
+  removeFile(pair, guid, id)    → "done" | "stale"  "stale": another stamp, or
+                                                      lines below it
+  setKnown(taskGuid, { vid, ids })
 
 TaskRemote (src/vikunja.js; fake in test/fakes.js)
   check()                       → { result: "ok" | RemoteError["class"] | "insecure",
@@ -1362,6 +1399,9 @@ TaskRemote (src/vikunja.js; fake in test/fakes.js)
   onRequest(hook | null)                              hook runs before every request
                                                       attempt; its throw stops the
                                                       request unsent
+  download(id, fileId)          → ArrayBuffer
+  attach(id, { name, mime, data }) → fileId | null   null: the server did not take it
+  detach(id, fileId)
 
 engine.normalize(raw: Task) → Task
 engine.sync(pair, deps, opts) → Report

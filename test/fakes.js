@@ -134,7 +134,9 @@ const iso = (sec) => new Date(sec * 1000).toISOString().replace(".000Z", "Z");
 
 /**
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
- *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean }} Line
+ *   meta: Meta | null, reserved: ReservedKind[], isTask: boolean,
+ *   files?: Array<{ guid: string, name: string, size: number, mime: string, data: ArrayBuffer, id: number | null }>,
+ *   known?: { vid: number, ids: number[] } }} Line `files`: the "file" lines under it, `id` their stamp
  * @typedef {{ guid: string, collectionGuid: string, claim?: string, role: string | null, title: string,
  *   lease: { instance: string, until: number } | null, server?: string | null,
  *   entries: Array<{ id: string, kind: string, entry: any, picked: any, incomplete?: true }>, rebuild?: boolean }} Rec
@@ -172,6 +174,14 @@ export function fakeStore() {
     records.set(guid, { guid, collectionGuid, role, title, lease: null, entries: [], rebuild: false });
     return guid;
   };
+  /** The file line and the task line it is under. @param {string} guid */
+  const fileAt = (guid) => {
+    for (const line of lines.values()) {
+      const file = line.files?.find((f) => f.guid === guid);
+      if (file) return { line, file };
+    }
+    return null;
+  };
   /** A moved line takes the lines below it along. @param {Line} l @param {string} recordGuid */
   const moveTree = (l, recordGuid) => {
     l.recordGuid = recordGuid;
@@ -187,7 +197,49 @@ export function fakeStore() {
           guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: seen(l), // the normal form, as the adapter reads it (bj6.283)
           meta: readMeta(JSON.stringify(l.meta)), reserved: [...l.reserved], // stored as JSON, as Thymer does (bj6.33)
           ...restoresOf(l.meta),
+          ...(l.files?.length ? { files: l.files.map(({ guid, name, size, id }) => ({ guid, name, size, id })) } : {}),
+          ...(l.known ? { known: /** @type {{ vid: number, ids: number[] }} */ (clone(l.known)) } : {}),
         }));
+    },
+    async readFile(guid) {
+      await hooks.enter("readFile", false);
+      const f = fileAt(guid)?.file;
+      return f ? { name: f.name, mime: f.mime, data: f.data.slice(0) } : null;
+    },
+    async addFile(pair, taskGuid, f) {
+      const mode = await hooks.enter("addFile", true);
+      const l = lines.get(taskGuid);
+      if (!l || !l.isTask || !inScope(l, pair)) return "stale";
+      (l.files ??= []).push({ guid: nextGuid("f"), name: f.name, size: f.data.byteLength, mime: f.mime, data: f.data.slice(0), id: f.id });
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+      return "done";
+    },
+    async stampFile(pair, guid, id) {
+      const mode = await hooks.enter("stampFile", true);
+      const at = fileAt(guid);
+      if (!at || !inScope(at.line, pair)) return "stale";
+      at.file.id = id;
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+      return "done";
+    },
+    async removeFile(pair, guid, id) {
+      const mode = await hooks.enter("removeFile", true);
+      const at = fileAt(guid);
+      if (!at) return "done";
+      if (!inScope(at.line, pair) || at.file.id !== id) return "stale";
+      at.line.files = at.line.files?.filter((x) => x !== at.file);
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+      return "done";
+    },
+    async setKnown(taskGuid, known) {
+      await hooks.enter("setKnown", true);
+      const l = lines.get(taskGuid);
+      if (!l) return;
+      l.known = /** @type {{ vid: number, ids: number[] }} */ (clone(known));
+      hooks.wrote();
     },
     async locate(pair, guid) {
       await hooks.enter("locate", false);
@@ -311,7 +363,10 @@ export function fakeStore() {
       const target = records.get(roles(pair).target[0] ?? "");
       if (target) target.server = FORGETTING;
       for (const l of lines.values()) {
-        if (!inScope(l, pair) || l.meta === null || "restores" in l.meta) continue; // a restore mark stays (bj6.250)
+        if (!inScope(l, pair)) continue;
+        delete l.known;
+        for (const f of l.files ?? []) f.id = null;
+        if (l.meta === null || "restores" in l.meta) continue; // a restore mark stays (bj6.250)
         hooks.hit("forgetLine", true); // a fault here stops the call midway, as thymer.js can stop between two lines
         l.meta = null;
       }
@@ -403,6 +458,27 @@ export function fakeStore() {
       return guid;
     },
     /** @param {string} guid */ line: (guid) => lines.get(guid),
+    /** The user adds a file line under a task. @param {string} taskGuid @param {string} name @param {string} text @param {{ size?: number }} [o] `size`: what Thymer says, where it differs from the bytes */
+    addFileLine(taskGuid, name, text, o = {}) {
+      const l = /** @type {Line} */ (lines.get(taskGuid));
+      const data = new TextEncoder().encode(text).buffer;
+      const guid = nextGuid("f");
+      (l.files ??= []).push({ guid, name, size: o.size ?? data.byteLength, mime: "text/plain", data, id: null });
+      return guid;
+    },
+    /** @param {string} taskGuid The task's file lines as [name, stamp]. */
+    fileLines: (taskGuid) => (lines.get(taskGuid)?.files ?? []).map((f) => [f.name, f.id]),
+    /** @param {string} guid The user deletes a file line. */ deleteFileLine(guid) {
+      const at = fileAt(guid);
+      if (at) at.line.files = at.line.files?.filter((f) => f !== at.file);
+    },
+    /** @param {string} guid @param {string} taskGuid The user moves a file line under another task; its stamp goes along. */
+    moveFileLine(guid, taskGuid) {
+      const at = fileAt(guid);
+      if (!at) return;
+      at.line.files = at.line.files?.filter((f) => f !== at.file);
+      (/** @type {Line} */ (lines.get(taskGuid)).files ??= []).push(at.file);
+    },
     /** @param {string} guid @param {Partial<Task>} patch */ edit(guid, patch) {
       const l = lines.get(guid);
       if (l) Object.assign(l.task, clone(patch));
@@ -466,7 +542,8 @@ export function fakeRemote(opts = {}) {
   let nextId = 1;
   let clock = opts.clock ?? 1_700_000_000;
   let requests = 0;
-  /** @typedef {{ id: number, projectId: number, updated: number, task: Task, markerGuid: string | null, reserved: ReservedKind[], rawDue: string | null, rawStart: string | null }} Row */
+  /** @typedef {{ id: number, projectId: number, updated: number, task: Task, markerGuid: string | null, reserved: ReservedKind[], rawDue: string | null, rawStart: string | null,
+   *   files?: Array<{ id: number, name: string, mime: string, size: number, data: ArrayBuffer }> }} Row */
   /** @type {Map<number, Row>} */ const rows = new Map();
 
   /** @param {Row} r */ const bump = (r) => { r.updated = clock; clock += tick; };
@@ -475,8 +552,36 @@ export function fakeRemote(opts = {}) {
   const view = (r) => ({
     id: r.id, projectId: r.projectId, updated: iso(r.updated), task: /** @type {Task} */ ({ ...clone(r.task), labels: r.task.labels.filter((x) => HASHTAG.test(x)) }), // as toRemote reads them
     markerGuid: r.markerGuid, reserved: [...r.reserved],
+    attachments: (r.files ?? []).map(({ data, ...a }) => a), // every task row carries them
   });
+  let nextFile = 1;
   const api = /** @satisfies {TaskRemote} */ ({
+    async download(id, fileId) {
+      await hooks.enter("download", false);
+      requests++;
+      const f = rows.get(id)?.files?.find((x) => x.id === fileId);
+      if (!f) throw remoteError("missing");
+      return f.data.slice(0);
+    },
+    async attach(id, f) {
+      const mode = await hooks.enter("attach", true);
+      requests++;
+      const r = rows.get(id);
+      if (!r) throw remoteError("missing");
+      const file = { id: nextFile++, name: f.name, mime: f.mime, size: f.data.byteLength, data: f.data.slice(0) };
+      (r.files ??= []).push(file);
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+      return file.id;
+    },
+    async detach(id, fileId) {
+      const mode = await hooks.enter("detach", true);
+      requests++;
+      const r = rows.get(id);
+      if (r) r.files = r.files?.filter((x) => x.id !== fileId);
+      hooks.wrote();
+      if (mode === "lost") throw hooks.lostError();
+    },
     async check() {
       await hooks.enter("check", false);
       requests += 2;
@@ -643,6 +748,19 @@ export function fakeRemote(opts = {}) {
       bump(r);
     },
     /** @param {number} id */ deleteTask(id) { rows.delete(id); },
+    /** The user attaches a file in Vikunja. Whether that moves `updated` is unverified: here it does not. @param {number} id @param {string} name @param {string} text @param {{ size?: number }} [o] */
+    addAttachment(id, name, text, o = {}) {
+      const r = /** @type {Row} */ (rows.get(id));
+      const data = new TextEncoder().encode(text).buffer;
+      const file = { id: nextFile++, name, mime: "text/plain", size: o.size ?? data.byteLength, data };
+      (r.files ??= []).push(file);
+      return file.id;
+    },
+    /** @param {number} id @param {number} fileId */ removeAttachment(id, fileId) {
+      const r = rows.get(id);
+      if (r) r.files = r.files?.filter((x) => x.id !== fileId);
+    },
+    /** The task's attachments as [id, name]. @param {number} id */ attachments: (id) => (rows.get(id)?.files ?? []).map((f) => [f.id, f.name]),
     /** @param {number} id @param {number} projectId */ moveTask(id, projectId) {
       const r = rows.get(id);
       if (r) { r.projectId = projectId; bump(r); }

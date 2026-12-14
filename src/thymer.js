@@ -49,6 +49,10 @@ const NAMED_KEY = `${META_KEY}.named`;
 const FROM_KEY = `${META_KEY}.from`;
 /** The field stamp on a main task's line: the record and what its fields held after the last write. */
 const FIELDS_KEY = `${META_KEY}.fields`;
+/** A file line's stamp: the Vikunja attachment it holds. */
+const ATTACHMENT_KEY = `${META_KEY}.attachment`;
+/** A task line's known attachments ({ vid, ids }), the store's own: no link write rebuilds it. */
+const KNOWN_KEY = `${META_KEY}.attachments`;
 /** The guid of the old log line a rewritten entry was written from (thymer-todo-9z8). */
 const WAS_KEY = `${META_KEY}.was`;
 /** The config custom field that marks a collection as the plugin's data. */
@@ -265,6 +269,21 @@ function taskEntries(lines) {
   const kids = groupBy(lines, (l) => l.parent_guid);
   const task = (/** @type {PluginLineItem} */ l) => l.type === "task" || (kids.get(l.guid) ?? []).some(task);
   return lines.filter((l) => entryOf(l) && task(l));
+}
+
+// ---------------------------------------------------------------- attachments
+
+/** A line's known attachments as stored. @param {PluginLineItem} line @returns {{ known?: { vid: number, ids: number[] } }} */
+function knownOn(line) {
+  const k = json(line.props?.[KNOWN_KEY]);
+  return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger) } } : {};
+}
+
+/** A "file" line as the engine judges it; without a blob it keeps its stamp, so it is never read as deleted. @param {PluginLineItem} line */
+async function fileOf(line) {
+  const blob = await line.getBlob().catch(() => null);
+  const id = json(line.props?.[ATTACHMENT_KEY]);
+  return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id: Number.isInteger(id) ? id : null };
 }
 
 // ---------------------------------------------------------------- writing segments
@@ -877,13 +896,15 @@ export function createTaskStore(sdk) {
         const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
         const kids = groupBy(s.lines, (l) => l.parent_guid);
         const main = mainOf(s.lines);
+        const filesOf = groupBy(s.lines.filter((l) => l.type === "file"), (l) => taskAncestor(l, byGuid));
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
+          const files = await Promise.all((filesOf.get(l.guid) ?? []).map(fileOf));
           const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
           const meta = readMeta(l.props?.[META_KEY]);
           let titled = untitled(task, meta, l.props?.[META_KEY]);
           if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
-          if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
+          if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]), ...(files.length ? { files } : {}), ...knownOn(l) });
         }
       }
       return out;
@@ -1101,14 +1122,15 @@ export function createTaskStore(sdk) {
       const title = titleOf(line);
       const above = parentOf(line);
       const up = above ? await fresh("remove", above) : rec;
-      // Everything but a leaf note line moves up one level; the note lines go with the task.
+      // Everything but a leaf note or file line moves up one level; those go with the task.
+      const own = (/** @type {PluginLineItem} */ k) => isNote(k, parents) || (k.type === "file" && !parents.has(k.guid));
       /** @type {PluginLineItem | null} */ let after = line;
       for (const k of kids) {
-        if (isNote(k, parents)) continue;
+        if (own(k)) continue;
         after = await k.move(up, after);
         ok("remove", [after]);
       }
-      ok("remove", await Promise.all(kids.filter((k) => isNote(k, parents)).map((k) => k.delete())));
+      ok("remove", await Promise.all(kids.filter(own).map((k) => k.delete())));
       // Last look: delete() is refused for a line with children, and must never be tried.
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
       const wasMain = mainOf(lines)?.guid === guid;
@@ -1206,7 +1228,11 @@ export function createTaskStore(sdk) {
       await stamp(FORGETTING);
       for (const s of all.filter(inScope)) {
         // A restore mark stays: it names a tombstone row, not a Vikunja task, and without it a retry makes a second line (bj6.250).
-        for (const l of s.lines) if (l.props?.[META_KEY] !== undefined && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
+        for (const l of s.lines) {
+          // the other server's attachment IDs name nothing here
+          for (const key of [ATTACHMENT_KEY, KNOWN_KEY]) if (l.props?.[key] !== undefined) ok("forgetLinks", [await l.setMetaProperty(key, null)]);
+          if (l.props?.[META_KEY] !== undefined && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
+        }
       }
       for (const s of claims(all, pair, "tombstones")) {
         for (const l of s.lines) {
@@ -1352,6 +1378,65 @@ export function createTaskStore(sdk) {
         await mirror(s.rec);
       }
       members.clear();
+    },
+
+    async readFile(guid) {
+      const blob = await (await fresh("readFile", guid)).getBlob();
+      const bytes = blob ? await blob.download() : null;
+      return blob && bytes ? { name: blob.fileName, mime: blob.contentType, data: bytes } : null;
+    },
+
+    async addFile(pair, taskGuid, file) {
+      // the upload first: no line stands without its file
+      const blob = await data.uploadBlob(new File([file.data], file.name, { type: file.mime }));
+      if (!blob) throw storeError("addFile", `"${file.name}" was not uploaded`);
+      const task = await lineOf(data, taskGuid);
+      if (!task || task.getTaskStatus() === null) return "stale";
+      const rec = task.getRecord();
+      if (await outside(pair, rec.guid)) return "stale";
+      const lines = await rec.getLineItems(false);
+      const parents = parentSet(lines);
+      const kids = lines.filter((l) => l.parent_guid === taskGuid);
+      const sub = kids.findIndex((l) => l.getTaskStatus() !== null);
+      // with the notes and files before the subtasks (bj6.316)
+      const after = kids.slice(0, sub < 0 ? kids.length : sub).filter((l) => l.type === "file" || isNote(l, parents)).at(-1) ?? null;
+      tails.clear();
+      const line = await createLine(rec, task, after, "file", [], null);
+      ok("addFile", [line]);
+      const made = /** @type {PluginLineItem} */ (line);
+      try {
+        // the stamp last: a stamped line with no file would read as a file that was here
+        ok("addFile", [await made.setBlob(blob)]);
+        ok("addFile", [await made.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(file.id))]);
+      } catch (e) {
+        await made.delete();
+        throw e;
+      }
+      return "done";
+    },
+
+    async stampFile(pair, guid, id) {
+      const line = await lineOf(data, guid);
+      if (!line || line.type !== "file" || (await outside(pair, line.getRecord().guid))) return "stale";
+      ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify(id))]);
+      return "done";
+    },
+
+    async removeFile(pair, guid, id) {
+      const line = await lineOf(data, guid);
+      if (!line) return "done";
+      const rec = line.getRecord();
+      if (line.type !== "file" || json(line.props?.[ATTACHMENT_KEY]) !== id || (await outside(pair, rec.guid))) return "stale";
+      // delete() is refused for a line with children, and must never be tried
+      if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
+      tails.clear();
+      ok("removeFile", [await line.delete()]);
+      return "done";
+    },
+
+    async setKnown(taskGuid, known) {
+      const line = await lineOf(data, taskGuid);
+      if (line) ok("setKnown", [await line.setMetaProperty(KNOWN_KEY, JSON.stringify(known))]);
     },
 
     async clearRebuild(pair) {

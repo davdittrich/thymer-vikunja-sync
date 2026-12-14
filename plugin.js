@@ -21,7 +21,7 @@ import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
  * @typedef {import("./src/schedule.js").RunKind} RunKind
  * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
  * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
- * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles">> & { audit?: true }} RunReport
+ * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles" | "warnings">> & { audit?: true }} RunReport
  * @typedef {{ baseUrl: string, token: string }} Auth
  * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean }} PairState
  */
@@ -301,6 +301,7 @@ export class Plugin extends AppPlugin {
       }
       if (report) {
         this.setStatus(describeReport(report));
+        for (const w of report.warnings ?? []) this.show(w); // the engine tells each once per load
         // A 401 of a token that is replaced by now halts nothing; the run starts again with the new one (bj6.285).
         const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");
         const d = this.dispatch(pair, stale ? { type: "token" } : { type: "finished", report });

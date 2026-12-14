@@ -64,13 +64,18 @@ your collection.
 
 ## Table and board views
 
-Activate pair adds to the collection the fields "Vikunja status", "Vikunja
-due", "Vikunja start", "Vikunja labels", "Vikunja priority" and "Vikunja
-assignees". It also adds the views "Table" and "Board", with the board grouped by status. After an
-upgrade, a load does the same for a collection that has none of these fields.
-A collection that has the older fields gets the newer two, once, also in those
-two views. Your own fields and views stay as they are. A view or field of the
-plugin that you delete stays deleted at the next load.
+Activate pair adds these fields to the collection:
+
+* "Vikunja status";
+* "Vikunja due" and "Vikunja start";
+* "Vikunja labels";
+* "Vikunja priority" and "Vikunja assignees".
+
+It also adds the views "Table" and "Board", with the board grouped by status.
+After an upgrade, a load does the same for a collection that has none of these
+fields. A collection that has the older fields gets the newer two, once, also
+in those two views. Your own fields and views stay as they are. A view or field
+of the plugin that you delete stays deleted at the next load.
 
 One more field, "Vikunja line", stands in no view: it records which task the
 other fields show. Leave it alone.
@@ -156,6 +161,10 @@ parent-child writes with status 401.
 | `labels` | read all, create |
 | `tasks_labels` | update bulk |
 | `tasks_relations` | create, delete |
+| `tasks_attachments` | read one, create, delete |
+
+Without the last group, tasks sync and attachments do not. The plugin says so
+once.
 
 Revoke the token when you stop using the plugin.
 
@@ -318,13 +327,14 @@ Both ways:
   parts shows as separate parts in Thymer. Vikunja keeps your characters until
   you change that text in Thymer;
 * subtasks (task lines under task lines);
+* attachments ([file lines](#attachments));
 * priority, in the field "Vikunja priority" ([views](#table-and-board-views)).
   An empty field changes nothing.
 
 From Vikunja to Thymer only:
 
 * assignees, in the text field "Vikunja assignees" of a note's first top-level
-  task. The field shows each name, or the user name where there is no name.
+  task. The field shows each name, or the username where there is no name.
   The plugin does not send an edit in this field, and overwrites it when it
   next writes that task.
 
@@ -334,9 +344,32 @@ Not synced:
   favorite. They stay in Vikunja. Every update keeps them.
 * Labels that are not valid hashtags. They stay in Vikunja. A Thymer hashtag
   with another character, such as `_`, stays on its line and is not sent.
-* Attachments and comments. The plugin does not touch them.
+* Comments. The plugin does not touch them.
 * Thymer task statuses other than done and canceled. They stay local.
 * Relations to tasks in projects that are not paired.
+
+## Attachments
+
+Each attachment of a Vikunja task is a file line under its task line. A file
+that you add under a task line goes to Vikunja on the next run. Put it directly
+under the task line: a note line with something below it is no longer part of
+the description.
+
+* Only file lines sync. An image that you paste as an image line does not.
+* A file over 20 MB does not sync, in either direction. The plugin says so
+  once.
+* If you delete a file line or an attachment, the pair's [deletion
+  mode](#deletions) applies. In **delete** mode the other side is removed too.
+  In **flag** mode the other side stays, and the plugin does not add the file
+  again.
+* A file line that you move or copy to another task is uploaded there.
+* A deleted task takes its file lines with it, as it takes its note lines.
+* The plugin reads a task's attachments only when the run reads the task. A
+  change to the attachments alone can wait for the next full run.
+* In **delete** mode, a device that has the task line and not yet its file
+  lines can remove attachments, and no test with two devices has checked how
+  likely that is.
+* File lines made by the plugin have not run in a live Thymer workspace yet.
 
 ## Reserved tags and labels
 

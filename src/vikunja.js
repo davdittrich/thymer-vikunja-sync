@@ -6,7 +6,7 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
+import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
@@ -17,7 +17,7 @@ import { HASHTAG, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, 
  * @typedef {{ class: "insecure", message: string, origin: string, fix: string }} InsecureError
  * @typedef {{ baseUrl: string, token: string, fetch: typeof fetch, origin?: string,
  *   sleep?: (ms: number) => Promise<void>, now?: () => number, random?: () => number,
- *   timeoutMs?: number, pace?: { at?: number, noComposite?: string } }} RemoteOptions
+ *   timeoutMs?: number, transferTimeoutMs?: number, pace?: { at?: number, noComposite?: string } }} RemoteOptions
  *   `origin` is the plugin's own origin, named in the CORS fix. `pace` holds the last request
  *   start and the address that rejected the composite list filter: remotes given the same object share both. The other optional fields are for
  *   tests: the clock, the sleep, the jitter source and the request timeout.
@@ -41,7 +41,7 @@ const COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
 const TOKEN_TAIL = /(?:^|<p>\s*|<br\s*\/?>\s*)\[thymer:([^\]\s[]+)\](?:\s*<br\s*\/?>)?(?:\s*<\/p>)?(?:\s*(?:<p>\s*<\/p>|<br\s*\/?>))*\s*$/;
 
 const FIX = {
-  auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete.",
+  auth: "The server rejected the token. Create a new API token in Vikunja (Settings, API tokens) with these permissions, and enter it again. projects: read all. tasks: read all, read one, create, update, delete. labels: read all, create. tasks_labels: update bulk. tasks_relations: create, delete. tasks_attachments: read one, create, delete.",
   rate: "The server asked the plugin to slow down. Wait a minute, then try again.",
   server: "The server answered with an error. Check the Vikunja server log, then try again.",
   missing: "A required endpoint was not found. Check that the address is the Vikunja root (the part before /api/v1) and that Vikunja is up to date.",
@@ -202,6 +202,8 @@ function toRemote(t) {
   if (token) html = html.slice(0, token.index);
   const parents = pairParents(t);
   return {
+    // a task row carries its attachments: one without the key says nothing about them
+    ...("attachments" in t ? { attachments: (t.attachments ?? []).map((/** @type {any} */ a) => ({ id: a.id, name: a.file?.name ?? "", mime: a.file?.mime ?? "", size: a.file?.size ?? 0 })) } : {}), // one with no file record is still there
     id: t.id,
     projectId: t.project_id,
     updated: String(t.updated),
@@ -219,7 +221,7 @@ function toRemote(t) {
  * @param {RemoteOptions} o
  * @returns {VikunjaRemote}
  */
-export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, pace = {} }) {
+export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", sleep = timer, now = Date.now, random = Math.random, timeoutMs = TIMEOUT_MS, transferTimeoutMs = TRANSFER_TIMEOUT_MS, pace = {} }) {
   const base = normalizeBaseUrl(baseUrl, origin);
   const api = `${base}/api/v1`;
   const baseOrigin = new URL(base).origin;
@@ -234,8 +236,8 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   const isNamed = (b) => hasId(b) && typeof b.title === "string";
   /** A nested list the adapter reads: absent, or all entries good. @param {unknown} v @param {(x: any) => boolean} ok */
   const absentOrAll = (v, ok) => v === undefined || v === null || (Array.isArray(v) && v.every(ok));
-  /** A task, project or label: an id and a title, and a task's labels and parents as sound. A parent needs only its id. @param {any} b */
-  const isRow = (b) => isNamed(b) && absentOrAll(b.labels, isNamed) && absentOrAll(b.related_tasks?.parenttask, hasId);
+  /** A task, project or label: an id and a title, and a task's labels, parents and attachments as sound. A parent and an attachment need only an id. @param {any} b */
+  const isRow = (b) => isNamed(b) && absentOrAll(b.labels, isNamed) && absentOrAll(b.related_tasks?.parenttask, hasId) && absentOrAll(b.attachments, hasId);
   /** A list answer: `null` is an empty list, anything else that is no array of rows is a server error. @param {{ body: any }} r @param {string} what @returns {any[]} */
   const arr = (r, what) => {
     if (r.body === null) return [];
@@ -255,11 +257,13 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   let hook = null;
 
   /**
-   * One attempt: waits for the pace, sends, and turns the answer into a body or a RemoteError.
-   * @param {string} method @param {string} path @param {{ query?: string[][], body?: unknown, auth?: boolean }} o
+   * One attempt: waits for the pace, sends, and turns the answer into a body or a RemoteError. `form` is a multipart
+   * body; `binary` answers the bytes; either moves a file and gets the longer timeout.
+   * @param {string} method @param {string} path @param {{ query?: string[][], body?: unknown, form?: FormData, binary?: boolean, auth?: boolean }} o
    * @returns {Promise<{ ok: true, body: any, headers: Headers } | { ok: false, err: RemoteError, wait?: number }>}
    */
-  async function once(method, path, { query, body, auth = true }) {
+  async function once(method, path, { query, body, form, binary = false, auth = true }) {
+    const limit = form || binary ? transferTimeoutMs : timeoutMs;
     // The slot is taken before the sleep, so remotes that share `pace` never take the same one.
     const at = Math.max(now(), (pace.at ?? -Infinity) + MIN_GAP_MS);
     pace.at = at;
@@ -270,18 +274,21 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     if (auth) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers["content-type"] = "application/json";
     let res;
-    let text;
+    let text = "";
+    /** @type {ArrayBuffer | null} */ let bytes = null;
     try {
       res = await doFetch(api + path + (query ? `?${new URLSearchParams(query)}` : ""), {
-        method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+        method, headers, body: form ?? (body === undefined ? undefined : JSON.stringify(body)), redirect: "error", signal: AbortSignal.timeout(limit),
       });
-      text = await res.text();
+      if (binary && res.ok) bytes = await res.arrayBuffer();
+      else text = await res.text();
     } catch (e) {
       if (e instanceof TypeError) return { ok: false, err: fail("network", undefined, `${what}: ${e.message}`) };
       const name = /** @type {any} */ (e)?.name;
-      return { ok: false, err: fail("server", undefined, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${timeoutMs} ms` : `${what}: request failed`) };
+      return { ok: false, err: fail("server", undefined, name === "TimeoutError" || name === "AbortError" ? `${what}: timeout after ${limit} ms` : `${what}: request failed`) };
     }
     if (res.redirected || (res.url && new URL(res.url).origin !== baseOrigin)) return { ok: false, err: fail("network", undefined, `${what}: the answer came from another origin`) };
+    if (bytes) return { ok: true, body: bytes, headers: res.headers };
     /** @type {any} */ let data = null;
     try {
       data = text ? JSON.parse(text) : null;
@@ -300,7 +307,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   /**
    * One request at a time, retried as the design says: rate and server errors up to
    * RETRY_MAX_MS.length times; `rateOnly` (creates) retries only rate errors.
-   * @param {string} method @param {string} path @param {{ query?: string[][], body?: unknown, auth?: boolean, rateOnly?: boolean }} [o]
+   * @param {string} method @param {string} path @param {{ query?: string[][], body?: unknown, form?: FormData, binary?: boolean, auth?: boolean, rateOnly?: boolean }} [o]
    */
   function request(method, path, o = {}) {
     const run = tail.then(async () => {
@@ -565,6 +572,22 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       }
       await request("DELETE", `/tasks/${id}`);
       return "done";
+    },
+
+    async download(taskId, fileId) {
+      return (await request("GET", `/tasks/${taskId}/attachments/${fileId}`, { binary: true })).body;
+    },
+
+    async attach(taskId, file) {
+      const form = new FormData();
+      form.append("files", new Blob([file.data], { type: file.mime || "application/octet-stream" }), file.name);
+      // as a create: retried only on a rate limit; a lost answer is claimed by name and size on the next run
+      const made = (await request("PUT", `/tasks/${taskId}/attachments`, { form, rateOnly: true })).body?.success?.[0];
+      return typeof made?.id === "number" ? made.id : null;
+    },
+
+    async detach(taskId, fileId) {
+      await request("DELETE", `/tasks/${taskId}/attachments/${fileId}`);
     },
 
     onRequest(fn) {

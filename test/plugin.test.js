@@ -74,6 +74,16 @@ const probe = () => async (/** @type {any} */ deps) => {
   }
 };
 
+describe("attachment warnings (thymer-todo-7r3)", () => {
+  test("each warning of a run is shown", async () => {
+    const a = pair("a");
+    const p = make([a]);
+    const before = toasts.length;
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [], warnings: ["too big: x"] }), false);
+    assert.deepEqual(toasts.slice(before).map((t) => t.message), ["too big: x"]);
+  });
+});
+
 describe("auth halt (bj6.23)", () => {
   test("one rejected token stops the queued run of the other pair", async () => {
     const [a, b] = [pair("a"), pair("b")];
