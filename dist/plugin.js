@@ -854,7 +854,8 @@ var plugins = (() => {
     counts.conflicts = open.length;
     rep.conflicts = open;
     const createTask = /* @__PURE__ */ __name(async (guid, t) => {
-      const { assignees, ...sent } = t;
+      const { assignees, ...rest } = t;
+      const sent = { ...rest, priority: rest.priority ?? 0 };
       const id = await remote.create(pair.projectId, sent, guid);
       link(guid, id);
       await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: sent });

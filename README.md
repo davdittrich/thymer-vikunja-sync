@@ -93,8 +93,6 @@ Known limits:
   the line wins.
 * A task line cannot state a priority. Only the field of a note's first
   top-level task sets it. Every other task keeps Vikunja's priority.
-* If you set a priority on a task that the plugin has just sent to Vikunja,
-  and no later run has read it back, the two values can show as a conflict.
 * A new title typed in a table cell renames the note and does not sync.
 * A card that you add with "+ New" has no task line and does not sync.
 * These views have not run in a live Thymer workspace yet.

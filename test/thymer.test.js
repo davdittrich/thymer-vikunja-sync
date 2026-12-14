@@ -3123,6 +3123,19 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.equal(w.t.values(w.target).vs_priority, "3");
   });
 
+  it("thymer-todo-hnh: a priority set after the first sync of a task made without one reaches Vikunja, no conflict", async () => {
+    const w = await world();
+    const e = engine(w);
+    const g = w.t.addLine(w.target, { segments: [tx("New")] });
+    await e.go();
+    const id = JSON.parse(w.t.raw(g).props[META]).vikunjaId;
+    const row = /** @type {any} */ (e.remote.row(id));
+    row.task.priority ??= 0; // Vikunja's own value for a task made without one
+    w.t.setValue(w.target, "vs_priority", "3");
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.errors, r.counts.conflicts, row.task.priority], [undefined, [], 0, 3]);
+  });
+
   it("priority: the promoted child never takes the removed main task's", async () => {
     const s = await synced([{ title: "A", priority: 4 }]);
     const [a] = s.at;

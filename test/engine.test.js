@@ -131,7 +131,8 @@ function assertMirrored(w) {
     const r = w.remote.row(l.meta.vikunjaId);
     if (!r) throw new Error(`remote ${l.meta.vikunjaId} of ${l.guid}`);
     const par = l.parentGuid ? (w.store.line(l.parentGuid)?.meta?.vikunjaId ?? null) : null;
-    deep({ ...l.task, parent: par }, r.task);
+    const priority = l.task.priority ?? l.meta.base.priority; // no line states one: it is the link's, as the adapter reads it
+    deep({ ...l.task, parent: par, ...(priority === undefined ? {} : { priority }) }, r.task);
     eq(r.markerGuid, l.guid);
   }
 }
@@ -1311,7 +1312,8 @@ describe("engine", () => {
       eq(w.remote.tasks(1).length, 1, `${c.name}: one Vikunja task`);
       eq(w.store.entries(w.pair, "tombstone").length, 0, c.name);
       const [line] = w.store.tasks(w.pair);
-      deep({ ...line?.task, parent: null }, task({ title: "S", done: true, description: "d1\nd2" }), c.name);
+      const { priority, ...got } = /** @type {Task} */ (line?.task); // a lost create answer leaves Vikunja's priority on the line
+      deep([{ ...got, parent: null }, priority ?? 0], [task({ title: "S", done: true, description: "d1\nd2" }), 0], c.name);
       assertMirrored(w);
       await settle(w);
     }
@@ -1394,7 +1396,7 @@ describe("engine", () => {
     await run(w);
     eq(w.store.tasks(w.pair).length, 1);
     eq(w.remote.tasks(1).length, 1);
-    deep({ ...rt(w, /** @type {number} */ (w.remote.tasks(1)[0]?.id)), parent: null }, task({ title: "S2", description: "d" }));
+    deep({ ...rt(w, /** @type {number} */ (w.remote.tasks(1)[0]?.id)), parent: null }, task({ title: "S2", description: "d", priority: 0 })); // thymer-todo-hnh
     eq(w.store.entries(w.pair, "tombstone").length, 0);
     assertMirrored(w);
     await settle(w);

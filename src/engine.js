@@ -1056,7 +1056,10 @@ async function run(pair, deps, opts, rep) {
   // The two create shapes (bj6.172). A new Vikunja task for a line carries the line's marker from the start.
   /** @param {string} guid @param {Task} t */
   const createTask = async (guid, t) => {
-    const { assignees, ...sent } = t; // never sent: the new task has none, so its base states none yet
+    const { assignees, ...rest } = t; // never sent: the new task has none, so its base states none yet
+    // The priority always goes: Vikunja gives a task made without one its 0, and a base that does not state it reads a
+    // later edit against that 0 as a conflict (thymer-todo-hnh).
+    const sent = { ...rest, priority: rest.priority ?? 0 };
     const id = await remote.create(pair.projectId, sent, guid);
     link(guid, id);
     await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: sent });

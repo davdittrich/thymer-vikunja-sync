@@ -707,6 +707,9 @@ labels}`: what the fields held, read back, after the last write.
     value, and `mirrorNow` does not write the field then. A field without a
     stamp counts as the line's value while `vs_line` is empty or names it.
     `update` writes the field when the engine changes the priority.
+*   A task the plugin creates in Vikunja always gets a priority, 0 where the
+    line has none. Vikunja gives such a task 0, and a base without it would
+    read a later edit as a conflict.
 
 ### Dates on a line
 
