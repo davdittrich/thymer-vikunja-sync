@@ -349,9 +349,9 @@ Not synced:
 ## Attachments
 
 Each attachment of a Vikunja task is a file line under its task line. A file
-that you add under a task line goes to Vikunja on the next run. Put it directly
-under the task line: a note line with something below it is no longer part of
-the description.
+that you add under a task line goes to Vikunja on the next run. A file may also
+sit under one of the task's note lines; the note stays part of the description.
+Any other line below a note takes the note out of the description.
 
 * Only file lines sync. An image that you paste as an image line does not.
 * A file over 20 MB does not sync, in either direction. The plugin says so
