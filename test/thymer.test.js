@@ -1886,6 +1886,22 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal(calls, 0);
   });
 
+  it("thymer-todo-6ur: a crash before the emptied old record is trashed is repaired on the next load", async () => {
+    for (const mine of [false, true]) {
+      const { w, claim } = await old(mine);
+      w.t.inject("trash", new Error("crash"));
+      const crashed = await w.store.migrate(w.pair).then(() => false, () => true);
+      assert.equal(crashed, !mine);
+      w.t.inject("trash", undefined);
+      await createTaskStore(/** @type {any} */ (w.t.sdk)).migrate(w.pair);
+      assert.equal(w.t.name(w.target), mine ? "Vikunja: P" : undefined);
+      assert.equal(w.t.raw(claim).props[`${META}.from`], undefined);
+      w.t.reset();
+      await w.store.migrate(w.pair);
+      assert.deepEqual(w.t.calls, []);
+    }
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

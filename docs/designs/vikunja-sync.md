@@ -657,7 +657,9 @@ hold tasks. A role claim names its pair (`collectionGuid`). A claim that an
 older build wrote has no such field and counts only in the pair's records.
 
 `migrate` moves an older build's state claim line into a fresh page of the data
-collection. The two log records move there whole.
+collection. The two log records move there whole. The claim line names the
+record it left (`from`) until that record is trashed or kept, so a load after a
+crash finishes the step.
 
 ### First run
 

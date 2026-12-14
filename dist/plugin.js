@@ -1285,6 +1285,7 @@ var plugins = (() => {
   var CHOICE_KEY = `${META_KEY}.choice`;
   var PICK_KEY = `${META_KEY}.pick`;
   var NAMED_KEY = `${META_KEY}.named`;
+  var FROM_KEY = `${META_KEY}.from`;
   var DATA_KEY = "vikunjaSyncData";
   var ROLES = (
     /** @type {const} */
@@ -2015,9 +2016,21 @@ ${logRole(kind)}`;
           logTails.clear();
           const col = await collection(pair);
           let all = await scanPair(pair);
-          if (!ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
+          const left = /* @__PURE__ */ __name((from) => claims(from, pair, "target").map((s) => (
+            /** @type {Claim} */
+            s.claim.line
+          )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
+          if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
           await hold();
           all = await scanPair(pair);
+          const leave = /* @__PURE__ */ __name(async (line, rec) => {
+            if (rec) await trashIfEmpty(rec);
+            ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
+          }, "leave");
+          for (const line of left(all)) {
+            const from = json(line.props?.[FROM_KEY]);
+            await leave(line, typeof from === "string" && await inCollection(pair, from, true) ? data.getRecord(from) : null);
+          }
           for (const role of ROLES) {
             for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
               const claim = (
@@ -2037,8 +2050,9 @@ ${logRole(kind)}`;
               const home = await dataCollection(data, "migrate");
               ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
               if (role === "target") {
+                ok("migrate", [await claim.line.setMetaProperty(FROM_KEY, JSON.stringify(s.rec.guid))]);
                 await moveOut(claim.line, home, "Vikunja sync: state");
-                await trashIfEmpty(s.rec);
+                await leave(claim.line, s.rec);
               } else ok("migrate", [await s.rec.moveToCollection(home)]);
             }
           }

@@ -45,6 +45,8 @@ const CHOICE_KEY = `${META_KEY}.choice`;
 const PICK_KEY = `${META_KEY}.pick`;
 /** The title a note was named after, on its task line, for the time the base holds none (thymer-todo-548). */
 const NAMED_KEY = `${META_KEY}.named`;
+/** The record an older build's claim line was moved out of, until that record is trashed or kept (thymer-todo-6ur). */
+const FROM_KEY = `${META_KEY}.from`;
 /** The config custom field that marks a collection as the plugin's data. */
 const DATA_KEY = "vikunjaSyncData";
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -845,10 +847,21 @@ export function createTaskStore(sdk) {
       logTails.clear();
       const col = await collection(pair);
       let all = await scanPair(pair);
+      // A claim line names the record it left until that one is dealt with, so a crash between the two is repaired.
+      const left = (/** @type {Scanned[]} */ from) => claims(from, pair, "target").map((s) => /** @type {Claim} */ (s.claim).line).filter((l) => l.props?.[FROM_KEY] !== undefined);
       // Nothing an older build left: no hold, so a load writes no lease.
-      if (!ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
+      if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
+      /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
+      const leave = async (line, rec) => {
+        if (rec) await trashIfEmpty(rec); // the user's own lines keep it
+        ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
+      };
+      for (const line of left(all)) {
+        const from = json(line.props?.[FROM_KEY]);
+        await leave(line, typeof from === "string" && (await inCollection(pair, from, true)) ? data.getRecord(from) : null);
+      }
       for (const role of ROLES) {
         for (const s of claims(all, pair, role).filter((x) => x.inPair)) {
           const claim = /** @type {Claim} */ (s.claim);
@@ -866,8 +879,9 @@ export function createTaskStore(sdk) {
           // the claim names its collection before it leaves it
           ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
           if (role === "target") {
+            ok("migrate", [await claim.line.setMetaProperty(FROM_KEY, JSON.stringify(s.rec.guid))]);
             await moveOut(claim.line, home, "Vikunja sync: state");
-            await trashIfEmpty(s.rec); // the user's own lines keep it
+            await leave(claim.line, s.rec);
           } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
       }
