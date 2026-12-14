@@ -2099,3 +2099,22 @@ describe("interval defaults (thymer-todo-a4x)", () => {
     assert.deepEqual(p.cfg, DEFAULTS);
   });
 });
+
+describe("the project picker and a rejected token (thymer-todo-vep)", () => {
+  test("vep: the project picker sends nothing while the token is rejected", async () => {
+    const p = make([pair("a")]);
+    p.haltAuth();
+    assert.deepEqual(await p.loadProjects(), []);
+    assert.equal(requests.length, 0);
+  });
+
+  test("vep: with no pair a rejected token is sent once, and again after a token event", async () => {
+    const p = make([]);
+    await p.loadProjects();
+    await p.loadProjects();
+    assert.equal(requests.length, 1);
+    p.all({ type: "token" });
+    await p.loadProjects();
+    assert.equal(requests.length, 2);
+  });
+});

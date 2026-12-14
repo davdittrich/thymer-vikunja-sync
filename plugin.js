@@ -172,6 +172,7 @@ export class Plugin extends AppPlugin {
   /** @type {PluginStatusBarItem | null} */ bar = null;
   /** Set by onUnload: runs queued on the chain must not start in the old instance. */ unloaded = false;
   /** Set when the first connection check ends: automatic runs wait for it, so a rejected token is sent once (bj6.212). */ checked = false;
+  /** The token the server rejected last; the project picker does not send it again, also with no pair to halt (thymer-todo-vep). @type {string | undefined} */ rejected;
   /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number, noComposite?: string }} */ pace = {};
   /** The lease confirmation wait of the server question; undefined: the engine's timer. @type {((ms: number) => Promise<void>) | undefined} */ sleep;
   /** The settings actions that run, each with every button drawn for it: a redraw draws them disabled (bj6.332). @type {Map<string, HTMLButtonElement[]>} */ busy = new Map();
@@ -235,6 +236,7 @@ export class Plugin extends AppPlugin {
 
   /** @param {ScheduleEvent} ev */
   all(ev) {
+    if (ev.type === "token") this.rejected = undefined;
     for (const pair of this.cfg.pairs) {
       const d = this.dispatch(pair, ev);
       if (d.run && this.checked) this.autoRun(pair, d.run); // before the check, the load event after it runs a full
@@ -265,6 +267,7 @@ export class Plugin extends AppPlugin {
 
   /** One token serves every pair: halt them all, so runs already queued on the chain also stop. */
   haltAuth() {
+    this.rejected = readAuth()?.token;
     for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
     this.setStatus("Token rejected: syncing stops until the token changes");
   }
@@ -644,7 +647,7 @@ export class Plugin extends AppPlugin {
   async loadProjects() {
     if (this.unloaded) return [];
     const made = this.makeRemote();
-    if ("error" in made) return [];
+    if ("error" in made || made.auth.token === this.rejected) return [];
     try {
       return await made.remote.projects();
     } catch (e) {

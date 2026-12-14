@@ -3616,6 +3616,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     unloaded = false;
     /** Set when the first connection check ends: automatic runs wait for it, so a rejected token is sent once (bj6.212). */
     checked = false;
+    /** The token the server rejected last; the project picker does not send it again, also with no pair to halt (thymer-todo-vep). @type {string | undefined} */
+    rejected;
     /** One request pace for every remote of this instance (bj6.213). @type {{ at?: number, noComposite?: string }} */
     pace = {};
     /** The lease confirmation wait of the server question; undefined: the engine's timer. @type {((ms: number) => Promise<void>) | undefined} */
@@ -3673,6 +3675,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     }
     /** @param {ScheduleEvent} ev */
     all(ev) {
+      if (ev.type === "token") this.rejected = void 0;
       for (const pair of this.cfg.pairs) {
         const d = this.dispatch(pair, ev);
         if (d.run && this.checked) this.autoRun(pair, d.run);
@@ -3699,6 +3702,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     }
     /** One token serves every pair: halt them all, so runs already queued on the chain also stop. */
     haltAuth() {
+      this.rejected = readAuth()?.token;
       for (const q of this.cfg.pairs) this.pairState(q.id).authHalt = true;
       this.setStatus("Token rejected: syncing stops until the token changes");
     }
@@ -4089,7 +4093,7 @@ ${planLines(plan)}`, "Confirm")) return;
     async loadProjects() {
       if (this.unloaded) return [];
       const made = this.makeRemote();
-      if ("error" in made) return [];
+      if ("error" in made || made.auth.token === this.rejected) return [];
       try {
         return await made.remote.projects();
       } catch (e) {
