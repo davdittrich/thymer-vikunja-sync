@@ -1538,6 +1538,7 @@ var plugins = (() => {
     views: VIEWS_ADDED.filter((v) => !conf.views?.some((x) => x.id === v.id))
   }), "lacking");
   var asFields = /* @__PURE__ */ __name((t) => ({ status: t.done ? "done" : "open", due: t.due, start: t.start, labels: t.labels }), "asFields");
+  var userStatus = /* @__PURE__ */ __name((status) => typeof status === "string" && status !== "open" && status !== "done", "userStatus");
   function readFields(rec, DT) {
     const props = new Map(rec.getAllProperties().map((p) => [p.guid, p]));
     const out = {};
@@ -1579,7 +1580,8 @@ var plugins = (() => {
       /** @type {Record<string, any>} */
       asFields(task)
     );
-    const { status, ...won } = Object.fromEntries(FIELD_KEYS.filter((k) => k in fields && k in mark && !same(fields[k], mark[k]) && same(line[k], mark[k])).map((k) => [k, fields[k]]));
+    const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+    const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
     return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" } };
   }
   __name(combine, "combine");
@@ -1762,7 +1764,7 @@ var plugins = (() => {
       );
       let whole = true;
       for (const k of FIELD_KEYS) {
-        if (!(k in fields) || same(fields[k], to[k])) continue;
+        if (!(k in fields) || same(fields[k], to[k]) || k === "status" && userStatus(fields[k]) && to[k] === "open") continue;
         try {
           writeField(rec, k, to[k], sdk.DateTime);
         } catch {
@@ -1784,7 +1786,8 @@ var plugins = (() => {
       ));
       if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
       ok("setMeta", await Promise.all(jobs));
-      const mine = JSON.stringify({ rec: rec.guid, ...readFields(rec, sdk.DateTime) });
+      const held = readFields(rec, sdk.DateTime);
+      const mine = JSON.stringify({ rec: rec.guid, ...held, ...userStatus(held.status) ? { status: "open" } : {} });
       if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
       for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
     }

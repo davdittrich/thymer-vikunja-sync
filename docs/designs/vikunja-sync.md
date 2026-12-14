@@ -638,7 +638,9 @@ labels}`: what the fields held, read back, after the last write.
 
 *   `list` and `update` read a main task the same way: a field that differs from
     a stamp of this record wins while the line still equals that stamp. Else the
-    line wins. Without a stamp for the record, fields are ignored.
+    line wins. Without a stamp for the record, fields are ignored. A status choice
+    of the user's own is no edit, stands in the stamp as open and is kept while
+    the line is open.
 *   `setMeta` mirrors: it gives line and fields that one value and writes the
     stamp. `create` and `update` write no fields. When line and field were both
     edited, the line's value goes to the field too.

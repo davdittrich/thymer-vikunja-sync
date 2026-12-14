@@ -74,6 +74,9 @@ The fields show the first top-level task of each note. An edit in a field, for
 example a card that you drag to Done, goes to the task line and to Vikunja on
 the next run. Subtasks and other tasks in a note have no fields.
 
+You can add your own status choices, for example "Doing". Such a card stays
+where you put it while the task is open, and nothing syncs for it.
+
 Known limits:
 
 * If you change a value on the task line and in the field between two runs,

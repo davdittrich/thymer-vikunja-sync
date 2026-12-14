@@ -2230,6 +2230,27 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
+  it("thymer-todo-b38: a status of the user's own stays while the line is open, and a later drag to Done still syncs", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    s.w.t.conf("C1").fields[0].choices.push({ id: "doing", label: "Doing", active: true });
+    s.w.t.setValue(a.rec, "vs_status", "doing");
+    await s.run();
+    s.w.t.raw(a.guid).segments = [tx("A2")];
+    await s.run();
+    assert.deepEqual([s.w.t.values(a.rec).vs_status, s.w.t.raw(a.guid).status, s.remote(a.id).done], ["doing", "none", false]);
+    await s.quiet();
+    s.w.t.setValue(a.rec, "vs_status", "done");
+    await s.run();
+    assert.deepEqual([s.w.t.raw(a.guid).status, s.remote(a.id).done], ["done", true]);
+    s.w.t.setValue(a.rec, "vs_status", "doing");
+    await s.run();
+    assert.equal(s.remote(a.id).done, true, "no edit: the line is done");
+    s.w.t.raw(a.guid).segments = [tx("A3")];
+    await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_status, "done", "a done line overwrites it");
+  });
+
   it("a ticked line moves the card; a table edit of due and labels syncs to the line and Vikunja", async () => {
     const s = await synced([{ title: "A", due: "2026-03-05" }]);
     const [a] = s.at;
