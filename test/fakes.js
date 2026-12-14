@@ -317,11 +317,12 @@ export function fakeStore() {
       if (mode === "lost") throw hooks.lostError();
       return "done";
     },
-    async remove(guid, pair) {
+    async remove(guid, pair, expect) {
       const mode = await hooks.enter("remove", true);
       const l = lines.get(guid);
       if (!l) throw storeError("remove", `no line ${guid}`);
       if (pair && !inScope(l, pair)) return "stale"; // moved out of the pair's scope: not its to delete (bj6.241)
+      if (expect && !sameTask(seen(l), expect, false)) return "stale"; // edited since the listing (thymer-todo-n19)
       for (const c of lines.values()) if (c.parentGuid === guid) c.parentGuid = l.parentGuid;
       lines.delete(guid);
       hooks.wrote();
@@ -718,13 +719,14 @@ export function fakeRemote(opts = {}) {
       if (mode === "lost") throw hooks.lostError();
       return "done";
     },
-    async remove(id, projectId) {
+    async remove(id, projectId, expect) {
       const mode = await hooks.enter("remove", true);
       requests++;
       const r = rows.get(id);
       if (!r && projectId !== undefined) return "done"; // gone already, as the adapter answers (bj6.256)
       if (!r) throw remoteError("missing");
       if (projectId !== undefined && r.projectId !== projectId) return "stale"; // another project's task: not the pair's to delete (bj6.239)
+      if (expect && !sameTask(comparable(view(r).task, expect), expect, true)) return "stale"; // edited since the listing (thymer-todo-n19)
       rows.delete(id);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();

@@ -823,6 +823,37 @@ export function createTaskStore(sdk) {
     if (!line) throw storeError(op, `no line ${guid}`);
     return line;
   }
+  /**
+   * The task line as it is now, for `update` and `remove` to compare with their expect (thymer-todo-n19). One fresh read
+   * of the line's own tree, not of its record (bj6.100), then the line itself again: not the snapshot fetched before
+   * these awaits (bj6.199). A line getLineItem misses (bj6.16) reads its record and takes the line from that read. Only
+   * a line with a stamp for this record, one a priority concerns, or one `fields` asks for, is read with its fields: is
+   * it still the record's main task? null: the line is gone, no longer a task, or in another record.
+   * @param {string} guid @param {PluginLineItem | null} hit what getLineItem gave @param {PluginLineItem} first the line
+   * @param {PluginRecord} rec its record @param {boolean} fields
+   */
+  async function lineNow(guid, hit, first, rec, fields) {
+    const main = (!!markOf(first, rec) || fields || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && mainOf(await rec.getLineItems(false))?.guid === guid;
+    /** @type {string | null} */ let up;
+    /** @type {PluginLineItem[]} */ let below;
+    /** @type {PluginLineItem | null | undefined} */ let line;
+    if (hit) {
+      const tree = await hit.getTreeContext();
+      up = tree.ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null;
+      below = tree.descendants;
+      line = await data.getLineItem(guid);
+    } else {
+      below = await rec.getLineItems(false);
+      line = below.find((l) => l.guid === guid);
+      up = line ? taskAncestor(line, new Map(below.map((l) => [l.guid, l]))) : null;
+    }
+    if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return null;
+    const parents = parentSet(below);
+    const notes = below.filter((l) => l.parent_guid === guid && isNote(l, parents));
+    const { task: read } = readLine(sdk, line, notes);
+    const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
+    return { main, up, below, line, notes, read, now: main ? combined(titled, line, rec, sdk.DateTime) : titled };
+  }
   /** @param {PluginLineItem[]} lines @param {string | null} parent @param {string} [except] */
   const lastChild = (lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null;
 
@@ -1031,36 +1062,12 @@ export function createTaskStore(sdk) {
         if (np && pair && !(await inCollection(pair, home.guid))) return "stale";
         dest = { np: np ?? rec, room };
       }
-      // Only a line with a stamp for this record, or one a priority concerns, is read with its fields: is it still the record's main task?
-      const main = (!!markOf(first, rec) || changed.priority !== undefined || changed.assignees !== undefined || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && mainOf(await rec.getLineItems(false))?.guid === guid;
-      // One fresh read of the line's own tree, not of its record (bj6.100), then the line itself again: the compare sees
-      // the line as it is now, not the snapshot fetched before these awaits (bj6.199). A line getLineItem misses (bj6.16)
-      // reads its record, as before, and takes the line from that read.
-      /** @type {string | null} */ let up;
-      /** @type {PluginLineItem[]} */ let below;
-      /** @type {PluginLineItem | null | undefined} */ let line;
-      if (hit) {
-        const tree = await hit.getTreeContext();
-        up = tree.ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null;
-        below = tree.descendants;
-        line = await data.getLineItem(guid);
-      } else {
-        below = await rec.getLineItems(false);
-        line = below.find((l) => l.guid === guid);
-        up = line ? taskAncestor(line, new Map(below.map((l) => [l.guid, l]))) : null;
-      }
-
-      // From here: compare and start every setter in one synchronous run (the stale-write window). A line gone, no longer a task, or moved to another record since is stale.
-      if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return "stale";
-      const kids = below.filter((l) => l.parent_guid === guid);
+      const at = await lineNow(guid, hit, first, rec, changed.priority !== undefined || changed.assignees !== undefined);
+      // From here: compare and start every setter in one synchronous run (the stale-write window).
+      if (!at || !sameTask(at.now, normalize(expect), false)) return "stale";
+      const { main, up, below, notes, read, now } = at;
+      let { line } = at;
       const move = dest && parentGuid !== up ? { np: dest.np, after: lastChild(dest.room, /** @type {string | null} */ (parentGuid), guid) } : null;
-      const parents = parentSet(below);
-      const notes = kids.filter((k) => isNote(k, parents));
-      const { task: read } = readLine(sdk, line, notes);
-      const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
-      const now = main ? combined(titled, line, rec, sdk.DateTime) : titled;
-      const want = normalize(expect);
-      if (!sameTask(now, want, false)) return "stale";
       let segments = /** @type {Seg[]} */ (line.segments);
       if (changed.title !== undefined) segments = setTitle(segments, changed.title);
       if (changed.start !== undefined || changed.due !== undefined) segments = setDates(segments, changed.start !== undefined ? changed.start : now.start, changed.due !== undefined ? changed.due : now.due, sdk.DateTime);
@@ -1170,8 +1177,9 @@ export function createTaskStore(sdk) {
       return "done";
     },
 
-    /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */
-    async remove(guid, pair) {
+    /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241)
+     * @param {Task} [expect] the line as listed: one edited since is not deleted (thymer-todo-n19) */
+    async remove(guid, pair, expect) {
       tails.clear();
       const line = await fresh("remove", guid);
       const rec = line.getRecord();
@@ -1183,6 +1191,11 @@ export function createTaskStore(sdk) {
       const title = titleOf(line);
       const above = parentOf(line);
       const up = above ? await fresh("remove", above) : rec;
+      // the last reads before the first write: a line edited since the listing stays, as in update
+      if (expect) {
+        const at = await lineNow(guid, await data.getLineItem(guid), line, rec, true);
+        if (!at || !sameTask(at.now, normalize(expect), false)) return "stale";
+      }
       // Everything but a leaf note or file line moves up one level; those go with the task.
       const own = (/** @type {PluginLineItem} */ k) => isNote(k, parents) || (k.type === "file" && !parents.has(k.guid));
       /** @type {PluginLineItem | null} */ let after = line;

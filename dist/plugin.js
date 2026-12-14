@@ -1149,14 +1149,14 @@ var plugins = (() => {
         /** @type {const} */
         "vikunja"
       ), recordGuid: l.recordGuid, survivor: { ...l.task, parent }, base: l.meta?.base ?? null };
-      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair));
+      lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair, l.task));
     }
     for (const { r, guid, kind } of j.lostLocal) {
       const lost = { guid, vikunjaId: r.id, side: (
         /** @type {const} */
         "thymer"
       ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId), () => store.locate(pair, guid));
+      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid));
     }
     for (const { l, kind } of parkLocal) {
       steps.push({
@@ -2315,6 +2315,29 @@ var plugins = (() => {
       return line;
     }
     __name(fresh, "fresh");
+    async function lineNow(guid, hit, first, rec, fields) {
+      const main = (!!markOf(first, rec) || fields || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && mainOf(await rec.getLineItems(false))?.guid === guid;
+      let up;
+      let below;
+      let line;
+      if (hit) {
+        const tree = await hit.getTreeContext();
+        up = tree.ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null;
+        below = tree.descendants;
+        line = await data.getLineItem(guid);
+      } else {
+        below = await rec.getLineItems(false);
+        line = below.find((l) => l.guid === guid);
+        up = line ? taskAncestor(line, new Map(below.map((l) => [l.guid, l]))) : null;
+      }
+      if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return null;
+      const parents = parentSet(below);
+      const notes = below.filter((l) => l.parent_guid === guid && isNote(l, parents));
+      const { task: read } = readLine(sdk, line, notes);
+      const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
+      return { main, up, below, line, notes, read, now: main ? combined(titled, line, rec, sdk.DateTime) : titled };
+    }
+    __name(lineNow, "lineNow");
     const lastChild = /* @__PURE__ */ __name((lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null, "lastChild");
     let workspace = null;
     async function located(guid) {
@@ -2501,35 +2524,16 @@ var plugins = (() => {
             if (np && pair && !await inCollection(pair, home.guid)) return "stale";
             dest = { np: np ?? rec, room };
           }
-          const main = (!!markOf(first, rec) || changed.priority !== void 0 || changed.assignees !== void 0 || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && mainOf(await rec.getLineItems(false))?.guid === guid;
-          let up;
-          let below;
-          let line;
-          if (hit) {
-            const tree = await hit.getTreeContext();
-            up = tree.ancestors.find((a) => a.getTaskStatus() !== null)?.guid ?? null;
-            below = tree.descendants;
-            line = await data.getLineItem(guid);
-          } else {
-            below = await rec.getLineItems(false);
-            line = below.find((l) => l.guid === guid);
-            up = line ? taskAncestor(line, new Map(below.map((l) => [l.guid, l]))) : null;
-          }
-          if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return "stale";
-          const kids = below.filter((l) => l.parent_guid === guid);
+          const at = await lineNow(guid, hit, first, rec, changed.priority !== void 0 || changed.assignees !== void 0);
+          if (!at || !sameTask(at.now, normalize(expect), false)) return "stale";
+          const { main, up, below, notes, read, now } = at;
+          let { line } = at;
           const move = dest && parentGuid !== up ? { np: dest.np, after: lastChild(
             dest.room,
             /** @type {string | null} */
             parentGuid,
             guid
           ) } : null;
-          const parents = parentSet(below);
-          const notes = kids.filter((k) => isNote(k, parents));
-          const { task: read } = readLine(sdk, line, notes);
-          const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
-          const now = main ? combined(titled, line, rec, sdk.DateTime) : titled;
-          const want = normalize(expect);
-          if (!sameTask(now, want, false)) return "stale";
           let segments = (
             /** @type {Seg[]} */
             line.segments
@@ -2640,8 +2644,9 @@ var plugins = (() => {
           if (kind !== null) await unlink("park", line);
           return "done";
         },
-        /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */
-        async remove(guid, pair) {
+        /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241)
+         * @param {Task} [expect] the line as listed: one edited since is not deleted (thymer-todo-n19) */
+        async remove(guid, pair, expect) {
           tails.clear();
           const line = await fresh("remove", guid);
           const rec = line.getRecord();
@@ -2653,6 +2658,10 @@ var plugins = (() => {
           const title = titleOf(line);
           const above = parentOf(line);
           const up = above ? await fresh("remove", above) : rec;
+          if (expect) {
+            const at = await lineNow(guid, await data.getLineItem(guid), line, rec, true);
+            if (!at || !sameTask(at.now, normalize(expect), false)) return "stale";
+          }
           const own = /* @__PURE__ */ __name((k) => isNote(k, parents) || k.type === "file" && !parents.has(k.guid), "own");
           let after = line;
           for (const k of kids) {
@@ -3463,7 +3472,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         }
         return "done";
       },
-      async remove(id, projectId) {
+      async remove(id, projectId, expect) {
         if (projectId !== void 0) {
           let raw;
           try {
@@ -3474,6 +3483,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
             throw e;
           }
           if (!raw || outside(raw, projectId)) return "stale";
+          if (expect && !sameTask(comparable(toRemote(raw).task, expect), expect)) return "stale";
         }
         await request("DELETE", `/tasks/${id}`);
         return "done";

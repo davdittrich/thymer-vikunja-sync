@@ -3377,6 +3377,17 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.equal(s.w.t.values(a.rec).vs_priority, null);
   });
 
+  it("n19: a main task with priority, assignees and fields, as listed, is still deleted; an edit in a field keeps it", async () => {
+    const s = await synced([{ title: "A", priority: 4, assignees: "ann", due: "2026-03-01", labels: ["x"], description: "n" }, { title: "B", priority: 2, assignees: "bob" }]);
+    const [a, b] = s.at;
+    const listed = async (/** @type {string} */ g) => /** @type {Task} */ ((await s.w.store.list(s.w.pair)).find((x) => x.guid === g)?.task);
+    const lb = await listed(b.guid);
+    s.w.t.setValue(b.rec, "vs_priority", "5");
+    assert.equal(await s.w.store.remove(b.guid, s.w.pair, lb), "stale");
+    assert.equal(await s.w.store.remove(a.guid, s.w.pair, await listed(a.guid)), "done");
+    assert.equal(await s.w.store.locate(s.w.pair, a.guid), "gone");
+  });
+
   it("priority: an existing collection gets the field and its place in the plugin's views at load, once", async () => {
     const s = await synced([{ title: "A" }]);
     const conf = s.w.t.conf("C1");

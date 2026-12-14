@@ -13,6 +13,7 @@ import { task } from "./fakes.js";
  * @typedef {import("../src/engine.js").Pair} Pair
  * @typedef {import("../src/engine.js").TaskStore} TaskStore
  * @typedef {import("../src/engine.js").TaskRemote} TaskRemote
+ * @typedef {import("../src/engine.js").Task} Task
  */
 
 /**
@@ -91,6 +92,20 @@ export function storeContract(label, make) {
       assert.equal(rest.find((x) => x.guid === parent), undefined);
       assert.equal(rest.find((x) => x.guid === child)?.parentGuid, null);
       assert.equal(await store.locate(pair, parent), "gone");
+    });
+
+    it("n19: remove with the listed line as expect deletes it; a line edited since is stale and stays", async () => {
+      const { store, pair } = await make();
+      const t = task({ title: "A", description: "n" });
+      const a = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
+      const b = await store.create(pair, t, { v: 1, vikunjaId: 2, base: t }, null);
+      const listed = /** @param {string} g */ async (g) => /** @type {Task} */ ((await store.list(pair)).find((x) => x.guid === g)?.task);
+      const lb = await listed(b);
+      assert.equal(await store.update(b, { title: "B" }, lb, undefined, pair), "done");
+      assert.equal(await store.remove(b, pair, lb), "stale");
+      assert.equal(await store.locate(pair, b), "in-scope");
+      assert.equal(await store.remove(a, pair, await listed(a)), "done");
+      assert.equal(await store.locate(pair, a), "gone");
     });
 
     it("lease and log round trips", async () => {
@@ -296,6 +311,18 @@ export function remoteContract(label, make) {
       assert.equal(await remote.park(home, "deleted", projectId), "done");
       assert.deepEqual((await remote.get(home)).reserved, ["deleted"]);
       assert.equal(await remote.remove(home, projectId), "done");
+    });
+
+    it("n19: remove with the listed task as expect deletes it; a task edited since is stale and stays", async () => {
+      const { remote, projectId } = await make();
+      const t = task({ title: "A", labels: ["x"], due: "2026-03-01" });
+      const a = await remote.create(projectId, t, "G6");
+      const b = await remote.create(projectId, t, "G7");
+      const listed = (await remote.get(b)).task;
+      assert.equal(await remote.update(b, { title: "B" }, listed, undefined, projectId), "done");
+      assert.equal(await remote.remove(b, projectId, listed), "stale");
+      assert.equal((await remote.get(b)).task.title, "B");
+      assert.equal(await remote.remove(a, projectId, (await remote.get(a)).task), "done");
     });
 
     it("bj6.323: with the pair's project named, park of a task that is gone is done; without it, park rejects missing", async () => {

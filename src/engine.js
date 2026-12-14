@@ -74,7 +74,7 @@
  *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid: string | null | undefined, pair: Pair): Promise<"done" | "stale">,
  *   setMeta(guid: string, meta: Meta | null): Promise<void>,
  *   park(guid: string, kind: ReservedKind | null, pair?: Pair): Promise<"done" | "stale">,
- *   remove(guid: string, pair?: Pair): Promise<"done" | "stale">,
+ *   remove(guid: string, pair?: Pair, expect?: Task): Promise<"done" | "stale">,
  *   lease(pair: Pair): Promise<(Lease & { server: string | null }) | null>,
  *   setLease(pair: Pair, lease: Lease | null): Promise<void>,
  *   log(pair: Pair, kind: LogKind, entry: ConflictEntry | TombstoneEntry): Promise<string>,
@@ -122,7 +122,7 @@
  *   create(projectId: number, task: Task, markerGuid: string | null): Promise<number>,
  *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number): Promise<"done" | "stale">,
  *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<"done" | "stale">,
- *   remove(id: number, projectId?: number): Promise<"done" | "stale">,
+ *   remove(id: number, projectId?: number, expect?: Task): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
  *   download(taskId: number, fileId: number, projectId?: number): Promise<ArrayBuffer | null | "stale">,
  *   attach(taskId: number, file: FileData, projectId: number): Promise<number | null | "stale">,
@@ -1391,11 +1391,11 @@ async function run(pair, deps, opts, rep) {
     const pg = lpar(l);
     const parent = pg === null ? null : (guidToId.get(pg) ?? l.meta?.base.parent ?? null);
     const lost = { guid: l.guid, vikunjaId: l.meta?.vikunjaId ?? 0, side: /** @type {const} */ ("vikunja"), recordGuid: l.recordGuid, survivor: { ...l.task, parent }, base: l.meta?.base ?? null };
-    lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair));
+    lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair, l.task));
   }
   for (const { r, guid, kind } of j.lostLocal) {
     const lost = { guid, vikunjaId: r.id, side: /** @type {const} */ ("thymer"), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId), () => store.locate(pair, guid));
+    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid));
   }
   for (const { l, kind } of parkLocal) {
     steps.push({

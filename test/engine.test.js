@@ -1233,6 +1233,29 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("G3: n19: delete mode, an edit between the listing and the delete keeps the item and its edit", async () => {
+    for (const side of /** @type {const} */ (["thymer", "vikunja"])) {
+      const w = await world({ pair: { deleteMode: "delete" } });
+      const a = link(w, { title: "X" });
+      await run(w); // a warm cache: the next run knows the line it finds gone
+      if (side === "thymer") w.remote.deleteTask(a.id);
+      else w.store.deleteLine(a.guid);
+      const gate = (side === "thymer" ? w.store : w.remote).barrier("remove");
+      const p = run(w);
+      await gate.reached(1);
+      if (side === "thymer") w.store.edit(a.guid, { title: "EDITED" });
+      else w.remote.edit(a.id, { title: "EDITED" });
+      gate.resolve();
+      const r = await p;
+      eq(r.counts.stale, 1, side);
+      eq(r.counts.deleted, 0, side);
+      assert.ok(side === "thymer" ? w.store.line(a.guid) : w.remote.row(a.id), `${side}: the item is kept`);
+      eq(w.store.entries(w.pair, "tombstone").length, 0, side);
+      eq((await run(w)).counts.deleted, 1, side);
+      deep(w.store.entries(w.pair, "tombstone").map((t) => t.entry.survivor.title), ["EDITED"], side);
+    }
+  });
+
   it("G3: tombstones: a restore whose survivor gained a new link only resolves", async () => {
     const w = await world();
     const s = link(w, { title: "S" });

@@ -1523,7 +1523,9 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
         difference; a marker write with no changed field compares nothing and is `"stale"` only
         on a task parked other than `unmatched`), sends the full task with the changed fields (Q5;
         conditionally if Q11 passes), then labels, then the parent. Labels
-        that are not valid hashtags (Q14) are kept as they are.
+        that are not valid hashtags (Q14) are kept as they are. `remove` with an
+        `expect` compares the same way before the DELETE: an edit since the
+        listing keeps the task.
     *   **Conversions** (Q6, Q8, Q12). Date-only ↔ 12:00:00 UTC; Vikunja's
         zero date ↔ none; `htmlToText` / `textToHtml`: the smallest pure-JS
         converter that passes the Q8 fixtures, the same code in Node and the
@@ -1572,7 +1574,7 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
     | `update` | re-read and compare with `expect` (synchronous), then `setSegments`, `setTaskStatus`, leaf note lines created, changed or deleted; parent via `move(newParent, after)` (L2620), the record as parent and its last top-level line as `after` for the top level |
     | `setMeta` | `setMetaProperty("davdittrich.vikunja-sync", json)` |
     | `park` | scope check, then a fresh read; `setSegments` adding or removing the reserved hashtag; `setMetaProperty(key, null)` |
-    | `remove` | with a pair, re-read the collection's records; `move` each child task line up one level; `delete()` each leaf note line; `delete()` the line |
+    | `remove` | with a pair, re-read the collection's records; with an expect, read the line as `update` does and return `"stale"` on a difference; `move` each child task line up one level; `delete()` each leaf note line; `delete()` the line |
     | `lease`, `setLease` | `setMetaProperty("davdittrich.vikunja-sync.lease", json)` on the reserved first line of the target record (Q2: records take no meta) |
     | `server`, `setServer`, `forgetLinks` | `setMetaProperty("davdittrich.vikunja-sync.server", json)` on the same line; `forgetLinks` also clears line meta, rewrites tombstone entries and deletes conflict entries |
     | `roles`, `ensureRecords` | scan of the pair's and the data collections for the role property of each reserved line; `createRecord` in the data collection, then `createLineItem` for the reserved line with `davdittrich.vikunja-sync.role` |

@@ -585,7 +585,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return "done";
     },
 
-    async remove(id, projectId) {
+    async remove(id, projectId, expect) {
       if (projectId !== undefined) {
         // Vikunja has no conditional delete: one GET first, as update and park do (bj6.239).
         let raw;
@@ -596,6 +596,8 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
           throw e;
         }
         if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: not the pair's to delete
+        // edited since the listing: kept, as update keeps it (thymer-todo-n19)
+        if (expect && !sameTask(comparable(toRemote(raw).task, expect), expect)) return "stale";
       }
       await request("DELETE", `/tasks/${id}`);
       return "done";
