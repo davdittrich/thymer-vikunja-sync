@@ -854,8 +854,8 @@ describe("Vikunja adapter: attachments", () => {
     const id = s.seed(1, {});
     const { remote } = make(s);
     s.log.length = 0;
-    eq(await remote.attach(id, file()), 1);
-    const sent = /** @type {Entry} */ (s.log[0]);
+    eq(await remote.attach(id, file(), 1), 1);
+    const sent = /** @type {Entry} */ (s.log.find((e) => e.method === "PUT"));
     eq(`${sent.method} ${sent.path}`, `PUT /tasks/${id}/attachments`);
     eq(sent.headers.get("content-type"), null); // fetch sets it with the boundary
     deep(/** @type {FormData} */ (sent.init.body).getAll("files").map((f) => /** @type {File} */ (f).name), ["f.txt"]);
@@ -863,17 +863,28 @@ describe("Vikunja adapter: attachments", () => {
     eq((await remote.get(id)).attachments, undefined);
   });
 
+  it("thymer-todo-x56: no attachment is added to or deleted from a task moved out of the pair's project", async () => {
+    const s = fakeServer();
+    const id = s.seed(1, {});
+    const { remote } = make(s);
+    const made = /** @type {number} */ (await remote.attach(id, file(), 1));
+    s.move(id, 2);
+    s.log.length = 0;
+    deep([await remote.detach(id, made, 1), await remote.attach(id, file(), 1)], ["stale", "stale"]);
+    deep([s.raw(id).attachments.map((/** @type {any} */ a) => a.id), s.log.map((e) => e.method)], [[made], ["GET", "GET"]]);
+  });
+
   it("an upload the server does not take answers null", async () => {
     const s = fakeServer({ onRequest: (e) => (e.method === "PUT" ? json({ success: null, errors: [{ message: "too large" }] }) : undefined) });
-    eq(await make(s).remote.attach(s.seed(1, {}), file()), null);
+    eq(await make(s).remote.attach(s.seed(1, {}), file(), 1), null);
   });
 
   it("an upload is retried only on a rate limit", async () => {
     for (const [status, puts] of /** @type {const} */ ([[500, 1], [429, 4]])) {
       const s = fakeServer({ onRequest: statusOn("/tasks/1/attachments", status) });
       s.seed(1, {});
-      await assert.rejects(make(s).remote.attach(1, file()));
-      eq(s.log.length, puts, `${status}`);
+      await assert.rejects(make(s).remote.attach(1, file(), 1));
+      eq(s.log.filter((e) => e.method === "PUT").length, puts, `${status}`);
     }
   });
 
@@ -882,7 +893,7 @@ describe("Vikunja adapter: attachments", () => {
     assert.ok(transfer > TIMEOUT_MS && transfer < 90_000);
     const s = fakeServer();
     const id = s.seed(1, {});
-    await make(s).remote.attach(id, file());
+    await make(s).remote.attach(id, file(), 1);
     /** @type {typeof fetch} */
     const slow = (u, init) => new Promise((resolve, reject) => {
       const t = setTimeout(() => resolve(s.fetch(u, init)), 60);

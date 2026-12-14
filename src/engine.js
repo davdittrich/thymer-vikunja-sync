@@ -110,10 +110,11 @@
  *   remove(id: number, projectId?: number): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
  *   download(taskId: number, fileId: number): Promise<ArrayBuffer>,
- *   attach(taskId: number, file: FileData): Promise<number | null>,
- *   detach(taskId: number, fileId: number): Promise<void>,
+ *   attach(taskId: number, file: FileData, projectId: number): Promise<number | null | "stale">,
+ *   detach(taskId: number, fileId: number, projectId: number): Promise<"done" | "stale">,
  * }} TaskRemote
- *   `attach` answers the new attachment's ID, null where the server did not take the file.
+ *   `attach` answers the new attachment's ID, null where the server did not take the file. `attach` and `detach`
+ *   answer "stale" with no write for a task in another project (thymer-todo-x56).
  *   `onRequest` is an addition: the hook runs before every request attempt, so the engine can renew its lease or stop
  *   the run inside a slow step (bj6.150); its throw ends the request unsent. `null` removes it.
  *   `projectId` of `update`, `park` and `remove` (an addition, bj6.201, bj6.239): a task in another project is not the
@@ -1383,8 +1384,9 @@ async function run(pair, deps, opts, rep) {
             tooBig(data.name); // the size Thymer states is a client's hint
             continue;
           }
-          const id = await transfer(() => remote.attach(vid, data));
-          if (id === SKIPPED) continue;
+          const id = await transfer(() => remote.attach(vid, data, pair.projectId));
+          if (id === "stale") counts.stale++;
+          if (id === SKIPPED || id === "stale") continue;
           if (id === null) {
             warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
             continue;
@@ -1402,7 +1404,8 @@ async function run(pair, deps, opts, rep) {
           }
         }
         for (const a of p.detach) {
-          if ((await transfer(() => remote.detach(vid, a.id))) === SKIPPED) continue;
+          const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
+          if (res === SKIPPED || !done(res)) continue;
           next.delete(a.id);
           counts.detached++;
         }

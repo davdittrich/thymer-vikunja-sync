@@ -628,7 +628,9 @@ row carries `attachments`, so no run lists them per task.
     therefore uploads nothing twice.
 *   A deleted line, or a deleted attachment: delete mode removes the other side.
     Flag mode removes nothing and keeps the ID known, so it is not added again.
-*   The writes are planned writes. Deletions count for the breaker.
+*   The writes are planned writes. Deletions count for the breaker. Vikunja's
+    attachment calls name no project, so each upload and delete reads its task
+    first and writes nothing to a task in another project.
 *   A refused token stops the attachment calls of the run, not the task sync. A
     file over 20 MB is neither moved nor remembered. Each is told once per load.
 

@@ -566,24 +566,28 @@ export function fakeRemote(opts = {}) {
       if (!f) throw remoteError("missing");
       return f.data.slice(0);
     },
-    async attach(id, f) {
+    async attach(id, f, projectId) {
       const mode = await hooks.enter("attach", true);
       requests++;
       const r = rows.get(id);
       if (!r) throw remoteError("missing");
+      if (r.projectId !== projectId) return "stale"; // thymer-todo-x56
       const file = { id: nextFile++, name: f.name, mime: f.mime, size: f.data.byteLength, data: f.data.slice(0) };
       (r.files ??= []).push(file);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
       return file.id;
     },
-    async detach(id, fileId) {
+    async detach(id, fileId, projectId) {
       const mode = await hooks.enter("detach", true);
       requests++;
       const r = rows.get(id);
-      if (r) r.files = r.files?.filter((x) => x.id !== fileId);
+      if (!r) throw remoteError("missing");
+      if (r.projectId !== projectId) return "stale"; // thymer-todo-x56
+      r.files = r.files?.filter((x) => x.id !== fileId);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
+      return "done";
     },
     async check() {
       await hooks.enter("check", false);

@@ -578,7 +578,10 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return (await request("GET", `/tasks/${taskId}/attachments/${fileId}`, { binary: true })).body;
     },
 
-    async attach(taskId, file) {
+    async attach(taskId, file, projectId) {
+      // the attachment calls name no project: one GET first, as update, park and remove do (thymer-todo-x56)
+      const raw = await getRaw(taskId);
+      if (!raw || outside(raw, projectId)) return "stale";
       const form = new FormData();
       form.append("files", new Blob([file.data], { type: file.mime || "application/octet-stream" }), file.name);
       // as a create: retried only on a rate limit; a lost answer is claimed by name and size on the next run
@@ -586,8 +589,11 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       return typeof made?.id === "number" ? made.id : null;
     },
 
-    async detach(taskId, fileId) {
+    async detach(taskId, fileId, projectId) {
+      const raw = await getRaw(taskId);
+      if (!raw || outside(raw, projectId)) return "stale";
       await request("DELETE", `/tasks/${taskId}/attachments/${fileId}`);
+      return "done";
     },
 
     onRequest(fn) {

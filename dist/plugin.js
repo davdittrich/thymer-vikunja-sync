@@ -1176,8 +1176,9 @@ var plugins = (() => {
               tooBig(data.name);
               continue;
             }
-            const id = await transfer(() => remote.attach(vid, data));
-            if (id === SKIPPED) continue;
+            const id = await transfer(() => remote.attach(vid, data, pair.projectId));
+            if (id === "stale") counts.stale++;
+            if (id === SKIPPED || id === "stale") continue;
             if (id === null) {
               warn(`refused:${f.guid}`, `Vikunja did not take the file: ${data.name}`);
               continue;
@@ -1195,7 +1196,8 @@ var plugins = (() => {
             }
           }
           for (const a of p.detach) {
-            if (await transfer(() => remote.detach(vid, a.id)) === SKIPPED) continue;
+            const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
+            if (res === SKIPPED || !done(res)) continue;
             next.delete(a.id);
             counts.detached++;
           }
@@ -3226,14 +3228,19 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       async download(taskId, fileId) {
         return (await request("GET", `/tasks/${taskId}/attachments/${fileId}`, { binary: true })).body;
       },
-      async attach(taskId, file) {
+      async attach(taskId, file, projectId) {
+        const raw = await getRaw(taskId);
+        if (!raw || outside(raw, projectId)) return "stale";
         const form = new FormData();
         form.append("files", new Blob([file.data], { type: file.mime || "application/octet-stream" }), file.name);
         const made = (await request("PUT", `/tasks/${taskId}/attachments`, { form, rateOnly: true })).body?.success?.[0];
         return typeof made?.id === "number" ? made.id : null;
       },
-      async detach(taskId, fileId) {
+      async detach(taskId, fileId, projectId) {
+        const raw = await getRaw(taskId);
+        if (!raw || outside(raw, projectId)) return "stale";
         await request("DELETE", `/tasks/${taskId}/attachments/${fileId}`);
+        return "done";
       },
       onRequest(fn) {
         hook = fn;
