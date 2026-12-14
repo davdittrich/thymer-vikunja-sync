@@ -2687,6 +2687,25 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
   }
 
   const dated = (/** @type {Raw} */ l) => l.segments.filter((x) => x.type === "datetime").length;
+  const made = (/** @type {any} */ s) => s.e.remote.tasks(1).map((/** @type {any} */ r) => [r.task.start, r.task.due]);
+  /** A synced task with a start and no due, deleted in Vikunja: its line is parked, and its tombstone is ticked. */
+  async function ticked() {
+    const s = await synced([{ title: "A", start: "2026-03-05" }]);
+    const [a] = s.at;
+    s.e.remote.deleteTask(a.id);
+    await s.run();
+    const [row] = await s.w.store.readLog(s.w.pair, "tombstone");
+    await s.w.store.pick(s.w.pair, "tombstone", /** @type {string} */ (row?.id));
+    return { ...s, a };
+  }
+
+  it("thymer-todo-icx: a parked line keeps its start, and a restore makes the task with it", async () => {
+    const s = await ticked();
+    assert.equal((await cur(s.w, s.a.guid)).start, "2026-03-05");
+    await s.run();
+    assert.deepEqual(made(s), [["2026-03-05", null]]);
+    await s.quiet();
+  });
 
   it("thymer-todo-wy8: a task with a start and no due has no date on its line; a date typed there is its due date", async () => {
     const s = await synced([{ title: "A", start: "2026-03-05" }]);

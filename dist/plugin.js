@@ -1401,13 +1401,14 @@ var plugins = (() => {
   }
   __name(restoresOf, "restoresOf");
   var parentOf = /* @__PURE__ */ __name((l) => l.parent_guid === l.getRecord().guid ? null : l.parent_guid, "parentOf");
-  function untitled(task, meta) {
+  function untitled(task, meta, stored) {
     const b = meta?.base;
     const old = meta?.v === 1 && startOnly(meta);
     let t = task;
     if (t.start === null) {
+      const start = b ? b.start : json(stored)?.start;
       if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
-      else if (!(old && meta.moving === void 0) && typeof b?.start === "string") t = { ...t, start: b.start };
+      else if (!(old && meta.moving === void 0) && typeof start === "string") t = { ...t, start };
     }
     return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
   }
@@ -1694,7 +1695,7 @@ var plugins = (() => {
       return all;
     }, "scanPair");
     const createLine = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "createLine");
-    const titleOf = /* @__PURE__ */ __name((line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]))?.title ?? null, "titleOf");
+    const titleOf = /* @__PURE__ */ __name((line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY])?.title ?? null, "titleOf");
     function newRecord(op, col, name) {
       const guid = col.createRecord(name);
       const rec = guid ? data.getRecord(guid) : null;
@@ -1779,7 +1780,7 @@ var plugins = (() => {
       const mark = anew ? null : markOf(line, rec);
       const fields = readFields(rec, sdk.DateTime);
       if (!Object.keys(fields).length) return;
-      const task = untitled(read, now) ?? read;
+      const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
       const want = combine(task, fields, mark);
       const to = (
         /** @type {Record<string, any>} */
@@ -1821,7 +1822,7 @@ var plugins = (() => {
       ).task;
       const shown2 = (
         /** @type {Task} */
-        untitled(after, now) ?? after
+        untitled(after, now, line.props?.[META_KEY]) ?? after
       );
       const mine = JSON.stringify({
         rec: rec.guid,
@@ -1856,6 +1857,15 @@ var plugins = (() => {
       return true;
     }
     __name(undate, "undate");
+    async function unlink(op, line) {
+      const stored = line.props?.[META_KEY];
+      const read = readLine(sdk, line, []).task;
+      const m = readMeta(stored);
+      const start = untitled({ ...read, title: "x" }, m, stored)?.start ?? null;
+      if (m?.v === 1 && startOnly(m) && read.start === null && read.due === start) await undate(op, line, start);
+      ok(op, [await line.setMetaProperty(META_KEY, start === null ? null : JSON.stringify({ v: META_VERSION, start }))]);
+    }
+    __name(unlink, "unlink");
     const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
       const m = readMeta(l.props?.[META_KEY]);
       if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
@@ -1970,7 +1980,7 @@ var plugins = (() => {
               if (l.getTaskStatus() === null) continue;
               const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
               const meta = readMeta(l.props?.[META_KEY]);
-              let titled = untitled(task, meta);
+              let titled = untitled(task, meta, l.props?.[META_KEY]);
               if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
               if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
             }
@@ -2076,7 +2086,7 @@ var plugins = (() => {
           const parents = parentSet(below);
           const notes = kids.filter((k) => isNote(k, parents));
           const { task: read } = readLine(sdk, line, notes);
-          const titled = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
+          const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
           const now = main ? combined(titled, line, rec, sdk.DateTime) : titled;
           const want = normalize(expect);
           if (!sameTask(now, want, false)) return "stale";
@@ -2150,7 +2160,8 @@ var plugins = (() => {
             );
           }
           if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
-          ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
+          if (meta) ok("setMeta", [await line.setMetaProperty(META_KEY, JSON.stringify(meta))]);
+          else await unlink("setMeta", line);
         },
         /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
         async park(guid, kind, pair) {
@@ -2167,7 +2178,7 @@ var plugins = (() => {
             /** @type {any} */
             next
           )]);
-          if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
+          if (kind !== null) await unlink("park", line);
           return "done";
         },
         /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241) */

@@ -180,15 +180,17 @@ const parentOf = (l) => (l.parent_guid === l.getRecord().guid ? null : l.parent_
  * 0.1.0 wrote a start alone as the line's date, so under its `v: 1` link to a start with no due date the line's lone
  * date is the start, and no date means the user removed it (thymer-todo-8x7). `moving` is set while the plugin takes
  * that date off: then only the date it names is the start, and no date means the meta's.
- * @param {Task} task @param {Meta | null} meta @returns {Task | null}
+ * @param {Task} task @param {Meta | null} meta @param {unknown} [stored] the line's meta as stored; where it is no
+ *   link, it may still hold the start the line does not state (thymer-todo-icx) @returns {Task | null}
  */
-function untitled(task, meta) {
+function untitled(task, meta, stored) {
   const b = meta?.base;
   const old = meta?.v === 1 && startOnly(meta);
   let t = task;
   if (t.start === null) {
+    const start = b ? b.start : json(stored)?.start;
     if (old && t.due !== null && t.due === (meta.moving ?? t.due)) t = { ...t, start: t.due, due: null };
-    else if (!(old && meta.moving === undefined) && typeof b?.start === "string") t = { ...t, start: b.start };
+    else if (!(old && meta.moving === undefined) && typeof start === "string") t = { ...t, start };
   }
   return t.title.trim() !== "" ? t : b ? { ...t, title: b.title } : null;
 }
@@ -534,7 +536,7 @@ export function createTaskStore(sdk) {
   /** @param {PluginRecord} rec @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemType} type @param {Seg[]} segs @param {PluginLineItemProps | null} props */
   const createLine = (rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props);
   /** The title a line stands for (`untitled`); null for a blank line with no link. @param {PluginLineItem} line */
-  const titleOf = (line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]))?.title ?? null;
+  const titleOf = (line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY])?.title ?? null;
   /** @param {string} op @param {PluginCollectionAPI} col @param {string} name */
   function newRecord(op, col, name) {
     const guid = col.createRecord(name);
@@ -630,7 +632,7 @@ export function createTaskStore(sdk) {
     const mark = anew ? null : markOf(line, rec);
     const fields = readFields(rec, sdk.DateTime);
     if (!Object.keys(fields).length) return;
-    const task = untitled(read, now) ?? read;
+    const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
     const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
@@ -657,7 +659,7 @@ export function createTaskStore(sdk) {
     const failed = tried.filter((k) => !same(held[k], to[k]));
     // The stamp's dates are what the line reads as: a start the line cannot state, or drop, stays an edit in its field.
     const after = readLine(sdk, /** @type {PluginLineItem} */ (/** @type {unknown} */ ({ segments, getTaskStatus: () => null })), []).task;
-    const shown = /** @type {Task} */ (untitled(after, now) ?? after);
+    const shown = /** @type {Task} */ (untitled(after, now, line.props?.[META_KEY]) ?? after);
     const mine = JSON.stringify({
       rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
       ...Object.fromEntries(/** @type {const} */ (["start", "due"]).filter((k) => k in held).map((k) => [k, shown[k]])),
@@ -678,6 +680,16 @@ export function createTaskStore(sdk) {
     ok(op, [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: start }))]);
     ok(op, [await line.setSegments(/** @type {any} */ (setDates(/** @type {Seg[]} */ (line.segments), null, null, sdk.DateTime)))]);
     return true;
+  }
+  /** Drops a line's link. The start the line may not state stays in its meta, which then reads as no link
+   * (thymer-todo-icx). @param {string} op @param {PluginLineItem} line */
+  async function unlink(op, line) {
+    const stored = line.props?.[META_KEY];
+    const read = readLine(sdk, line, []).task;
+    const m = readMeta(stored);
+    const start = untitled({ ...read, title: "x" }, m, stored)?.start ?? null;
+    if (m?.v === 1 && startOnly(m) && read.start === null && read.due === start) await undate(op, line, start);
+    ok(op, [await line.setMetaProperty(META_KEY, start === null ? null : JSON.stringify({ v: META_VERSION, start }))]);
   }
   /** The task lines whose 0.1.0 start is still to move: it stands as the line's date, or a move stopped. @param {Scanned[]} all */
   const oldStarts = (all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
@@ -814,7 +826,7 @@ export function createTaskStore(sdk) {
           if (l.getTaskStatus() === null) continue;
           const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
           const meta = readMeta(l.props?.[META_KEY]);
-          let titled = untitled(task, meta);
+          let titled = untitled(task, meta, l.props?.[META_KEY]);
           if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
           if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]) });
         }
@@ -922,7 +934,7 @@ export function createTaskStore(sdk) {
       const parents = parentSet(below);
       const notes = kids.filter((k) => isNote(k, parents));
       const { task: read } = readLine(sdk, line, notes);
-      const titled = untitled(read, readMeta(line.props?.[META_KEY])) ?? read;
+      const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
       const now = main ? combined(titled, line, rec, sdk.DateTime) : titled;
       const want = normalize(expect);
       if (!sameTask(now, want, false)) return "stale";
@@ -987,7 +999,8 @@ export function createTaskStore(sdk) {
         else await undate("setMeta", line, /** @type {string | null} */ (meta.base.start));
       }
       if (meta && parentOf(line) === null) await mirror(rec, { guid, meta });
-      ok("setMeta", [await line.setMetaProperty(META_KEY, meta ? JSON.stringify(meta) : null)]);
+      if (meta) ok("setMeta", [await line.setMetaProperty(META_KEY, JSON.stringify(meta))]);
+      else await unlink("setMeta", line);
     },
 
     /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
@@ -1003,7 +1016,7 @@ export function createTaskStore(sdk) {
         : segments.some((s) => s.type === "hashtag" && tagName(s) === `vikunja-${kind}`) ? segments : withTag(segments, `vikunja-${kind}`);
       // Sequential: the tag first, so a failed meta write leaves the tag, never a line with neither (a duplicate on the next run, bj6.92).
       if (!same(next, segments)) ok("park", [await line.setSegments(/** @type {any} */ (next))]);
-      if (kind !== null) ok("park", [await line.setMetaProperty(META_KEY, null)]);
+      if (kind !== null) await unlink("park", line);
       return "done";
     },
 
