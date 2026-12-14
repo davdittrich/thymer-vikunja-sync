@@ -2359,6 +2359,41 @@ describe("Thymer adapter: plugin data stays out of the user's collection (thymer
     assert.deepEqual(w.t.calls.filter((c) => c.op === "createCollection" || c.op === "createRecord"), []);
   });
 
+  // Two devices that upgrade before either has synced can each make one: the SDK cannot say what is still on its way.
+  it("thymer-todo-ctv: a second data collection, once synced, changes no task on either side", async () => {
+    const w = await world();
+    w.pair.deleteMode = "delete";
+    const e = engine(w);
+    w.t.addLine(w.target, { segments: [tx("Alpha")] });
+    assert.equal((await e.go({ allowInitialMatch: true })).halted, undefined);
+    w.t.addCollection("D2");
+    await (await w.t.data.getAllCollections()).find((c) => c.getGuid() === "D2")?.saveConfiguration(/** @type {any} */ ({ custom: { vikunjaSyncData: true } }));
+    const theirs = w.t.addRecord("D2", "Vikunja sync: state");
+    w.t.addLine(theirs, { type: "text", props: { [ROLE]: JSON.stringify({ role: "target", projectId: 1, collectionGuid: "C1" }) } });
+    assert.deepEqual((await w.store.roles(w.pair)).target, [w.state, theirs]);
+    w.t.reset();
+    e.remote.resetCounters();
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.counts.deleted, r.counts.parked, r.counts.created, e.remote.writes], [undefined, 0, 0, 0, 0]);
+    await w.store.ensureRecords(w.pair, { activate: true });
+    assert.deepEqual(w.t.calls.filter((c) => c.op === "createCollection" || c.op === "createRecord"), []);
+    assert.deepEqual((await audit(w.pair, e.deps)).roleConflicts, [theirs]);
+  });
+
+  // The other device's state record can have the lower GUID and win: it is new, so it asks for a rebuild and holds no server.
+  it("thymer-todo-ctv: a winning state record that is new writes nothing until the server is confirmed", async () => {
+    const w = await world();
+    w.pair.deleteMode = "delete";
+    const e = engine(w);
+    w.t.addLine(w.target, { segments: [tx("Alpha")] });
+    assert.equal((await e.go({ allowInitialMatch: true })).halted, undefined);
+    const claim = /** @type {string} */ (w.t.kids(w.state)[0]);
+    w.t.raw(claim).props = { [ROLE]: JSON.stringify({ role: "target", projectId: 1, collectionGuid: "C1", rebuild: true }) };
+    e.remote.resetCounters();
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.counts.deleted, r.counts.parked, r.counts.created, e.remote.writes, e.remote.tasks(1).length], ["server", 0, 0, 0, 0, 1]);
+  });
+
   it("a claim belongs to the collection it names: two pairs on one project do not share records", async () => {
     const w = await world();
     const other = { ...w.pair, id: "q", collectionGuid: "C2" };

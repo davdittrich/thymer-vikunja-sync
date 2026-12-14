@@ -196,6 +196,7 @@ result on the ticket.
 | `navigator.locks` with `ifAvailable` | Only with two windows or devices. Open the same workspace in a second window and run `Sync now` in both at once. One must say it is already running. |
 | Q3 open part: an undone delete keeps the line's GUID | Before step 7: delete a fixture line in Thymer, undo it at once, and Claude compares the GUID and the link before and after. If the GUID changes, deletion stays gated and Claude files a finding. |
 | Q2 open part: meta reaches a second device | Needs the second window or device. The link of a line must appear there within a minute. |
+| Whether Thymer's duplicate of a line copies the plugin's link data (thymer-todo-h1o) | Duplicate a line of a task that has a start date and no due date. The copy's new Vikunja task must have the same start date. If it has none, the copy lost the data, and only a date range on the line keeps a start. |
 | Thymer adapter on the real SDK (record visibility, line order, move, fresh props, ref segments) | All steps. Any wrong order or lost meta shows in Audit. |
 
 ## Request budget measurement (optional, 1 hour)
