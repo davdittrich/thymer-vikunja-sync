@@ -88,7 +88,7 @@ function miniVikunja() {
     if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [...tasks.values()] : []);
     if (method === "PUT" && path === "/projects/1/tasks") {
       v.writes++;
-      const t = { ...body, id: tasks.size + 1, project_id: 1, labels: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
+      const t = { ...body, id: tasks.size + 1, project_id: 1, labels: null, assignees: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
       tasks.set(t.id, t);
       return json(t, 201);
     }
@@ -2126,6 +2126,19 @@ describe("engine", () => {
     eq(v.writes, 0);
     eq(lt(w, a).description, "a\nb");
     eq(lt(w, x).description, "x\n\ny");
+  });
+
+  it("m8c: the run after a create writes nothing", async () => {
+    const w = await world();
+    w.store.seed(w.target, task({ title: "A" }));
+    const v = miniVikunja(); // answers assignees: null, as Vikunja does for a task without assignees
+    const go = () => sync(w.pair, { ...w.deps, remote: v.remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+    eq((await go()).counts.created, 1);
+    w.store.resetCounters();
+    v.writes = 0;
+    eq((await go()).halted, undefined);
+    eq(w.store.writes, 0, `store writes in run 2: ${w.store.calls.join(",")}`);
+    eq(v.writes, 0);
   });
 
   it("bj6.191: text Thymer cannot store (tab, form feed, vertical tab, control characters, no-break space) is never written back to Vikunja", async () => {

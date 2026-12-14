@@ -901,7 +901,7 @@ var plugins = (() => {
       const sent = { ...rest, priority: rest.priority ?? 0 };
       const id = await remote.create(pair.projectId, sent, guid);
       link(guid, id);
-      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: sent });
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
     }, "createTask");
     const createLine = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
       const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);

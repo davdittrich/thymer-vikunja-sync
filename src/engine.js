@@ -1120,7 +1120,8 @@ async function run(pair, deps, opts, rep) {
     const sent = { ...rest, priority: rest.priority ?? 0 };
     const id = await remote.create(pair.projectId, sent, guid);
     link(guid, id);
-    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: sent });
+    // The base states the empty assignees: Vikunja answers null for them, read as "" (thymer-todo-m8c).
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
   };
   /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
    * base holds only what the meta write itself leaves on the line: store.create writes the done status and the
