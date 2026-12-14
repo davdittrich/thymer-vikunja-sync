@@ -1128,10 +1128,12 @@ var plugins = (() => {
       });
     }, "lose");
     for (const { l, kind } of j.lostRemote) {
+      const pg = lpar(l);
+      const parent = pg === null ? null : guidToId.get(pg) ?? l.meta?.base.parent ?? null;
       const lost = { guid: l.guid, vikunjaId: l.meta?.vikunjaId ?? 0, side: (
         /** @type {const} */
         "vikunja"
-      ), recordGuid: l.recordGuid, survivor: { ...l.task }, base: l.meta?.base ?? null };
+      ), recordGuid: l.recordGuid, survivor: { ...l.task, parent }, base: l.meta?.base ?? null };
       lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair));
     }
     for (const { r, guid, kind } of j.lostLocal) {

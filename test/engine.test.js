@@ -1202,6 +1202,22 @@ describe("engine", () => {
   });
 
   // ------------------------------------------------------------------ 25
+  it("G3: rfs: a restored child of a task deleted in delete mode goes back under its parent", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const p = link(w, { title: "P" });
+    const c = link(w, { title: "C" }, { parentGuid: p.guid, parentId: p.id });
+    await run(w);
+    w.remote.deleteTask(c.id);
+    await run(w);
+    eq(w.store.line(c.guid), undefined);
+    w.store.tick(w.pair, "tombstone", true);
+    eq((await run(w)).counts.restored, 1);
+    const back = w.store.tasks(w.pair).find((l) => l.task.title === "C");
+    eq(back?.parentGuid, p.guid);
+    eq(rt(w, /** @type {number} */ (back?.meta?.vikunjaId)).parent, p.id);
+    await settle(w);
+  });
+
   it("G3: tombstones: a restore whose survivor gained a new link only resolves", async () => {
     const w = await world();
     const s = link(w, { title: "S" });
