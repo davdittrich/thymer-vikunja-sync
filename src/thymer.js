@@ -1125,7 +1125,7 @@ export function createTaskStore(sdk) {
       const rec = line.getRecord();
       // A note named as its task follows the task's title; a note the user renamed keeps its name. Renamed first: a
       // failed meta write is retried, and the old base no longer has to match.
-      if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
+      if (was && title && title !== was && rec.getName() === was && mainOf(await rec.getLineItems(false))?.guid === guid) {
         try {
           rec.prop("title")?.set(title);
         } catch {

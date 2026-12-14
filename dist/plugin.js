@@ -2560,7 +2560,7 @@ var plugins = (() => {
           const title = meta?.base.title;
           if (meta && title === void 0 && was) ok("setMeta", [await line.setMetaProperty(NAMED_KEY, JSON.stringify(was))]);
           const rec = line.getRecord();
-          if (was && title && title !== was && rec.getName() === was && (await rec.getLineItems(false)).find((l) => parentOf(l) === null && l.getTaskStatus() !== null)?.guid === guid) {
+          if (was && title && title !== was && rec.getName() === was && mainOf(await rec.getLineItems(false))?.guid === guid) {
             try {
               rec.prop("title")?.set(title);
             } catch {
