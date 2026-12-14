@@ -2104,6 +2104,8 @@ ${logRole(kind)}`;
             const local = await createLine(rec, made, null, "text", [tx(`Thymer: ${shown(e.local)}`)], { [CHOICE_KEY]: "local" });
             ok("log", [local]);
             ok("log", [await createLine(rec, made, local, "text", [tx(`Vikunja: ${shown(e.remote)}`)], { [CHOICE_KEY]: "remote" })]);
+            const task = await lineOf(data, e.guid);
+            if (task && parentOf(task) === null && await inCollection(pair, task.getRecord().guid)) await mirror(task.getRecord(), { guid: e.guid });
           }
           return made.guid;
         },

@@ -634,13 +634,13 @@ labels}`: what the fields held, read back, after the last write.
 *   `list` and `update` read a main task the same way: a field that differs from
     a stamp of this record wins while the line still equals that stamp. Else the
     line wins. Without a stamp for the record, fields are ignored.
-*   `setMeta` is the mirror point: it gives line and fields that one value and
-    writes the stamp. `create` and `update` write no fields.
+*   `setMeta` mirrors: it gives line and fields that one value and writes the
+    stamp. `create` and `update` write no fields. When line and field were both
+    edited, the line's value goes to the field too.
+*   A waiting conflict writes no meta, so `log` mirrors the task of a conflict
+    it records. A later field edit then counts against that stamp.
 *   `migrate` mirrors every main task without a stamp for its record, and
     `remove` mirrors a promoted task from its line alone.
-
-Known gap: a waiting conflict writes no meta, so a line edit that opened one is
-not stamped. A later field edit of that value then loses to the line.
 
 ### Conflicts
 
@@ -1255,7 +1255,8 @@ TaskStore (src/thymer.js; fake in test/fakes.js)
   dropLog(pair, kind, ids: string[])                 children first; one read of the
                                                       log record per call
   pick(pair, "conflict" | "tombstone", id, side?)    the user's choice on a log entry
-                                                      (setMeta also mirrors a main task's fields)
+                                                      (setMeta and a conflict's log also mirror
+                                                      a main task's fields)
   roles(pair)                   → Roles
   ensureRecords(pair, { activate?: boolean }?) → Roles
                                 creates a missing log record; creates the target

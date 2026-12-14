@@ -2240,18 +2240,28 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.quiet();
   });
 
-  // PLAN go4 rev 2 gap: a waiting conflict writes no meta (engine.js mergeFields keeps the base), so setMeta, the one
-  // mirror point, never stamps the line edit that opened it. Line and field then both differ from the stamp: line wins.
-  it("a table edit during a conflict that a line edit opened rewrites the conflict row", { todo: "needs a plan decision" }, async () => {
+  // A waiting conflict writes no meta (engine.js mergeFields keeps the base), so logging it mirrors the task.
+  it("a table edit during a conflict that a line edit opened rewrites the conflict row", async () => {
     const s = await synced([{ title: "A", due: "2026-03-05" }]);
     const [a] = s.at;
+    const rows = async () => (await s.w.store.readLog(s.w.pair, "conflict")).map((r) => [r.entry.local, r.entry.remote]);
     s.w.t.raw(a.guid).segments = [tx("A "), day(2026, 3, 7)];
     s.e.remote.edit(a.id, { due: "2026-03-08" });
     await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_due.day, 7, "the field took the line's value");
     s.w.t.setValue(a.rec, "vs_due", date(9));
     await s.run();
+    assert.deepEqual(await rows(), [["2026-03-09", "2026-03-08"]]);
+    assert.equal((await cur(s.w, a.guid)).due, "2026-03-09");
+    s.w.t.raw(a.guid).segments = [tx("A "), day(2026, 3, 10)];
+    await s.run();
+    assert.deepEqual([await rows(), s.w.t.values(a.rec).vs_due], [[["2026-03-10", "2026-03-08"]], date(10)], "a later line edit too");
+    await s.quiet();
     const [row] = await s.w.store.readLog(s.w.pair, "conflict");
-    assert.equal(row?.entry.local, "2026-03-09");
+    await s.w.store.pick(s.w.pair, "conflict", /** @type {string} */ (row?.id), "local");
+    await s.run();
+    assert.deepEqual([s.remote(a.id).due, s.w.t.values(a.rec).vs_due], ["2026-03-10", date(10)]);
+    await s.quiet();
   });
 
   it("a field edit that loses to the preferred Vikunja leaves no stale field behind", async () => {

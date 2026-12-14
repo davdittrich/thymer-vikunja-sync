@@ -74,8 +74,6 @@ Known limits:
 
 * If you change a value on the task line and in the field between two runs,
   the line wins.
-* While a conflict that started on the task line waits, an edit in the field
-  of that value has no effect. Pick a side in the settings panel.
 * A new title typed in a table cell renames the note and does not sync.
 * A card that you add with "+ New" has no task line and does not sync.
 * These views have not run in a live Thymer workspace yet.
