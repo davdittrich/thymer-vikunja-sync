@@ -559,7 +559,7 @@ var plugins = (() => {
       if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
       if (server === null) await store.setServer(pair, deps.config.baseUrl);
     }, "setup");
-    const local = await store.list(pair);
+    const local = await store.list(pair, { repair: opts.mode !== "dry" });
     if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
       rep.halted = "config";
       rep.reason = "meta version is newer than this plugin";
@@ -1599,7 +1599,8 @@ var plugins = (() => {
       /** @type {Record<string, any>} */
       asFields(task)
     );
-    const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+    const stale = /* @__PURE__ */ __name((k) => !!mark.pending && k in mark.pending && same(fields[k], mark.pending[k]), "stale");
+    const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
     const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
     return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" } };
   }
@@ -1781,17 +1782,15 @@ var plugins = (() => {
         /** @type {Record<string, any>} */
         asFields(want)
       );
-      let whole = true;
-      for (const k of FIELD_KEYS) {
-        if (!(k in fields) || same(fields[k], to[k]) || k === "status" && userStatus(fields[k]) && to[k] === "open") continue;
+      const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
+      for (const k of tried) {
         try {
           writeField(rec, k, to[k], sdk.DateTime);
         } catch {
-          whole = false;
         }
       }
       const token = lineToken(rec);
-      if (whole && token && token.text() !== line.guid) token.set(line.guid);
+      if (token && token.text() !== line.guid) token.set(line.guid);
       let segments = (
         /** @type {Seg[]} */
         line.segments
@@ -1805,8 +1804,18 @@ var plugins = (() => {
       ));
       if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
       ok("setMeta", await Promise.all(jobs));
-      const held = readFields(rec, sdk.DateTime);
-      const mine = JSON.stringify({ rec: rec.guid, ...held, ...userStatus(held.status) ? { status: "open" } : {} });
+      const held = (
+        /** @type {Record<string, any>} */
+        readFields(rec, sdk.DateTime)
+      );
+      const failed = tried.filter((k) => !same(held[k], to[k]));
+      const mine = JSON.stringify({
+        rec: rec.guid,
+        ...held,
+        ...userStatus(held.status) ? { status: "open" } : {},
+        ...Object.fromEntries(failed.map((k) => [k, to[k]])),
+        ...failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}
+      });
       if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
       for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
     }
@@ -1901,13 +1910,19 @@ var plugins = (() => {
     const store = (
       /** @satisfies {TaskStore} */
       {
-        async list(pair) {
+        async list(pair, opts = {}) {
           workspace = null;
           tails.clear();
           members.clear();
           logTails.clear();
           const out = [];
-          const all = await scanPair(pair);
+          let all = await scanPair(pair);
+          const unwritten = !opts.repair ? [] : all.filter(inScope).filter((s) => {
+            const line = mainOf(s.lines);
+            return line && stampOn(line, s.rec)?.pending;
+          });
+          for (const s of unwritten) await mirror(s.rec);
+          if (unwritten.length) all = await scanPair(pair);
           blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
           for (const s of all) {
             if (!inScope(s)) continue;

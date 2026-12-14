@@ -64,6 +64,7 @@ function fakeSdk() {
   /** @type {{ afterMove: null | ((raw: Raw) => void) }} */
   const hooks = { afterMove: null };
   /** Records that something links to. @type {Set<string>} */ const referred = new Set();
+  /** Field ids whose writes throw. @type {Set<string>} */ const refused = new Set();
   /** Read counts: a full scan is one getAllRecords; lineSnapshots counts the line views that getLineItems, getLineItem and getTreeContext build (their real cost). */
   const reads = { getAllRecords: 0, getLineItems: 0, getTreeContext: 0, lineSnapshots: 0, parentGuid: 0 };
 
@@ -169,7 +170,10 @@ function fakeSdk() {
       getBackReferenceRecords: async () => (referred.has(guid) ? [{}] : []),
       // The collection's active fields; a property is read and written by its field id.
       getAllProperties: () => (/** @type {any[]} */ (cols.find((c) => c.guid === r.col)?.conf.fields ?? [])).filter((f) => f.active !== false).map((f) => {
-        const put = (/** @type {any} */ v) => write("setValue", guid, () => { r.values = { ...r.values, [f.id]: v }; });
+        const put = (/** @type {any} */ v) => write("setValue", guid, () => {
+          if (refused.has(f.id)) throw new Error(`refused ${f.id}`);
+          r.values = { ...r.values, [f.id]: v };
+        });
         return {
           guid: f.id, name: f.label,
           count: () => [r.values?.[f.id] ?? []].flat().length,
@@ -265,6 +269,10 @@ function fakeSdk() {
       }
     },
     /** The user links to a record from elsewhere. @param {string} rec */ refer(rec) { referred.add(rec); },
+    /** Thymer refuses writes of these fields; none: writes work again. @param {...string} ids */ refuse(...ids) {
+      refused.clear();
+      for (const id of ids) refused.add(id);
+    },
     /** The user drags a line to the top of its level. @param {string} guid */ toTop(guid) {
       const raw = /** @type {Raw} */ (lines.get(guid));
       const sibs = kidsOf(raw.rec, raw.parent);
@@ -2317,6 +2325,36 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const e = { guid: a.guid, vikunjaId: a.id, field: /** @type {const} */ ("due"), local: "2026-03-01", remote: "2026-03-02" };
     await s.w.store.log(s.w.pair, "conflict", e);
     assert.equal((await s.w.store.readLog(s.w.pair, "conflict")).length, 1);
+  });
+
+  it("thymer-todo-2wn: a table edit after a refused field write still wins", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.refuse("vs_due");
+    s.e.remote.edit(a.id, { due: "2026-03-08" });
+    await s.run();
+    await s.run();
+    assert.equal(s.remote(a.id).due, "2026-03-08", "the old field value is no edit");
+    s.w.t.refuse();
+    s.w.t.setValue(a.rec, "vs_due", date(11));
+    await s.run();
+    assert.deepEqual([s.remote(a.id).due, (await cur(s.w, a.guid)).due, s.w.t.values(a.rec).vs_due], ["2026-03-11", "2026-03-11", date(11)]);
+    await s.quiet();
+  });
+
+  it("thymer-todo-2wn: a refused field write is tried again before the next run plans, not in a dry run", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }]);
+    const [a] = s.at;
+    s.w.t.refuse("vs_due");
+    s.e.remote.edit(a.id, { due: "2026-03-08" });
+    await s.run();
+    s.w.t.refuse();
+    s.w.t.reset();
+    await s.run({ mode: "dry" });
+    assert.deepEqual([s.w.t.calls, s.w.t.values(a.rec).vs_due], [[], date(5)]);
+    await s.run();
+    assert.equal(s.w.t.values(a.rec).vs_due.day, 8);
+    await s.quiet();
   });
 
   it("a board drag sets Vikunja done on an incremental run, and ticks the line", async () => {

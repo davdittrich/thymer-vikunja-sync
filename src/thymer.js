@@ -411,7 +411,9 @@ const mainOf = (lines) => lines.find((l) => parentOf(l) === null && l.getTaskSta
 function combine(task, fields, mark) {
   if (!mark) return task;
   const line = /** @type {Record<string, any>} */ (asFields(task));
-  const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
+  // a field still holding what a refused write left is no edit (thymer-todo-2wn)
+  const stale = (/** @type {string} */ k) => !!mark.pending && k in mark.pending && same(fields[k], mark.pending[k]);
+  const edited = FIELD_KEYS.filter((k) => k in fields && k in mark && !(k === "status" && userStatus(fields[k])) && !stale(k) && !same(fields[k], mark[k]) && same(line[k], mark[k]));
   const { status, ...won } = Object.fromEntries(edited.map((k) => [k, fields[k]]));
   return { ...task, ...won, ...(status === undefined ? {} : { done: status === "done" }) };
 }
@@ -623,18 +625,16 @@ export function createTaskStore(sdk) {
     if (!Object.keys(fields).length) return;
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
-    let whole = true;
-    for (const k of FIELD_KEYS) {
-      if (!(k in fields) || same(fields[k], to[k]) || (k === "status" && userStatus(fields[k]) && to[k] === "open")) continue;
+    const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
+    for (const k of tried) {
       try {
         writeField(rec, k, to[k], sdk.DateTime);
       } catch {
-        whole = false; // one refused field: the others, the line and the stamp still go
+        // one refused field: the others, the line and the stamp still go
       }
     }
-    // Named only when every field holds this line's value; else the fields stay unread for it.
     const token = lineToken(rec);
-    if (whole && token && token.text() !== line.guid) token.set(line.guid);
+    if (token && token.text() !== line.guid) token.set(line.guid);
     let segments = /** @type {Seg[]} */ (line.segments);
     if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
     if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
@@ -643,8 +643,15 @@ export function createTaskStore(sdk) {
     if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
     ok("setMeta", await Promise.all(jobs));
     // The stamp last: a failed line write leaves the field edit to be seen again.
-    const held = readFields(rec, sdk.DateTime);
-    const mine = JSON.stringify({ rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}) });
+    const held = /** @type {Record<string, any>} */ (readFields(rec, sdk.DateTime));
+    // A write that did not take: the stamp holds the value meant, and beside it what the field still holds, so that one
+    // is no edit, another one is, and `list` tries again (thymer-todo-2wn).
+    const failed = tried.filter((k) => !same(held[k], to[k]));
+    const mine = JSON.stringify({
+      rec: rec.guid, ...held, ...(userStatus(held.status) ? { status: "open" } : {}),
+      ...Object.fromEntries(failed.map((k) => [k, to[k]])),
+      ...(failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}),
+    });
     if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
     // Another line's stamp is of values the fields no longer hold.
     for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
@@ -759,13 +766,20 @@ export function createTaskStore(sdk) {
   }
 
   const store = /** @satisfies {TaskStore} */ ({
-    async list(pair) {
+    async list(pair, opts = {}) {
       workspace = null;
       tails.clear();
       members.clear();
       logTails.clear();
       /** @type {LocalTask[]} */ const out = [];
-      const all = await scanPair(pair);
+      let all = await scanPair(pair);
+      // a field write refused earlier is made before this run reads and plans (thymer-todo-2wn)
+      const unwritten = !opts.repair ? [] : all.filter(inScope).filter((s) => {
+        const line = mainOf(s.lines);
+        return line && stampOn(line, s.rec)?.pending;
+      });
+      for (const s of unwritten) await mirror(s.rec);
+      if (unwritten.length) all = await scanPair(pair);
       blanks = groupBy(all.filter((s) => s.inPair && !s.claim && s.lines.every(isBlankLine)).map((s) => s.rec), (r) => r.getName());
       for (const s of all) {
         if (!inScope(s)) continue;
