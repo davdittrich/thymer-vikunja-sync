@@ -2699,6 +2699,23 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     return { ...s, a };
   }
 
+  /** A restore of a task gone on both sides, stopped once at `of[op]`. @param {(s: any) => any} of @param {string} op */
+  async function stoppedRestore(of, op) {
+    const s = await ticked();
+    await (await s.w.t.data.getLineItem(s.a.guid))?.delete();
+    const target = of(s);
+    const real = target[op];
+    target[op] = async () => { throw new Error("stopped"); };
+    await assert.rejects(s.e.go(), /stopped/);
+    target[op] = real;
+    await s.run();
+    await s.run();
+    assert.deepEqual(made(s), [["2026-03-05", null]]);
+    await s.quiet();
+  }
+
+  it("thymer-todo-pww: a restore stopped before its tombstone is dropped keeps the start", () => stoppedRestore((s) => s.w.store, "dropLog"));
+
   it("thymer-todo-icx: a parked line keeps its start, and a restore makes the task with it", async () => {
     const s = await ticked();
     assert.equal((await cur(s.w, s.a.guid)).start, "2026-03-05");

@@ -9,7 +9,7 @@
  * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
  * @typedef {{ v: number, vikunjaId: number, base: Task, moving?: string }} Meta
  *   `moving`: a 0.1.0 start date is coming off the line (thymer-todo-8x7).
- * @typedef {{ v: number, restores: string }} RestoreMark
+ * @typedef {{ v: number, restores: string, start?: string }} RestoreMark
  *   The meta of a line a restore created before its task exists: the tombstone row it restores (bj6.186). No
  *   `vikunjaId`, so it reads as no Meta and the line stays new; the meta write of its task replaces it.
  * @typedef {{ guid: string, recordGuid: string, parentGuid: string | null, task: Task,
@@ -1062,7 +1062,8 @@ async function run(pair, deps, opts, rep) {
      * marked line, so a create that applied but threw, or a failed drop, never makes a second line (bj6.141, bj6.186). */
     const recreate = async () => {
       const { pg, t } = nest(sv);
-      const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id }, pg, e.recordGuid);
+      // the line states no start without a due date: the mark holds it for a retry (thymer-todo-pww)
+      const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id, ...(t.start === null ? {} : { start: t.start }) }, pg, e.recordGuid);
       if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
       await drop();
       await createTask(guid, t);

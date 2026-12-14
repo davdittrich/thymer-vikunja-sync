@@ -888,7 +888,7 @@ var plugins = (() => {
       const drop = /* @__PURE__ */ __name(() => store.dropLog(pair, "tombstone", [row.id]), "drop");
       const recreate = /* @__PURE__ */ __name(async () => {
         const { pg, t } = nest(sv);
-        const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id }, pg, e.recordGuid);
+        const guid = await store.create(pair, t, { v: META_VERSION, restores: row.id, ...t.start === null ? {} : { start: t.start } }, pg, e.recordGuid);
         if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
         await drop();
         await createTask(guid, t);
