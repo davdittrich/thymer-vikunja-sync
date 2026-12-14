@@ -680,11 +680,15 @@ due date. A start with no due stays off the line.
     agrees with Vikunja, or one whose start reads from the older link data.
     Neither sends Vikunja a wrong value.
 *   Meta `v: 1` (0.1.0) wrote a start with no due as the line's date. A `v: 1`
-    link of that kind reads a lone date as the start. `migrate` takes it off the
-    line and then writes `v: 2`, under the lease; a stop between the two changes
-    no reading. A line that differs from the link's start was edited since: it
+    link of that kind reads a lone date as that value, and no date as a removal
+    by the user. `migrate` moves it off the line and then writes `v: 2`, under
+    the lease. While it does, `moving` names the value, so a stop between
+    changes no reading. A line that differs from the link was edited since: it
     stays `v: 1` until a sync writes its meta. A build that knows only `v: 1`
     stops on a `v: 2` link.
+*   Where a link is dropped (`park`, `forgetLinks`), the meta keeps `{v, start}`,
+    which reads as no link. A restore mark holds the start the same way until the
+    task's link replaces it.
 
 ### Conflicts
 
@@ -1255,8 +1259,9 @@ LocalTask  = { guid, recordGuid, parentGuid: string | null, task: Task,
                restores?: string }      // tombstone entry ID of a RestoreMark
 RemoteTask = { id, projectId, updated: string, task: Task,
                markerGuid: string | null, reserved: ReservedKind[] }
-Meta       = { v: 2, vikunjaId: number, base: Task }  // v: see Dates on a line
-RestoreMark= { v: 2, restores: string }  // reads as no Meta
+Meta       = { v: 2, vikunjaId: number, base: Task,
+               moving?: string }                      // v: see Dates on a line
+RestoreMark= { v: 2, restores: string, start?: string }  // reads as no Meta
 Expect     = { local: Task, remote: Task }
 Cache      = { knownLinks: Map<string, number>,
                knownRecords: Map<string, string>,   // guid → record GUID
