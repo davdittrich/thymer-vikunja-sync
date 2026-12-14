@@ -49,6 +49,8 @@ const NAMED_KEY = `${META_KEY}.named`;
 const FROM_KEY = `${META_KEY}.from`;
 /** The field stamp on a main task's line: the record and what its fields held after the last write. */
 const FIELDS_KEY = `${META_KEY}.fields`;
+/** The guid of the old log line a rewritten entry was written from (thymer-todo-9z8). */
+const WAS_KEY = `${META_KEY}.was`;
 /** The config custom field that marks a collection as the plugin's data. */
 const DATA_KEY = "vikunjaSyncData";
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -208,13 +210,27 @@ function taskAncestor(line, byGuid) {
 /** The entry a top-level log line holds, else null. @param {PluginLineItem} l */
 const entryOf = (l) => (parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null);
 
+/**
+ * Old entry lines whose copy already claims the entry, as a crash in the rewrite leaves them (thymer-todo-9z8), each as
+ * [the old line, the copy]. The copy names the line it was written from: two entries that are merely equal stay two.
+ * @param {PluginLineItem[]} lines
+ */
+function twins(lines) {
+  const copies = new Map(lines.filter(entryOf).map((l) => [json(l.props?.[WAS_KEY]), l]));
+  return lines.flatMap(/** @returns {Array<[PluginLineItem, PluginLineItem]>} */ (l) => {
+    const copy = entryOf(l) && copies.get(l.guid);
+    return copy ? [[l, copy]] : [];
+  });
+}
+
 /** @param {PluginLineItem[]} lines a log record's @param {LogKind} kind @returns {LogRow[]} */
 function logRows(lines, kind) {
   const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
   const kids = groupBy(lines, (l) => l.parent_guid);
+  const replaced = new Set(twins(lines).map(([l]) => l.guid));
   return lines.flatMap(/** @returns {LogRow[]} */ (l) => {
     const e = entryOf(l);
-    if (!e || e.kind !== kind) return [];
+    if (!e || e.kind !== kind || replaced.has(l.guid)) return [];
     const pick = json(l.props?.[PICK_KEY]); // the panel's pick; an older build's entry was ticked instead
     if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
     // A choice is found by its side (bj6.203); an entry written before the side marks reads by position.
@@ -1029,7 +1045,8 @@ export function createTaskStore(sdk) {
 
     async dropLog(pair, kind, ids) {
       const { holder } = await logHolder(pair, kind);
-      if (holder) await dropEntries(holder.lines, ids, "dropLog");
+      // a copy goes with the old line it replaced, which would surface again
+      if (holder) await dropEntries(holder.lines, [...ids, ...twins(holder.lines).filter(([, copy]) => ids.includes(copy.guid)).map(([old]) => old.guid)], "dropLog");
     },
 
     async server(pair) {
@@ -1101,7 +1118,7 @@ export function createTaskStore(sdk) {
       // deleted stays deleted, and Activate pair adds it again (thymer-todo-au1).
       const bare = !(/** @type {any} */ (col.getConfiguration()).fields ?? []).some((/** @type {any} */ f) => FIELDS_ADDED.some((x) => x.id === f.id));
       // Nothing an older build left and every field filled: no hold, so a load writes no lease.
-      if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
+      if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
       if (bare) await addViews("migrate", pair);
@@ -1114,23 +1131,35 @@ export function createTaskStore(sdk) {
         const from = json(line.props?.[FROM_KEY]);
         await leave(line, typeof from === "string" && (await inCollection(pair, from, true)) ? data.getRecord(from) : null);
       }
+      /** A restore mark names its tombstone by the line's guid. @param {string} from @param {string} to */
+      const repoint = async (from, to) => {
+        for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
+          const mark = json(l.props?.[META_KEY]);
+          if (mark?.restores === from) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: to }))]);
+        }
+      };
       for (const s of logRecords(all)) {
         const kids = groupBy(s.lines, (l) => l.parent_guid);
-        for (const old of taskEntries(s.lines)) {
+        const gone = new Set();
+        for (const [old, copy] of twins(s.lines)) {
+          await hold();
+          await repoint(old.guid, copy.guid);
+          await dropEntries(s.lines, [old.guid], "migrate");
+          gone.add(old.guid);
+        }
+        for (const old of taskEntries(s.lines).filter((l) => !gone.has(l.guid))) {
           const e = entryOf(old);
           // the old line's tick is its pick
           const picked = logRows(s.lines, e.kind).find((r) => r.id === old.guid)?.picked;
           const { [ENTRY_KEY]: entry, ...props } = old.props ?? {};
           if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
+          props[WAS_KEY] = JSON.stringify(old.guid);
           await hold();
+          // The old line gives up the entry last: until then a crash leaves both, and `twins` tells them apart.
           await asText(s.rec, kids, old, null, old, props, async (copy) => {
             ok("migrate", [await copy.setMetaProperty(ENTRY_KEY, /** @type {string} */ (entry))]);
+            await repoint(old.guid, copy.guid);
             ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
-            // a restore mark names its tombstone by the line's guid
-            for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
-              const mark = json(l.props?.[META_KEY]);
-              if (mark?.restores === old.guid) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: copy.guid }))]);
-            }
           });
         }
       }

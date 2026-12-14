@@ -1287,6 +1287,7 @@ var plugins = (() => {
   var NAMED_KEY = `${META_KEY}.named`;
   var FROM_KEY = `${META_KEY}.from`;
   var FIELDS_KEY = `${META_KEY}.fields`;
+  var WAS_KEY = `${META_KEY}.was`;
   var DATA_KEY = "vikunjaSyncData";
   var ROLES = (
     /** @type {const} */
@@ -1420,14 +1421,26 @@ var plugins = (() => {
   }
   __name(taskAncestor, "taskAncestor");
   var entryOf = /* @__PURE__ */ __name((l) => parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null, "entryOf");
+  function twins(lines) {
+    const copies = new Map(lines.filter(entryOf).map((l) => [json(l.props?.[WAS_KEY]), l]));
+    return lines.flatMap(
+      /** @returns {Array<[PluginLineItem, PluginLineItem]>} */
+      (l) => {
+        const copy = entryOf(l) && copies.get(l.guid);
+        return copy ? [[l, copy]] : [];
+      }
+    );
+  }
+  __name(twins, "twins");
   function logRows(lines, kind) {
     const ticked = /* @__PURE__ */ __name((l) => l?.getTaskStatus() === "done", "ticked");
     const kids = groupBy(lines, (l) => l.parent_guid);
+    const replaced = new Set(twins(lines).map(([l]) => l.guid));
     return lines.flatMap(
       /** @returns {LogRow[]} */
       (l) => {
         const e = entryOf(l);
-        if (!e || e.kind !== kind) return [];
+        if (!e || e.kind !== kind || replaced.has(l.guid)) return [];
         const pick = json(l.props?.[PICK_KEY]);
         if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
         const choices = kids.get(l.guid) ?? [];
@@ -2168,7 +2181,7 @@ ${logRole(kind)}`;
         },
         async dropLog(pair, kind, ids) {
           const { holder } = await logHolder(pair, kind);
-          if (holder) await dropEntries(holder.lines, ids, "dropLog");
+          if (holder) await dropEntries(holder.lines, [...ids, ...twins(holder.lines).filter(([, copy]) => ids.includes(copy.guid)).map(([old]) => old.guid)], "dropLog");
         },
         async server(pair) {
           return serverOn((await claimed(pair, "target"))?.claim);
@@ -2234,7 +2247,7 @@ ${logRole(kind)}`;
           const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
           const bare = !/** @type {any} */
           (col.getConfiguration().fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
-          if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
+          if (!bare && !unfilled(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
           await hold();
           all = await scanPair(pair);
           if (bare) await addViews("migrate", pair);
@@ -2246,13 +2259,27 @@ ${logRole(kind)}`;
             const from = json(line.props?.[FROM_KEY]);
             await leave(line, typeof from === "string" && await inCollection(pair, from, true) ? data.getRecord(from) : null);
           }
+          const repoint = /* @__PURE__ */ __name(async (from, to) => {
+            for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
+              const mark = json(l.props?.[META_KEY]);
+              if (mark?.restores === from) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: to }))]);
+            }
+          }, "repoint");
           for (const s of logRecords(all)) {
             const kids = groupBy(s.lines, (l) => l.parent_guid);
-            for (const old of taskEntries(s.lines)) {
+            const gone = /* @__PURE__ */ new Set();
+            for (const [old, copy] of twins(s.lines)) {
+              await hold();
+              await repoint(old.guid, copy.guid);
+              await dropEntries(s.lines, [old.guid], "migrate");
+              gone.add(old.guid);
+            }
+            for (const old of taskEntries(s.lines).filter((l) => !gone.has(l.guid))) {
               const e = entryOf(old);
               const picked = logRows(s.lines, e.kind).find((r) => r.id === old.guid)?.picked;
               const { [ENTRY_KEY]: entry, ...props } = old.props ?? {};
               if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
+              props[WAS_KEY] = JSON.stringify(old.guid);
               await hold();
               await asText(s.rec, kids, old, null, old, props, async (copy) => {
                 ok("migrate", [await copy.setMetaProperty(
@@ -2260,11 +2287,8 @@ ${logRole(kind)}`;
                   /** @type {string} */
                   entry
                 )]);
+                await repoint(old.guid, copy.guid);
                 ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
-                for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
-                  const mark = json(l.props?.[META_KEY]);
-                  if (mark?.restores === old.guid) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: copy.guid }))]);
-                }
               });
             }
           }

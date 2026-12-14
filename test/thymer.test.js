@@ -80,7 +80,8 @@ function fakeSdk() {
     calls.push({ op, guid });
     const inj = inject.get(op);
     if (inj instanceof Error) throw inj;
-    if (inj !== undefined) return inj;
+    if (typeof inj === "function") inj(guid); // it throws for the writes it picks
+    else if (inj !== undefined) return inj;
     return fn();
   };
   /** @param {Raw} raw @param {string | null} parent @param {string | null} after */
@@ -2084,6 +2085,30 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     w.t.refer(rec);
     await w.store.remove(b, w.pair);
     assert.equal(w.t.name(rec), "B");
+  });
+
+  it("thymer-todo-9z8: a crash in the middle of rewriting an entry shows it once, and the next load leaves one line", async () => {
+    for (const kind of /** @type {const} */ (["tombstone", "conflict"])) {
+      const { w, a } = await old(false);
+      const stone = { guid: "g", vikunjaId: 9, side: "thymer", recordGuid: null, at: 1, reason: "deleted", survivor: task({ title: "Old" }), base: null, mode: "flag" };
+      if (kind === "tombstone") await w.store.log(w.pair, kind, /** @type {any} */ (stone));
+      const [row] = await w.store.readLog(w.pair, kind);
+      const id = /** @type {string} */ (row?.id);
+      const rec = w.t.raw(id).rec;
+      Object.assign(w.t.raw(id), { type: "task", status: "done" });
+      w.t.raw(a).props[META] = JSON.stringify({ v: 1, restores: id });
+      w.t.inject("setMetaProperty", (/** @type {string} */ guid) => { if (guid === id) throw new Error("crash"); });
+      await assert.rejects(w.store.migrate(w.pair));
+      const entries = () => w.t.kids(rec).filter((g) => w.t.raw(g).props[`${META}.entry`] !== undefined);
+      assert.equal(entries().length, 2, "both lines claim the entry");
+      const rows = await w.store.readLog(w.pair, kind);
+      assert.equal(rows.length, 1);
+      w.t.inject("setMetaProperty", undefined);
+      await createTaskStore(/** @type {any} */ (w.t.sdk)).migrate(w.pair);
+      assert.deepEqual(entries(), [rows[0]?.id]);
+      assert.equal(JSON.parse(w.t.raw(a).props[META]).restores, rows[0]?.id);
+      if (kind === "tombstone") assert.equal(rows[0]?.picked, true);
+    }
   });
 
   it("migrate that cannot move a line leaves it and no empty note", async () => {

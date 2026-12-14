@@ -698,7 +698,11 @@ record it left (`from`) until that record is trashed or kept, so a load after a
 crash finishes the step.
 
 A move first takes an empty record of the same name, if one exists, so a crash
-between a create and its move leaves none behind. A log entry that an older build wrote as a task is
+between a create and its move leaves none behind.
+
+While a rewrite runs, the old line and its copy can both claim one entry. The
+copy names the old line (`was`), so the log reads the copy only, and the next
+load deletes the old line. A log entry that an older build wrote as a task is
 written again as a text line with its choices and meta; a tick becomes the
 pick.
 
