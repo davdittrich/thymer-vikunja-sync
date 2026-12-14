@@ -203,6 +203,37 @@ function taskAncestor(line, byGuid) {
   return null;
 }
 
+/** The entry a top-level log line holds, else null. @param {PluginLineItem} l */
+const entryOf = (l) => (parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null);
+
+/** @param {PluginLineItem[]} lines a log record's @param {LogKind} kind @returns {LogRow[]} */
+function logRows(lines, kind) {
+  const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
+  const kids = groupBy(lines, (l) => l.parent_guid);
+  return lines.flatMap(/** @returns {LogRow[]} */ (l) => {
+    const e = entryOf(l);
+    if (!e || e.kind !== kind) return [];
+    const pick = json(l.props?.[PICK_KEY]); // the panel's pick; an older build's entry was ticked instead
+    if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
+    // A choice is found by its side (bj6.203); an entry written before the side marks reads by position.
+    const choices = kids.get(l.guid) ?? [];
+    const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== undefined);
+    const choice = (/** @type {"local" | "remote"} */ side) => (sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1]);
+    const local = choice("local");
+    const remote = choice("remote");
+    const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+    // A choice line that was never written (a failed log) or was deleted leaves the entry incomplete (bj6.204).
+    return [{ id: l.guid, entry: e.entry, picked, ...(local && remote ? {} : { incomplete: true }) }];
+  });
+}
+
+/** An older build's log entries that are tasks, or have a task below them (thymer-todo-33l). @param {PluginLineItem[]} lines */
+function taskEntries(lines) {
+  const kids = groupBy(lines, (l) => l.parent_guid);
+  const task = (/** @type {PluginLineItem} */ l) => l.type === "task" || (kids.get(l.guid) ?? []).some(task);
+  return lines.filter((l) => entryOf(l) && task(l));
+}
+
 // ---------------------------------------------------------------- writing segments
 
 /** @param {string} text @returns {Seg} */
@@ -400,6 +431,23 @@ export function createTaskStore(sdk) {
       await trashIfEmpty(rec); // a line that did arrive stays
       throw e;
     }
+  }
+  /**
+   * Write a log line and the lines below it again as text lines, after it, and delete it (thymer-todo-33l: a line's type
+   * cannot be changed). `flip` runs when the copy is whole and the old one still there.
+   * @param {PluginRecord} rec @param {Map<string | null, PluginLineItem[]>} kids @param {PluginLineItem} line
+   * @param {PluginLineItem | null} parent @param {PluginLineItem | null} after @param {PluginLineItemProps | null} props
+   * @param {(copy: PluginLineItem) => Promise<void>} [flip] @returns {Promise<PluginLineItem>}
+   */
+  async function asText(rec, kids, line, parent, after, props, flip) {
+    const made = await createLine(rec, parent, after, "text", /** @type {Seg[]} */ (line.segments), props);
+    ok("migrate", [made]);
+    const copy = /** @type {PluginLineItem} */ (made);
+    /** @type {PluginLineItem | null} */ let prev = null;
+    for (const k of kids.get(line.guid) ?? []) prev = await asText(rec, kids, k, copy, prev, k.props);
+    await flip?.(copy);
+    ok("migrate", [await line.delete()]);
+    return copy;
   }
   /** @param {string} op @param {string} guid */
   async function fresh(op, guid) {
@@ -755,24 +803,7 @@ export function createTaskStore(sdk) {
 
     async readLog(pair, kind) {
       const { holder } = await logHolder(pair, kind);
-      if (!holder) return [];
-      const ticked = (/** @type {PluginLineItem | undefined} */ l) => l?.getTaskStatus() === "done";
-      const kids = groupBy(holder.lines, (l) => l.parent_guid);
-      return holder.lines.flatMap(/** @returns {LogRow[]} */ (l) => {
-        const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
-        if (!e || e.kind !== kind) return [];
-        const pick = json(l.props?.[PICK_KEY]); // the panel's pick; an older build's entry was ticked instead
-        if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
-        // A choice is found by its side (bj6.203); an entry written before the side marks reads by position.
-        const choices = kids.get(l.guid) ?? [];
-        const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== undefined);
-        const choice = (/** @type {"local" | "remote"} */ side) => (sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1]);
-        const local = choice("local");
-        const remote = choice("remote");
-        const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
-        // A choice line that was never written (a failed log) or was deleted leaves the entry incomplete (bj6.204).
-        return [{ id: l.guid, entry: e.entry, picked, ...(local && remote ? {} : { incomplete: true }) }];
-      });
+      return holder ? logRows(holder.lines, kind) : [];
     },
 
     async pick(pair, kind, id, side) {
@@ -813,8 +844,6 @@ export function createTaskStore(sdk) {
         // A restore mark stays: it names a tombstone row, not a Vikunja task, and without it a retry makes a second line (bj6.250).
         for (const l of s.lines) if (l.props?.[META_KEY] !== undefined && !restoresOf(l.props[META_KEY]).restores) ok("forgetLinks", [await l.setMetaProperty(META_KEY, null)]);
       }
-      /** @param {PluginLineItem} l */
-      const entryOf = (l) => (parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null);
       for (const s of claims(all, pair, "tombstones")) {
         for (const l of s.lines) {
           const e = entryOf(l);
@@ -851,8 +880,10 @@ export function createTaskStore(sdk) {
       let all = await scanPair(pair);
       // A claim line names the record it left until that one is dealt with, so a crash between the two is repaired.
       const left = (/** @type {Scanned[]} */ from) => claims(from, pair, "target").map((s) => /** @type {Claim} */ (s.claim).line).filter((l) => l.props?.[FROM_KEY] !== undefined);
+      // An older build's records may sit in the data collection already, their lines still tasks.
+      const logRecords = (/** @type {Scanned[]} */ from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")];
       // Nothing an older build left: no hold, so a load writes no lease.
-      if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
+      if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
       await hold();
       all = await scanPair(pair); // another device may have moved it while the hold was taken
       /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
@@ -863,6 +894,26 @@ export function createTaskStore(sdk) {
       for (const line of left(all)) {
         const from = json(line.props?.[FROM_KEY]);
         await leave(line, typeof from === "string" && (await inCollection(pair, from, true)) ? data.getRecord(from) : null);
+      }
+      for (const s of logRecords(all)) {
+        const kids = groupBy(s.lines, (l) => l.parent_guid);
+        for (const old of taskEntries(s.lines)) {
+          const e = entryOf(old);
+          // the old line's tick is its pick
+          const picked = logRows(s.lines, e.kind).find((r) => r.id === old.guid)?.picked;
+          const { [ENTRY_KEY]: entry, ...props } = old.props ?? {};
+          if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
+          await hold();
+          await asText(s.rec, kids, old, null, old, props, async (copy) => {
+            ok("migrate", [await copy.setMetaProperty(ENTRY_KEY, /** @type {string} */ (entry))]);
+            ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
+            // a restore mark names its tombstone by the line's guid
+            for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
+              const mark = json(l.props?.[META_KEY]);
+              if (mark?.restores === old.guid) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: copy.guid }))]);
+            }
+          });
+        }
       }
       for (const role of ROLES) {
         let todo = claims(all, pair, role);

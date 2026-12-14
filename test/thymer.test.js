@@ -1941,6 +1941,38 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     }
   });
 
+  it("thymer-todo-33l: migrate writes old task log lines again as text lines, keeping order, props, picks and restore marks", async () => {
+    for (const already of [false, true]) {
+      const { w, a } = await old(false);
+      if (already) await w.store.migrate(w.pair); // an earlier build moved the records and left their tasks
+      const stone = { guid: "g", vikunjaId: 9, side: "thymer", recordGuid: null, at: 1, reason: "deleted", survivor: task({ title: "Old" }), base: null, mode: "flag" };
+      const [t1, t2] = [await w.store.log(w.pair, "tombstone", /** @type {any} */ (stone)), await w.store.log(w.pair, "tombstone", /** @type {any} */ ({ ...stone, at: 2 }))];
+      const c2 = await w.store.log(w.pair, "conflict", { ...conflict, guid: "g2", field: "due" });
+      await w.store.log(w.pair, "history", conflict);
+      const rows = () => Promise.all(/** @type {const} */ (["tombstone", "conflict", "history"]).map((k) => w.store.readLog(w.pair, k)));
+      const records = () => [w.t.raw(t1).rec, w.t.raw(c2).rec];
+      const [tombs, confs] = records();
+      /** @param {string} rec @param {string | null} [up] @returns {any[]} */
+      const all = (rec, up = null) => w.t.kids(rec, up).flatMap((g) => [w.t.raw(g), ...all(rec, g)]);
+      for (const l of [...all(tombs), ...all(confs)]) if (!l.props[ROLE]) Object.assign(l, { type: "task", status: "none" });
+      w.t.raw(t1).status = "done";
+      w.t.raw(/** @type {string} */ (w.t.kids(confs, c2)[1])).status = "done"; // the Vikunja choice
+      w.t.raw(a).props[META] = JSON.stringify({ v: 1, restores: t1 });
+      const strip = (/** @type {any[][]} */ r) => r.map((x) => x.map(({ id, ...rest }) => rest));
+      const before = strip(await rows());
+      await w.store.migrate(w.pair);
+      assert.deepEqual(strip(await rows()), before);
+      assert.deepEqual([...all(tombs), ...all(confs)].filter((l) => l.type === "task"), []);
+      const [[first, second], conflicts] = await rows();
+      assert.deepEqual([first?.picked, second?.picked, conflicts.find((r) => r.entry.guid === "g2")?.picked], [true, false, "remote"]);
+      assert.equal(JSON.parse(w.t.raw(a).props[META]).restores, first?.id);
+      assert.notEqual(second?.id, t2);
+      w.t.reset();
+      await w.store.migrate(w.pair);
+      assert.deepEqual(w.t.calls, []);
+    }
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

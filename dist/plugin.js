@@ -1418,6 +1418,34 @@ var plugins = (() => {
     return null;
   }
   __name(taskAncestor, "taskAncestor");
+  var entryOf = /* @__PURE__ */ __name((l) => parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null, "entryOf");
+  function logRows(lines, kind) {
+    const ticked = /* @__PURE__ */ __name((l) => l?.getTaskStatus() === "done", "ticked");
+    const kids = groupBy(lines, (l) => l.parent_guid);
+    return lines.flatMap(
+      /** @returns {LogRow[]} */
+      (l) => {
+        const e = entryOf(l);
+        if (!e || e.kind !== kind) return [];
+        const pick = json(l.props?.[PICK_KEY]);
+        if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
+        const choices = kids.get(l.guid) ?? [];
+        const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== void 0);
+        const choice = /* @__PURE__ */ __name((side) => sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1], "choice");
+        const local = choice("local");
+        const remote = choice("remote");
+        const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
+        return [{ id: l.guid, entry: e.entry, picked, ...local && remote ? {} : { incomplete: true } }];
+      }
+    );
+  }
+  __name(logRows, "logRows");
+  function taskEntries(lines) {
+    const kids = groupBy(lines, (l) => l.parent_guid);
+    const task = /* @__PURE__ */ __name((l) => l.type === "task" || (kids.get(l.guid) ?? []).some(task), "task");
+    return lines.filter((l) => entryOf(l) && task(l));
+  }
+  __name(taskEntries, "taskEntries");
   var tx = /* @__PURE__ */ __name((text) => ({ type: "text", text }), "tx");
   var isBlank = /* @__PURE__ */ __name((s) => s.type === "text" && !/\S/.test(s.text), "isBlank");
   var isBlankLine = /* @__PURE__ */ __name((l) => l.type === "text" && l.getTaskStatus() === null && /** @type {Seg[]} */
@@ -1588,6 +1616,28 @@ var plugins = (() => {
       }
     }
     __name(moveOut, "moveOut");
+    async function asText(rec, kids, line, parent, after, props, flip) {
+      const made = await createLine(
+        rec,
+        parent,
+        after,
+        "text",
+        /** @type {Seg[]} */
+        line.segments,
+        props
+      );
+      ok("migrate", [made]);
+      const copy = (
+        /** @type {PluginLineItem} */
+        made
+      );
+      let prev = null;
+      for (const k of kids.get(line.guid) ?? []) prev = await asText(rec, kids, k, copy, prev, k.props);
+      await flip?.(copy);
+      ok("migrate", [await line.delete()]);
+      return copy;
+    }
+    __name(asText, "asText");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
@@ -1930,25 +1980,7 @@ ${logRole(kind)}`;
         },
         async readLog(pair, kind) {
           const { holder } = await logHolder(pair, kind);
-          if (!holder) return [];
-          const ticked = /* @__PURE__ */ __name((l) => l?.getTaskStatus() === "done", "ticked");
-          const kids = groupBy(holder.lines, (l) => l.parent_guid);
-          return holder.lines.flatMap(
-            /** @returns {LogRow[]} */
-            (l) => {
-              const e = parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null;
-              if (!e || e.kind !== kind) return [];
-              const pick = json(l.props?.[PICK_KEY]);
-              if (kind !== "conflict") return [{ id: l.guid, entry: e.entry, picked: kind === "tombstone" ? pick === true || ticked(l) : null }];
-              const choices = kids.get(l.guid) ?? [];
-              const sided = choices.some((c) => c.props?.[CHOICE_KEY] !== void 0);
-              const choice = /* @__PURE__ */ __name((side) => sided ? choices.find((c) => c.props?.[CHOICE_KEY] === side) : choices[side === "local" ? 0 : 1], "choice");
-              const local = choice("local");
-              const remote = choice("remote");
-              const picked = pick === "local" || pick === "remote" ? pick : ticked(local) && ticked(remote) ? "both" : ticked(local) ? "local" : ticked(remote) ? "remote" : null;
-              return [{ id: l.guid, entry: e.entry, picked, ...local && remote ? {} : { incomplete: true } }];
-            }
-          );
+          return holder ? logRows(holder.lines, kind) : [];
         },
         async pick(pair, kind, id, side) {
           const { holder } = await logHolder(pair, kind);
@@ -1984,7 +2016,6 @@ ${logRole(kind)}`;
           for (const s of all.filter(inScope)) {
             for (const l of s.lines) if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) ok("forgetLinks", [await l.setMetaProperty(META_KEY, null)]);
           }
-          const entryOf = /* @__PURE__ */ __name((l) => parentOf(l) === null ? json(l.props?.[ENTRY_KEY]) : null, "entryOf");
           for (const s of claims(all, pair, "tombstones")) {
             for (const l of s.lines) {
               const e = entryOf(l);
@@ -2021,7 +2052,8 @@ ${logRole(kind)}`;
             /** @type {Claim} */
             s.claim.line
           )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
-          if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair))) return;
+          const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
+          if (!left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length)) return;
           await hold();
           all = await scanPair(pair);
           const leave = /* @__PURE__ */ __name(async (line, rec) => {
@@ -2031,6 +2063,28 @@ ${logRole(kind)}`;
           for (const line of left(all)) {
             const from = json(line.props?.[FROM_KEY]);
             await leave(line, typeof from === "string" && await inCollection(pair, from, true) ? data.getRecord(from) : null);
+          }
+          for (const s of logRecords(all)) {
+            const kids = groupBy(s.lines, (l) => l.parent_guid);
+            for (const old of taskEntries(s.lines)) {
+              const e = entryOf(old);
+              const picked = logRows(s.lines, e.kind).find((r) => r.id === old.guid)?.picked;
+              const { [ENTRY_KEY]: entry, ...props } = old.props ?? {};
+              if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
+              await hold();
+              await asText(s.rec, kids, old, null, old, props, async (copy) => {
+                ok("migrate", [await copy.setMetaProperty(
+                  ENTRY_KEY,
+                  /** @type {string} */
+                  entry
+                )]);
+                ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
+                for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
+                  const mark = json(l.props?.[META_KEY]);
+                  if (mark?.restores === old.guid) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: copy.guid }))]);
+                }
+              });
+            }
           }
           for (const role of ROLES) {
             let todo = claims(all, pair, role);
