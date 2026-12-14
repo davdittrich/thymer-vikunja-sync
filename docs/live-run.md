@@ -106,8 +106,8 @@ reaches Vikunja.
    "VS-Test" (Claude tells you the number), delete mode "flag deletions",
    preferred side "none". **Save.**
 2. Open the record "VS-Test tasks" in a panel.
-3. Run `Vikunja Sync: Activate pair`. Choose **Use it** when the plugin offers
-   the open record. (This checks the adopt option.)
+3. Run `Vikunja Sync: Activate pair`. It takes the pair of the open record.
+   Choose **Create** when the plugin asks to create the sync records.
 4. The dry run appears. **Pass criterion:** it says 10 create in Vikunja, 5
    create in Thymer and 30 link in Vikunja.
    Claude confirms through the MCP and one Vikunja request that nothing was
@@ -162,8 +162,9 @@ label `thymer-unmatched` in Vikunja and the tag `#vikunja-unmatched` in Thymer.
 
 1. Pick a linked task C. Delete its line in Thymer. Run `Sync now`.
 2. **Pass:** in Vikunja, C has the label `thymer-deleted` and still exists.
-   The tombstone record shows an entry.
-3. Run `Restore deleted task`, tick the entry, run `Sync now`.
+   The settings panel lists C under **Deleted tasks**.
+3. Run `Restore deleted task` and choose **Restore** on that entry. A sync
+   starts.
    **Pass:** the line is back, linked to the same Vikunja task, and the label
    is gone.
 
@@ -188,7 +189,7 @@ result on the ticket.
 | Vikunja honors `sort_by=updated&sort_by=id` | One list request on the fixtures. Tasks created in the same second must come back in id order. |
 | A deleted label does not look like an auth error | Delete the label `vslive` in Vikunja, run `Sync now`. The status must not say "auth". |
 | `getActivePanel().getActiveRecord()` returns the open record | Step 4.3 |
-| Toaster buttons (**Confirm**, **Cancel**, **Use it**) | Steps 4 and 8 |
+| Toaster buttons (**Confirm**, **Cancel**, **Create**) | Steps 4 and 8 |
 | Settings panel, icons, status bar item | Step 1 |
 | Load delay of 3 seconds | Reload Thymer. The first run starts about 3 seconds after load. |
 | `visibilitychange` and focus events | Step 5 |
