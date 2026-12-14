@@ -1465,14 +1465,16 @@ export function createTaskStore(sdk) {
       return "done";
     },
 
-    async removeFile(pair, guid, id) {
+    async removeFile(pair, guid, id, taskGuid) {
       const line = await lineOf(data, guid);
       if (!line) return "done";
       const rec = line.getRecord();
       // only the file the stamp names: a replaced one was never uploaded (thymer-todo-ce9)
       if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || (await outside(pair, rec.guid, true))) return "stale";
-      // delete() is refused for a line with children, and must never be tried
-      if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
+      const lines = await rec.getLineItems(false);
+      // delete() is refused for a line with children, and must never be tried. A line moved to another task since
+      // the plan is that task's file now (thymer-todo-7dl).
+      if (lines.some((l) => l.parent_guid === guid) || taskAncestor(line, new Map(lines.map((l) => [l.guid, l]))) !== taskGuid) return "stale";
       tails.clear();
       ok("removeFile", [await line.delete()]);
       return "done";

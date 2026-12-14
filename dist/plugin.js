@@ -1300,7 +1300,8 @@ var plugins = (() => {
               pair,
               f.guid,
               /** @type {number} */
-              f.id
+              f.id,
+              guid
             ))) counts.detached++;
             else left.add(f.id);
           }
@@ -2839,12 +2840,13 @@ ${logRole(kind)}`;
           ok("stampFile", [await line.setMetaProperty(ATTACHMENT_KEY, JSON.stringify({ id, blob }))]);
           return "done";
         },
-        async removeFile(pair, guid, id) {
+        async removeFile(pair, guid, id, taskGuid) {
           const line = await lineOf(data, guid);
           if (!line) return "done";
           const rec = line.getRecord();
           if (line.type !== "file" || stampOf(line)?.id !== id || stampOf(line)?.blob !== (await line.getBlob())?.guid || await outside(pair, rec.guid, true)) return "stale";
-          if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) return "stale";
+          const lines = await rec.getLineItems(false);
+          if (lines.some((l) => l.parent_guid === guid) || taskAncestor(line, new Map(lines.map((l) => [l.guid, l]))) !== taskGuid) return "stale";
           tails.clear();
           ok("removeFile", [await line.delete()]);
           return "done";

@@ -216,8 +216,9 @@ export function storeContract(label, make) {
       await store.setKnown(guid, { vid: 1, ids: [8] });
       assert.deepEqual((await line())?.known, { vid: 1, ids: [8] });
       assert.deepEqual((await store.files(pair, guid))?.known, { vid: 1, ids: [8] }); // thymer-todo-57b
-      assert.equal(await store.removeFile(pair, f.guid, 7), "stale");
-      assert.equal(await store.removeFile(pair, f.guid, 8), "done");
+      assert.equal(await store.removeFile(pair, f.guid, 7, guid), "stale");
+      assert.equal(await store.removeFile(pair, f.guid, 8, "missing"), "stale"); // thymer-todo-7dl
+      assert.equal(await store.removeFile(pair, f.guid, 8, guid), "done");
       assert.equal((await line())?.files, undefined);
     });
 

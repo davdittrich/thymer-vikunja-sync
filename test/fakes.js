@@ -236,11 +236,11 @@ export function fakeStore() {
       if (mode === "lost") throw hooks.lostError();
       return "done";
     },
-    async removeFile(pair, guid, id) {
+    async removeFile(pair, guid, id, taskGuid) {
       const mode = await hooks.enter("removeFile", true);
       const at = fileAt(guid);
       if (!at) return "done";
-      if (!inScope(at.line, pair) || at.file.id !== id || at.file.stamped !== at.file.blob) return "stale";
+      if (!inScope(at.line, pair) || at.line.guid !== taskGuid || at.file.id !== id || at.file.stamped !== at.file.blob) return "stale";
       at.line.files = at.line.files?.filter((x) => x !== at.file);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();

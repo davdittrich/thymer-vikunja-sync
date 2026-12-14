@@ -86,14 +86,14 @@
  *   readFile(guid: string): Promise<(FileData & { blob: string }) | null>,
  *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }, held?: () => Promise<boolean>): Promise<"done" | "stale">,
  *   stampFile(pair: Pair, guid: string, id: number, blob: string): Promise<"done" | "stale">,
- *   removeFile(pair: Pair, guid: string, id: number): Promise<"done" | "stale">,
+ *   removeFile(pair: Pair, guid: string, id: number, taskGuid: string): Promise<"done" | "stale">,
  *   setKnown(taskGuid: string, known: Known): Promise<void>,
  * }} TaskStore
  *   `update` takes the pair so a move into another collection's record reads as stale (bj6.111); so do `remove`
  *   (an addition, bj6.241) and `park` (bj6.280): a line moved out of the collection or into a log record is not
  *   deleted or parked, and "stale" says nothing was written. `dropLog` takes the IDs of one kind (bj6.290): one read
  *   of the log record per call. `stampFile` stamps a line only while it still holds the file `blob`; `removeFile`
- *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9). `files` reads a task's file lines
+ *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9) under that task (thymer-todo-7dl). `files` reads a task's file lines
  *   and known set as `list` does, null for a task gone or out of the pair (thymer-todo-zr8, thymer-todo-57b). `addFile` asks `held` after its
  *   upload, which can outlast the lease, and before the line: false answers "stale" with no line (thymer-todo-awh).
  *   `server`, `setServer` and `forgetLinks` are additions (bj6.196): the server address the links belong to, null
@@ -1528,7 +1528,7 @@ async function run(pair, deps, opts, rep) {
         }
         /** @type {Set<number | null>} */ const left = new Set();
         for (const f of p.drop) {
-          if (done(await store.removeFile(pair, f.guid, /** @type {number} */ (f.id)))) counts.detached++;
+          if (done(await store.removeFile(pair, f.guid, /** @type {number} */ (f.id), guid))) counts.detached++;
           else left.add(f.id);
         }
         for (const f of p.drop) if (!left.has(f.id)) next.delete(/** @type {number} */ (f.id));

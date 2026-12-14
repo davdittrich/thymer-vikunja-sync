@@ -3282,16 +3282,16 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
   it("removeFile takes only the line with that stamp, and never one with lines below it", async () => {
     const s = await setup();
     await s.w.store.stampFile(s.w.pair, s.file, 4, s.w.t.raw(s.file).blob.guid);
-    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 5), "stale");
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 5, s.main), "stale");
     const child = s.w.t.addLine(s.w.target, { type: "text", parent: s.file });
-    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "stale");
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4, s.main), "stale");
     assert.equal(s.w.t.deletes.length, 0);
     s.w.t.moveLine(child, s.w.target);
     const was = s.w.t.raw(s.file).blob;
     s.w.t.replaceBlob(s.file, "a.txt", "aab"); // thymer-todo-ce9: another file is not the attachment's
-    assert.deepEqual([await s.w.store.removeFile(s.w.pair, s.file, 4), (await row(s.w, s.main)).files.find((/** @type {any} */ f) => f.guid === s.file).id], ["stale", null]);
+    assert.deepEqual([await s.w.store.removeFile(s.w.pair, s.file, 4, s.main), (await row(s.w, s.main)).files.find((/** @type {any} */ f) => f.guid === s.file).id], ["stale", null]);
     s.w.t.raw(s.file).blob = was;
-    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "done");
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4, s.main), "done");
     assert.equal(s.w.t.raw(s.file), undefined);
   });
 
@@ -3308,8 +3308,16 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     const blob = s.w.t.raw(s.file).blob.guid;
     assert.equal(await s.w.store.stampFile(s.w.pair, s.file, 4, blob), "done"); // reads the members
     s.w.t.moveRecord(s.w.target, "C2");
-    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4), "stale");
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4, s.main), "stale");
     assert.equal(s.w.t.raw(s.file)?.blob.guid, blob);
+  });
+
+  it("thymer-todo-7dl: removeFile leaves a file that was moved to another task since the plan", async () => {
+    const s = await setup();
+    assert.equal(await s.w.store.stampFile(s.w.pair, s.file, 4, s.w.t.raw(s.file).blob.guid), "done");
+    s.w.t.moveLine(s.file, s.w.target); // out from under the task
+    assert.equal(await s.w.store.removeFile(s.w.pair, s.file, 4, s.main), "stale");
+    assert.ok(s.w.t.raw(s.file));
   });
 
   it("rule 8: remove takes the file lines with the task, as it takes the notes", async () => {
