@@ -364,7 +364,7 @@ function readFields(rec, DT) {
 /** Write one field; the record has it. @param {PluginRecord} rec @param {typeof FIELD_KEYS[number]} k @param {any} v @param {Sdk["DateTime"]} DT */
 function writeField(rec, k, v, DT) {
   const p = /** @type {PluginProperty} */ (rec.getAllProperties().find((x) => x.guid === FIELD_ID[k]));
-  if (k === "status") ok("setMeta", [p.setChoice(v === "done" ? "Done" : "Open")]);
+  if (k === "status") p.set(v); // the choice's id: the user may rename its label (thymer-todo-2ub)
   else if (k === "labels") p.set(v);
   else p.set(v === null ? null : stamp(DT, v).value());
 }
@@ -561,12 +561,23 @@ export function createTaskStore(sdk) {
     if (fields.length || views.length) ok(op, [await col.saveConfiguration({ ...conf, fields: [...(conf.fields ?? []), ...fields], views: [...(conf.views ?? []), ...views] })]);
   }
   /**
+   * Mirroring is best effort: the fields are a view of the line, and no link write or task write may fail for them.
+   * @param {PluginRecord} rec @param {Parameters<typeof mirrorNow>[1]} [o]
+   */
+  async function mirror(rec, o) {
+    try {
+      await mirrorNow(rec, o);
+    } catch {
+      // the stamp is as it was, so the next mirror compares again
+    }
+  }
+  /**
    * The one place fields and stamp are written: the main task's line and fields get one value, a field the user edited
    * over an unchanged line, else the line's. `meta` is the one the line is about to get. `guid` names the line it must
    * be; `anew` ignores the stamp, so the line wins.
    * @param {PluginRecord} rec @param {{ guid?: string, meta?: Meta | null, anew?: boolean }} [o]
    */
-  async function mirror(rec, { guid, meta, anew } = {}) {
+  async function mirrorNow(rec, { guid, meta, anew } = {}) {
     const lines = await rec.getLineItems(false);
     const line = mainOf(lines);
     if (!line || (guid !== undefined && line.guid !== guid)) return;
@@ -582,7 +593,14 @@ export function createTaskStore(sdk) {
     if (!Object.keys(fields).length) return;
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
-    for (const k of FIELD_KEYS) if (k in fields && !same(fields[k], to[k])) writeField(rec, k, to[k], sdk.DateTime);
+    for (const k of FIELD_KEYS) {
+      if (!(k in fields) || same(fields[k], to[k])) continue;
+      try {
+        writeField(rec, k, to[k], sdk.DateTime);
+      } catch {
+        // one refused field: the others, the line and the stamp still go
+      }
+    }
     let segments = /** @type {Seg[]} */ (line.segments);
     if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
     if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);

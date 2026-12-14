@@ -1555,7 +1555,7 @@ var plugins = (() => {
       /** @type {PluginProperty} */
       rec.getAllProperties().find((x) => x.guid === FIELD_ID[k])
     );
-    if (k === "status") ok("setMeta", [p.setChoice(v === "done" ? "Done" : "Open")]);
+    if (k === "status") p.set(v);
     else if (k === "labels") p.set(v);
     else p.set(v === null ? null : stamp(DT, v).value());
   }
@@ -1728,7 +1728,14 @@ var plugins = (() => {
       if (fields.length || views.length) ok(op, [await col.saveConfiguration({ ...conf, fields: [...conf.fields ?? [], ...fields], views: [...conf.views ?? [], ...views] })]);
     }
     __name(addViews, "addViews");
-    async function mirror(rec, { guid, meta, anew } = {}) {
+    async function mirror(rec, o) {
+      try {
+        await mirrorNow(rec, o);
+      } catch {
+      }
+    }
+    __name(mirror, "mirror");
+    async function mirrorNow(rec, { guid, meta, anew } = {}) {
       const lines = await rec.getLineItems(false);
       const line = mainOf(lines);
       if (!line || guid !== void 0 && line.guid !== guid) return;
@@ -1745,7 +1752,13 @@ var plugins = (() => {
         /** @type {Record<string, any>} */
         asFields(want)
       );
-      for (const k of FIELD_KEYS) if (k in fields && !same(fields[k], to[k])) writeField(rec, k, to[k], sdk.DateTime);
+      for (const k of FIELD_KEYS) {
+        if (!(k in fields) || same(fields[k], to[k])) continue;
+        try {
+          writeField(rec, k, to[k], sdk.DateTime);
+        } catch {
+        }
+      }
       let segments = (
         /** @type {Seg[]} */
         line.segments
@@ -1763,7 +1776,7 @@ var plugins = (() => {
       if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
       for (const l of lines) if (l.guid !== line.guid && markOf(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
     }
-    __name(mirror, "mirror");
+    __name(mirrorNow, "mirrorNow");
     const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {
       const line = mainOf(s.lines);
       if (!line) return false;

@@ -2187,6 +2187,22 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.equal(w.t.raw(sub.guid).props[FIELDS_META], undefined);
   });
 
+  it("thymer-todo-2ub: a renamed status choice still mirrors by id, and a field that cannot be written blocks no link write", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    for (const c of s.w.t.conf("C1").fields[0].choices) c.label = `renamed ${c.label}`;
+    s.w.t.raw(a.guid).status = "done";
+    await s.run();
+    assert.deepEqual([s.w.t.values(a.rec).vs_status, s.remote(a.id).done], ["done", true]);
+    s.w.t.inject("setValue", new Error("field refused"));
+    s.w.t.raw(a.guid).segments = [tx("B")];
+    await s.run();
+    assert.equal((await row(s.w, a.guid)).meta.base.title, "B");
+    const e = { guid: a.guid, vikunjaId: a.id, field: /** @type {const} */ ("due"), local: "2026-03-01", remote: "2026-03-02" };
+    await s.w.store.log(s.w.pair, "conflict", e);
+    assert.equal((await s.w.store.readLog(s.w.pair, "conflict")).length, 1);
+  });
+
   it("a board drag sets Vikunja done on an incremental run, and ticks the line", async () => {
     const s = await synced([{ title: "A" }]);
     const [a] = s.at;
