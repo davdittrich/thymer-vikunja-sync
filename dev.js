@@ -8,7 +8,9 @@ import CDP from 'chrome-remote-interface';
 import fs from 'fs';
 
 const OUT_JSON = 'plugin.json';
-const once = process.argv.includes('--once');
+// --check builds in memory and fails when the tracked bundle differs (test/build.test.js).
+const check = process.argv.includes('--check');
+const once = check || process.argv.includes('--once');
 // The dev bundle carries an inline source map: it must not land on the tracked release file.
 const OUT = once ? 'dist/plugin.js' : 'dist/plugin.dev.js';
 
@@ -20,12 +22,19 @@ const buildCtx = await esbuild.context({
 	keepNames   : true,             // keep class name "Plugin"
 	sourcemap   : once ? false : 'inline',
 	outfile     : OUT,
-	write       : true,
+	write       : !check,
 	// onEnd runs after the output is written; esbuild prints its own errors.
 	plugins     : [{ name: 'push', setup: build => build.onEnd(({ errors }) => { if (!once && !errors.length) reload(); }) }]
 });
 
-if (once) { await buildCtx.rebuild(); process.exit(0); }
+if (once) {
+	const { outputFiles } = await buildCtx.rebuild();
+	if (check && outputFiles?.[0].text !== fs.readFileSync(OUT, 'utf8')) {
+		console.error(`${OUT} differs from a fresh build. Run npm run build.`);
+		process.exit(1);
+	}
+	process.exit(0);
+}
 
 /* -------- live dev -------- */
 // Phase 1: Check if we can access Chrome debugger at all
