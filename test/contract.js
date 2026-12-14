@@ -208,6 +208,7 @@ export function storeContract(label, make) {
       const [f] = (await line())?.files ?? [];
       assert.ok(f);
       assert.deepEqual([f.name, f.size, f.id], ["f.txt", 3, 7]);
+      assert.deepEqual([await store.files(pair, guid), await store.files(pair, "missing")], [[f], null]); // thymer-todo-zr8
       const read = await store.readFile(f.guid);
       assert.deepEqual([new TextDecoder().decode(read?.data), read?.blob], ["abc", f.blob]);
       assert.equal(await store.stampFile(pair, f.guid, 8, "another file"), "stale"); // thymer-todo-ce9

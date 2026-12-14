@@ -1191,6 +1191,18 @@ var plugins = (() => {
         async run(renew) {
           const { guid, vid } = at();
           if (guid === void 0 || vid === void 0) return;
+          const now = await store.files(pair, guid);
+          if (!now) {
+            counts.stale++;
+            return;
+          }
+          const lines = new Map(now.map((f) => [f.guid, f]));
+          const ids = new Set(now.map((f) => f.id));
+          const still = /* @__PURE__ */ __name((ok2) => {
+            if (!ok2) counts.stale++;
+            return ok2;
+          }, "still");
+          const asRead = /* @__PURE__ */ __name((f) => lines.get(f.guid)?.id === f.id && lines.get(f.guid)?.blob === f.blob, "asRead");
           const waits = new Set(p.upload.flatMap((f) => f.was === void 0 ? [] : [f.was]));
           let lost = null;
           const held2 = /* @__PURE__ */ __name(async () => {
@@ -1211,7 +1223,7 @@ var plugins = (() => {
             if (res === "stale") counts.stale++;
             return res === "done";
           }, "done");
-          for (const c of p.claim) if (done(await store.stampFile(
+          for (const c of p.claim) if (still(asRead(c.file)) && done(await store.stampFile(
             pair,
             c.file.guid,
             c.id,
@@ -1219,6 +1231,7 @@ var plugins = (() => {
             c.file.blob
           ))) saw(c.id);
           for (const f of p.upload) {
+            if (!still(asRead(f))) continue;
             const data = refused ? null : await store.readFile(f.guid);
             if (!data) continue;
             if (data.data.byteLength > MAX_FILE_BYTES) {
@@ -1238,6 +1251,7 @@ var plugins = (() => {
             if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
           }
           for (const a of p.add) {
+            if (!still(!ids.has(a.id))) continue;
             const data = await transfer(() => remote.download(vid, a.id));
             if (data === SKIPPED) continue;
             if (data === null) {
@@ -1252,7 +1266,7 @@ var plugins = (() => {
             counts.attached++;
           }
           for (const a of p.detach) {
-            if (waits.has(a.id)) continue;
+            if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
             const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
             if (res === SKIPPED || !done(res)) continue;
             next.delete(a.id);
@@ -2754,6 +2768,13 @@ ${logRole(kind)}`;
             await mirror(s.rec);
           }
           members.clear();
+        },
+        async files(pair, taskGuid) {
+          const task = await lineOf(data, taskGuid);
+          if (!task || task.getTaskStatus() === null || await outside(pair, task.getRecord().guid)) return null;
+          const lines = await task.getRecord().getLineItems(false);
+          const byGuid = new Map(lines.map((l) => [l.guid, l]));
+          return Promise.all(lines.filter((l) => l.type === "file" && taskAncestor(l, byGuid) === taskGuid).map(fileOf));
         },
         async readFile(guid) {
           const blob = await (await fresh("readFile", guid)).getBlob();

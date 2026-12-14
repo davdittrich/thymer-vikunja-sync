@@ -1412,6 +1412,14 @@ export function createTaskStore(sdk) {
       members.clear();
     },
 
+    async files(pair, taskGuid) {
+      const task = await lineOf(data, taskGuid);
+      if (!task || task.getTaskStatus() === null || (await outside(pair, task.getRecord().guid))) return null;
+      const lines = await task.getRecord().getLineItems(false);
+      const byGuid = new Map(lines.map((l) => [l.guid, l]));
+      return Promise.all(lines.filter((l) => l.type === "file" && taskAncestor(l, byGuid) === taskGuid).map(fileOf));
+    },
+
     async readFile(guid) {
       const blob = await (await fresh("readFile", guid)).getBlob();
       const bytes = blob ? await blob.download() : null;

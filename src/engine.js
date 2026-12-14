@@ -82,6 +82,7 @@
  *   server(pair: Pair): Promise<string | null>,
  *   setServer(pair: Pair, url: string | null): Promise<void>,
  *   forgetLinks(pair: Pair): Promise<void>,
+ *   files(pair: Pair, taskGuid: string): Promise<LocalFile[] | null>,
  *   readFile(guid: string): Promise<(FileData & { blob: string }) | null>,
  *   addFile(pair: Pair, taskGuid: string, file: FileData & { id: number }, held?: () => Promise<boolean>): Promise<"done" | "stale">,
  *   stampFile(pair: Pair, guid: string, id: number, blob: string): Promise<"done" | "stale">,
@@ -92,7 +93,8 @@
  *   (an addition, bj6.241) and `park` (bj6.280): a line moved out of the collection or into a log record is not
  *   deleted or parked, and "stale" says nothing was written. `dropLog` takes the IDs of one kind (bj6.290): one read
  *   of the log record per call. `stampFile` stamps a line only while it still holds the file `blob`; `removeFile`
- *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9). `addFile` asks `held` after its
+ *   deletes it only while it holds the file its stamp was made from (thymer-todo-ce9). `files` reads a task's file lines
+ *   as `list` does, null for a task gone or out of the pair (thymer-todo-zr8). `addFile` asks `held` after its
  *   upload, which can outlast the lease, and before the line: false answers "stale" with no line (thymer-todo-awh).
  *   `server`, `setServer` and `forgetLinks` are additions (bj6.196): the server address the links belong to, null
  *   when none is stored or no target exists; `forgetLinks` clears the sync meta of every line of the pair, gives every
@@ -1418,6 +1420,21 @@ async function run(pair, deps, opts, rep) {
       async run(renew) {
         const { guid, vid } = at();
         if (guid === undefined || vid === undefined) return; // no task or no line this run
+        // Read again under the lease: another device may have moved these files since this run read them (thymer-todo-zr8).
+        const now = await store.files(pair, guid);
+        if (!now) {
+          counts.stale++;
+          return;
+        }
+        const lines = new Map(now.map((f) => [f.guid, f]));
+        const ids = new Set(now.map((f) => f.id));
+        /** false counts a write left out: what it was planned on changed. @param {boolean} ok */
+        const still = (ok) => {
+          if (!ok) counts.stale++;
+          return ok;
+        };
+        /** The line holds the file and stamp the plan read. @param {LocalFile} f */
+        const asRead = (f) => lines.get(f.guid)?.id === f.id && lines.get(f.guid)?.blob === f.blob;
         // an attachment a file replaced stays until that file is up (thymer-todo-5w8)
         const waits = new Set(p.upload.flatMap((f) => (f.was === undefined ? [] : [f.was])));
         /** @type {unknown} */ let lost = null;
@@ -1441,8 +1458,9 @@ async function run(pair, deps, opts, rep) {
           if (res === "stale") counts.stale++;
           return res === "done";
         };
-        for (const c of p.claim) if (done(await store.stampFile(pair, c.file.guid, c.id, /** @type {string} */ (c.file.blob)))) saw(c.id);
+        for (const c of p.claim) if (still(asRead(c.file)) && done(await store.stampFile(pair, c.file.guid, c.id, /** @type {string} */ (c.file.blob)))) saw(c.id);
         for (const f of p.upload) {
+          if (!still(asRead(f))) continue;
           const data = refused ? null : await store.readFile(f.guid);
           if (!data) continue;
           if (data.data.byteLength > MAX_FILE_BYTES) {
@@ -1462,6 +1480,7 @@ async function run(pair, deps, opts, rep) {
           if (done(await store.stampFile(pair, f.guid, id, data.blob))) saw(id);
         }
         for (const a of p.add) {
+          if (!still(!ids.has(a.id))) continue; // a line holds it now
           const data = await transfer(() => remote.download(vid, a.id));
           if (data === SKIPPED) continue;
           if (data === null) {
@@ -1476,7 +1495,7 @@ async function run(pair, deps, opts, rep) {
           counts.attached++;
         }
         for (const a of p.detach) {
-          if (waits.has(a.id)) continue;
+          if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
           const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
           if (res === SKIPPED || !done(res)) continue;
           next.delete(a.id);

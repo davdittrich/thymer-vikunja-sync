@@ -629,6 +629,10 @@ row carries `attachments`, so no run lists them per task.
     rest, add the missing lines, then delete. A stop between an upload and its
     stamp therefore uploads nothing twice. The plan reads both files of a
     possible claim: two files with one name and size but other bytes stay two.
+*   The pass reads the task's file lines again under the lease, as another
+    device may have written since the plan. It leaves out as stale a claim or
+    upload of a line whose file or stamp changed, and an add or delete of an
+    attachment that a line now holds.
 *   A deleted line, or a deleted attachment: delete mode removes the other side.
     Flag mode removes nothing and keeps the ID known, so it is not added again.
     A known ID with no line is a deleted line only for a device that saw the

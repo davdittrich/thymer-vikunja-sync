@@ -3353,6 +3353,63 @@ describe("Attachments (thymer-todo-7r3)", () => {
     });
   }
 
+  /** Device B, which waits before it takes the lease, so its plan is made before device A's run (thymer-todo-zr8). @param {World} w @param {Partial<Deps>} [over] */
+  const paused = (w, over = {}) => {
+    /** @type {() => void} */ let arrived = () => {};
+    /** @type {() => void} */ let go = () => {};
+    const reached = new Promise((r) => (arrived = () => r(undefined)));
+    const open = new Promise((r) => (go = () => r(undefined)));
+    const store = Object.create(w.store, { lease: { value: async (/** @type {Pair} */ p) => (arrived(), await open, w.store.lease(p)) } });
+    return { done: run(w, {}, w.pair, { ...w.deps, instance: "B", cache: newCache(), ...over, store }), reached, go };
+  };
+
+  it("thymer-todo-zr8: a file plan made before another device wrote is checked again under the lease: no file goes either way twice", async () => {
+    const w = await world();
+    const a = link(w);
+    w.remote.addAttachment(a.id, "report.txt", "OLD");
+    w.store.addFileLine(a.guid, "report.txt", "NEW");
+    const b = paused(w);
+    await b.reached;
+    eq((await run(w)).counts.attached, 2); // device A moves both files
+    b.go();
+    const r = await b.done;
+    deep([r.halted, r.errors, names(w, a.id), w.store.fileLines(a.guid).length], [undefined, [], ["report.txt", "report.txt"], 2]);
+  });
+
+  it("thymer-todo-zr8: a claim planned before another device uploaded the line stamps nothing", async () => {
+    const w = await world();
+    const a = link(w);
+    const f = w.remote.addAttachment(a.id, "report.txt", "same");
+    w.store.addFileLine(a.guid, "report.txt", "same");
+    const b = paused(w);
+    await b.reached;
+    w.remote.removeAttachment(a.id, f); // the user deletes the attachment: device A uploads the line
+    await run(w);
+    const up = w.remote.attachments(a.id)[0]?.[0];
+    b.go();
+    eq((await b.done).errors.length, 0);
+    deep(w.store.fileLines(a.guid), [["report.txt", up]]);
+  });
+
+  it("thymer-todo-zr8: a deletion planned before another device claimed the attachment for a new line deletes nothing, in delete mode", async () => {
+    const w = await world({ pair: { deleteMode: "delete" } });
+    const a = link(w);
+    const f = w.remote.addAttachment(a.id, "v.txt", "same");
+    await run(w);
+    const cache = newCache();
+    await run(w, {}, w.pair, { ...w.deps, instance: "B", cache }); // device B sees the line
+    w.store.deleteFileLine(/** @type {string} */ (w.store.line(a.guid)?.files?.[0]?.guid));
+    const b = paused(w, { cache });
+    await b.reached;
+    w.store.addFileLine(a.guid, "v.txt", "same"); // the user puts the file back
+    await run(w); // device A claims the attachment for the new line
+    deep(stamps(w, a.guid), [f]);
+    b.go();
+    eq((await b.done).errors.length, 0);
+    await run(w);
+    deep([names(w, a.id), stamps(w, a.guid)], [["v.txt"], [f]]);
+  });
+
   for (const deleteMode of /** @type {const} */ (["delete", "flag"])) {
     it(`rule 5: a deleted file line, ${deleteMode} mode`, async () => {
       const w = await world({ pair: { deleteMode } });

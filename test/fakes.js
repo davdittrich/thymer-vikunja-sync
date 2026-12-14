@@ -205,6 +205,11 @@ export function fakeStore() {
           ...(l.known ? { known: /** @type {{ vid: number, ids: number[] }} */ (clone(l.known)) } : {}),
         }));
     },
+    async files(pair, taskGuid) {
+      await hooks.enter("files", false);
+      const l = lines.get(taskGuid);
+      return l && l.isTask && inScope(l, pair) ? (l.files ?? []).map(localFile) : null;
+    },
     async readFile(guid) {
       await hooks.enter("readFile", false);
       const f = fileAt(guid)?.file;
