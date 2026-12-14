@@ -442,7 +442,8 @@ holds the surviving task and, where it applies, the last synced state. Choose
 **Restore** to restore the task, and a sync starts.
 
 A restored Thymer line goes back to its note, or gets a new note when that one
-is gone. A task restored in Vikunja gets a new ID and loses its Vikunja-only
+is gone. A line deleted while the plugin was off also gets a new note: the
+plugin remembers notes only while it runs. A task restored in Vikunja gets a new ID and loses its Vikunja-only
 fields. The newest 500 tombstones per pair are kept.
 
 ## CORS

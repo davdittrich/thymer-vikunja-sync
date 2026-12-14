@@ -602,6 +602,12 @@ recreates the deleted side and un-parks the survivor. A Thymer line goes back
 to the record it was deleted from, or to a record of its own if that record
 is gone. A delete-mode restore recreates every missing side.
 
+**Limit (thymer-todo-hsm).** The record a deleted line lived in comes from
+`Cache.knownRecords`, which lives in memory. A line deleted before the first
+run of a load has no record in its tombstone, so its restore makes a record
+of its own even where the old one exists. No stored data covers this, by
+the user's decision.
+
 When both sides are gone, the restore creates the Thymer line first, drops the
 tombstone, then creates the Vikunja task with the marker. The new line carries
 a restore mark instead of meta: `{ v, restores: <tombstone entry ID> }`. So it
