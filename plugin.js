@@ -48,6 +48,9 @@ const HALTS = /** @type {Record<string, string>} */ ({
   cancelled: "stopped: the plugin was unloaded",
 });
 
+/** The configuration where plugin.json states none; a test keeps the two equal. @type {Config} */
+export const DEFAULTS = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pairs: [] };
+
 /** @param {string} id */
 const lastFullKey = (id) => `${PLUGIN_ID}.lastFull.${id}`;
 /** @param {unknown} e @returns {string} */
@@ -110,10 +113,10 @@ function readLastFull(id) {
 function readConfig(conf) {
   const c = conf?.custom ?? {};
   return {
-    baseUrl: typeof c.baseUrl === "string" ? c.baseUrl : "",
-    intervalMinutes: c.intervalMinutes ?? 5,
-    fullMinutes: c.fullMinutes ?? 60,
-    pairs: Array.isArray(c.pairs) ? c.pairs : [],
+    baseUrl: typeof c.baseUrl === "string" ? c.baseUrl : DEFAULTS.baseUrl,
+    intervalMinutes: c.intervalMinutes ?? DEFAULTS.intervalMinutes,
+    fullMinutes: c.fullMinutes ?? DEFAULTS.fullMinutes,
+    pairs: Array.isArray(c.pairs) ? c.pairs : DEFAULTS.pairs,
   };
 }
 
@@ -159,7 +162,7 @@ function h(tag, props = {}, ...kids) {
 }
 
 export class Plugin extends AppPlugin {
-  /** @type {Config} */ cfg = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pairs: [] };
+  /** @type {Config} */ cfg = readConfig(null);
   instance = "";
   store = /** @type {TaskStore} */ (/** @type {unknown} */ (null));
   /** @type {Map<string, PairState>} */ pairs = new Map();
@@ -203,7 +206,7 @@ export class Plugin extends AppPlugin {
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("focus", onFocus);
     this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
-    const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 60_000);
+    const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || DEFAULTS.intervalMinutes) * 60_000);
     // The check first: a rejected token halts the pairs before the load run would send it again.
     const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
       this.checked = true;

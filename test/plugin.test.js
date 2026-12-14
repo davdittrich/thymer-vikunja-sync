@@ -3,6 +3,7 @@
 // and its scheduling, status and Activate logic run against a counting fetch stub.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, test } from "node:test";
 import * as engine from "../src/engine.js";
 import { newCache, sync } from "../src/engine.js";
@@ -31,7 +32,7 @@ own("localStorage", {
   removeItem: (/** @type {string} */ k) => void store.delete(k),
 });
 
-const { Plugin } = await import("../plugin.js");
+const { DEFAULTS, Plugin } = await import("../plugin.js");
 
 const AUTH_KEY = "davdittrich.vikunja-sync.auth";
 const TOKEN = "s3cr3t-token";
@@ -2088,5 +2089,13 @@ describe("the status after Audit (bj6.341)", () => {
     await p.audit(pair("a"));
     await p.exec(pair("a"), "full", async () => report, true);
     assert.match(p.lastText, /^Audit \d\d:\d\d/);
+  });
+});
+
+describe("interval defaults (thymer-todo-a4x)", () => {
+  test("a4x: the defaults equal plugin.json custom", () => {
+    assert.deepEqual(DEFAULTS, JSON.parse(readFileSync(new URL("../plugin.json", import.meta.url), "utf8")).custom);
+    const p = /** @type {any} */ (new Plugin());
+    assert.deepEqual(p.cfg, DEFAULTS);
   });
 });

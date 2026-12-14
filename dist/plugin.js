@@ -22,6 +22,7 @@ var plugins = (() => {
   // plugin.js
   var plugin_exports = {};
   __export(plugin_exports, {
+    DEFAULTS: () => DEFAULTS,
     Plugin: () => Plugin
   });
 
@@ -3499,6 +3500,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       cancelled: "stopped: the plugin was unloaded"
     }
   );
+  var DEFAULTS = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pairs: [] };
   var lastFullKey = /* @__PURE__ */ __name((id) => `${PLUGIN_ID}.lastFull.${id}`, "lastFullKey");
   var describe = /* @__PURE__ */ __name((e) => e && typeof e === "object" && "message" in e ? String(e.message) : String(e), "describe");
   function withTimeout(p, what) {
@@ -3549,10 +3551,10 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   function readConfig(conf) {
     const c = conf?.custom ?? {};
     return {
-      baseUrl: typeof c.baseUrl === "string" ? c.baseUrl : "",
-      intervalMinutes: c.intervalMinutes ?? 5,
-      fullMinutes: c.fullMinutes ?? 60,
-      pairs: Array.isArray(c.pairs) ? c.pairs : []
+      baseUrl: typeof c.baseUrl === "string" ? c.baseUrl : DEFAULTS.baseUrl,
+      intervalMinutes: c.intervalMinutes ?? DEFAULTS.intervalMinutes,
+      fullMinutes: c.fullMinutes ?? DEFAULTS.fullMinutes,
+      pairs: Array.isArray(c.pairs) ? c.pairs : DEFAULTS.pairs
     };
   }
   __name(readConfig, "readConfig");
@@ -3593,7 +3595,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       __name(this, "Plugin");
     }
     /** @type {Config} */
-    cfg = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pairs: [] };
+    cfg = readConfig(null);
     instance = "";
     store = (
       /** @type {TaskStore} */
@@ -3647,7 +3649,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       document.addEventListener("visibilitychange", onVisibility);
       window.addEventListener("focus", onFocus);
       this.cleanup.push(() => document.removeEventListener("visibilitychange", onVisibility), () => window.removeEventListener("focus", onFocus));
-      const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || 5) * 6e4);
+      const tick = setInterval(() => this.all({ type: "tick" }), Math.max(1, Number(this.cfg.intervalMinutes) || DEFAULTS.intervalMinutes) * 6e4);
       const load = setTimeout(() => void this.guard(() => this.checkVersion()).then(() => {
         this.checked = true;
         this.redrawSettings();
