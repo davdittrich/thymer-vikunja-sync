@@ -682,7 +682,6 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
     // settles, a line counts as gone once this load has found it missing for the grace time (thymer-todo-d9e).
     const since = loc === "gone" && settling && !rebuild ? (cache.missing.get(guid) ?? deps.now()) : null;
     if (since !== null) cache.missing.set(guid, since);
-    else if (loc !== "gone") cache.missing.delete(guid); // seen by `locate`: a later miss waits anew; an Audit, which never settles, keeps the wait
     if (loc === "in-scope" || (since !== null && deps.now() - since < ORPHAN_GRACE_MS)) j.skipped++;
     else if (rebuild && loc === "gone") {
       // the target record was deleted and made again: damage, not a deletion; the task gets a new line (bj6.99)
@@ -769,8 +768,36 @@ function matchNew(j, cache, isComplete, allowInitialMatch) {
   return { parkedRemote, newLocal, newRemote, parkLocal, parkRemote };
 }
 
-/** @param {Pair} pair @param {Deps} deps @returns {Promise<AuditReport>} */
-export async function audit(pair, deps) {
+/**
+ * `deps` whose every read that shows a line ends that line's wait (thymer-todo-d9e). An Audit or a run that stops
+ * early counts as much as a full one.
+ * @param {Deps} deps @returns {Deps}
+ */
+function watched(deps) {
+  const { store, cache } = deps;
+  return {
+    ...deps,
+    // inherits the rest: a spread would drop methods a store has from its prototype
+    store: Object.assign(Object.create(store), {
+      /** @type {TaskStore["list"]} */
+      list: async (pair) => {
+        const lines = await store.list(pair);
+        for (const l of lines) cache.missing.delete(l.guid);
+        return lines;
+      },
+      /** @type {TaskStore["locate"]} */
+      locate: async (pair, guid) => {
+        const loc = await store.locate(pair, guid);
+        if (loc !== "gone") cache.missing.delete(guid);
+        return loc;
+      },
+    }),
+  };
+}
+
+/** @param {Pair} pair @param {Deps} unwatched @returns {Promise<AuditReport>} */
+export async function audit(pair, unwatched) {
+  const deps = watched(unwatched);
   const { store, remote } = deps;
   const local = await store.list(pair);
   const listing = await remote.list(pair.projectId, {});
@@ -800,7 +827,7 @@ export async function sync(pair, deps, opts) {
   /** @type {Report} */
   const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
   try {
-    await run(pair, deps, opts, rep);
+    await run(pair, watched(deps), opts, rep);
   } catch (e) {
     if (!isTyped(e)) throw e;
     rep.errors.push(e);
@@ -845,8 +872,6 @@ async function run(pair, deps, opts, rep) {
 
   // 1. List both sides. A failed read ends the run: no decision rests on partial data.
   const local = await store.list(pair);
-  // a line seen again is not missing, whether or not this run gets further (thymer-todo-d9e)
-  for (const l of local) cache.missing.delete(l.guid);
   if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
     rep.halted = "config";
     rep.reason = "meta version is newer than this plugin";

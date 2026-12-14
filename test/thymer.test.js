@@ -1958,6 +1958,22 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal((await e.go()).counts.deleted, 0, "the first wait does not count");
   });
 
+  it("thymer-todo-d9e: a line an Audit sees starts a new wait", async () => {
+    const { w, e, b } = await old(false);
+    w.pair.deleteMode = "delete";
+    const { list, locate } = w.store;
+    let hidden = true;
+    w.store.list = async (p) => (await list(p)).filter((l) => !hidden || l.guid !== b);
+    w.store.locate = async (p, g) => (hidden && g === b ? "gone" : locate(p, g));
+    assert.equal((await e.go()).counts.deleted, 0);
+    hidden = false;
+    e.box.t += ORPHAN_GRACE_MS - 1;
+    await audit(w.pair, e.deps);
+    hidden = true;
+    e.box.t += 2;
+    assert.equal((await e.go()).counts.deleted, 0, "the first wait does not count");
+  });
+
   it("thymer-todo-d9e: an Audit does not restart the wait", async () => {
     const { w, e, b } = await old(false);
     w.pair.deleteMode = "delete";
