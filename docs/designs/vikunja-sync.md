@@ -683,7 +683,8 @@ due date. A start with no due stays off the line.
     link of that kind reads a lone date as that value, and no date as a removal
     by the user. `migrate` moves it off the line and then writes `v: 2`, under
     the lease. While it does, `moving` names the value, so a stop between
-    changes no reading. A line that differs from the link was edited since: it
+    changes no reading. `update` writes no line that Thymer refused to mark. A line
+    that differs from the link was edited since: it
     stays `v: 1` until a sync writes its meta. A build that knows only `v: 1`
     stops on a `v: 2` link.
 *   Where a link is dropped (`park`, `forgetLinks`), the meta keeps `{v, start}`,

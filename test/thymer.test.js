@@ -2857,6 +2857,23 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     });
   }
 
+  for (const to of /** @type {Array<Partial<Task>>} */ ([{ start: "2026-03-09", due: null }, { start: null, due: "2026-03-09" }])) {
+    it(`thymer-todo-kn2: a refused moving mark leaves the 0.1.0 line unwritten, ${JSON.stringify(to)}`, async () => {
+      const s = await old([{ title: "A", start: "2026-03-05" }]);
+      const [a] = s.at;
+      const before = structuredClone(s.w.t.raw(a.guid).segments);
+      s.e.remote.edit(a.id, to);
+      s.w.t.inject("setMetaProperty", (/** @type {string} */ g) => { if (g === a.guid) throw new Error("refused"); });
+      assert.equal((await s.e.go()).errors.length, 1);
+      assert.deepEqual(s.w.t.raw(a.guid).segments, before);
+      s.w.t.inject("setMetaProperty", undefined);
+      await s.run();
+      const task = await cur(s.w, a.guid);
+      assert.deepEqual([task.start, task.due, dates(s)], [to.start, to.due, [[to.start, to.due]]]);
+      assert.deepEqual(await s.w.store.readLog(s.w.pair, "conflict"), []);
+    });
+  }
+
   for (const side of /** @type {const} */ (["local", "remote"])) {
     it(`thymer-todo-8x7: a cleared 0.1.0 start that conflicts stays cleared until the pick, then ${side} holds`, async () => {
       const s = await old([{ title: "A", start: "2026-03-05" }]);

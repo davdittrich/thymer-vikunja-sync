@@ -2117,7 +2117,16 @@ var plugins = (() => {
           if (move || changed.description !== void 0) tails.clear();
           const jobs = [];
           const link = readMeta(line.props?.[META_KEY]);
-          if (link?.v === 1 && startOnly(link) && (changed.start !== void 0 || changed.due !== void 0)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: link.moving ?? (read.start === null ? read.due : null) ?? "" })));
+          if (link?.v === 1 && startOnly(link) && (changed.start !== void 0 || changed.due !== void 0)) {
+            const stored = line.props?.[META_KEY];
+            ok("update", [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(stored), moving: link.moving ?? (read.start === null ? read.due : null) ?? "" }))]);
+            const again = await lineOf(data, guid);
+            if (!again || !same(again.segments, line.segments) || again.getTaskStatus() !== line.getTaskStatus()) {
+              if (again) ok("update", [await again.setMetaProperty(META_KEY, stored)]);
+              return "stale";
+            }
+            line = again;
+          }
           if (!same(segments, line.segments)) jobs.push(line.setSegments(
             /** @type {any} */
             segments

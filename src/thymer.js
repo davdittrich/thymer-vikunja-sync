@@ -960,8 +960,19 @@ export function createTaskStore(sdk) {
       if (move || changed.description !== undefined) tails.clear(); // moves and note edits reshape the cached tails
       /** @type {Promise<unknown>[]} */ const jobs = [];
       // Dates written under a 0.1.0 start's meta are read as today's: only the date it replaces is still that start.
+      // Thymer takes that mark before the line is written, or the line stays (thymer-todo-kn2).
       const link = readMeta(line.props?.[META_KEY]);
-      if (link?.v === 1 && startOnly(link) && (changed.start !== undefined || changed.due !== undefined)) jobs.push(line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: link.moving ?? (read.start === null ? read.due : null) ?? "" })));
+      if (link?.v === 1 && startOnly(link) && (changed.start !== undefined || changed.due !== undefined)) {
+        const stored = line.props?.[META_KEY];
+        ok("update", [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(stored), moving: link.moving ?? (read.start === null ? read.due : null) ?? "" }))]);
+        // The wait opens the stale-write window again: the line as it is now, or nothing is written.
+        const again = await lineOf(data, guid);
+        if (!again || !same(again.segments, line.segments) || again.getTaskStatus() !== line.getTaskStatus()) {
+          if (again) ok("update", [await again.setMetaProperty(META_KEY, stored)]);
+          return "stale";
+        }
+        line = again;
+      }
       if (!same(segments, line.segments)) jobs.push(line.setSegments(/** @type {any} */ (segments)));
       const status = line.getTaskStatus();
       const finished = status === "done" || status === "canceled";
