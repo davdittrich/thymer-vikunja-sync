@@ -135,7 +135,7 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map(), digests: /* @__PURE__ */ new Map() }
     );
   }
   __name(newCache, "newCache");
@@ -673,7 +673,14 @@ var plugins = (() => {
     const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
       const known = knownOf(l, listed);
       const sums = /* @__PURE__ */ new Map();
-      const sum = /* @__PURE__ */ __name((k, read) => sums.get(k) ?? sums.set(k, read().then((b) => b instanceof ArrayBuffer ? digest(b) : null)).get(k), "sum");
+      const sum = /* @__PURE__ */ __name((k, read) => sums.get(k) ?? sums.set(k, cache.digests.has(k) ? Promise.resolve(
+        /** @type {string} */
+        cache.digests.get(k)
+      ) : read().then(async (b) => {
+        const d = b instanceof ArrayBuffer ? await digest(b) : null;
+        if (d !== null) cache.digests.set(k, d);
+        return d;
+      })).get(k), "sum");
       const alike = /* @__PURE__ */ __name(async (vid, f, a) => {
         const mine2 = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
         if (mine2 === null) return false;
@@ -1451,6 +1458,8 @@ var plugins = (() => {
     for (const k of cache.seen) if (!linked.has(Number(k.split(":")[0]))) cache.seen.delete(k);
     const blobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.blob}`)));
     for (const k of cache.oversize) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !blobs.has(k)) cache.oversize.delete(k);
+    const lineBlobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.guid}:${f.blob}`)));
+    for (const k of cache.digests.keys()) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !lineBlobs.has(k)) cache.digests.delete(k);
     if (isComplete) cache.onePage = listing.onePage;
     cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
     if (listing.maxUpdated !== null && !retry) {

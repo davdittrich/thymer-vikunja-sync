@@ -33,7 +33,9 @@
  * @typedef {{ local: Task, remote: Task }} Expect
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
  *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
- *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number> }} Cache
+ *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number>, digests: Map<string, string> }} Cache
+ *   `digests` ("t:line:blob", "v:vid:id"): the content digests of files and attachments read this load; both keys name
+ *   content that does not change, so a dry run's reads serve its apply (thymer-todo-4is).
  *   `missing`: when this load first found a linked line gone while a migration settles (thymer-todo-d9e).
  *   `knownRecords` (guid to record GUID) is an addition to the design's Cache: a tombstone
  *   of a deleted Thymer line needs the record the line lived in. `seen` ("vid:id"): the attachments this device saw a
@@ -308,7 +310,7 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map(), digests: new Map() });
 }
 
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
@@ -905,7 +907,11 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
     /** Each file and attachment is read once for the task, whatever the number of same-named candidates (thymer-todo-hrm). @type {Map<string, Promise<string | null>>} */
     const sums = new Map();
     /** @param {string} k @param {() => Promise<ArrayBuffer | null | undefined>} read */
-    const sum = (k, read) => sums.get(k) ?? sums.set(k, read().then((b) => (b instanceof ArrayBuffer ? digest(b) : null))).get(k);
+    const sum = (k, read) => sums.get(k) ?? sums.set(k, cache.digests.has(k) ? Promise.resolve(/** @type {string} */ (cache.digests.get(k))) : read().then(async (b) => {
+      const d = b instanceof ArrayBuffer ? await digest(b) : null;
+      if (d !== null) cache.digests.set(k, d); // a failed read is tried again
+      return d;
+    })).get(k);
     /** The line holds the attachment's bytes. @param {number} vid @param {LocalFile} f @param {Attachment} a */
     const alike = async (vid, f, a) => {
       const mine = await sum(`t:${f.guid}:${f.blob}`, async () => (await store.readFile(f.guid))?.data);
@@ -1716,6 +1722,9 @@ async function run(pair, deps, opts, rep) {
   // and `t:blob` of a file on no listed line (thymer-todo-7ux)
   const blobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.blob}`)));
   for (const k of cache.oversize) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !blobs.has(k)) cache.oversize.delete(k);
+  // the digests by the same rules: `v:vid:id` of a linked task, `t:line:blob` of a listed file (thymer-todo-4is)
+  const lineBlobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.guid}:${f.blob}`)));
+  for (const k of cache.digests.keys()) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !lineBlobs.has(k)) cache.digests.delete(k);
   if (isComplete) cache.onePage = listing.onePage;
   cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
   if (listing.maxUpdated !== null && !retry) {

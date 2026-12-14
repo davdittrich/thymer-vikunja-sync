@@ -3430,9 +3430,11 @@ describe("Attachments (thymer-todo-7r3)", () => {
     deep(vids(), [a.id, b.id].sort());
     const held = `t:${w.store.line(b.guid)?.files?.[0]?.blob}`; // the blob of b's file line
     for (const k of [`v:${a.id}:9`, `v:${b.id}:9`, "t:blob", held]) w.deps.cache.oversize.add(k); // found too big when moved
+    for (const k of [`v:${a.id}:9`, `v:${b.id}:9`, "t:f:blob"]) w.deps.cache.digests.set(k, "d"); // read once (thymer-todo-4is)
     w.remote.deleteTask(a.id);
     await run(w);
     deep([vids(), [...w.deps.cache.oversize]], [[b.id], [`v:${b.id}:9`, held]]); // no file line holds blob "blob" (thymer-todo-7ux)
+    deep([...w.deps.cache.digests.keys()], [`v:${b.id}:9`]);
   });
 
   it("thymer-todo-hrm: a file and an attachment that cannot be read are not alike", async () => {
@@ -3585,6 +3587,18 @@ describe("Attachments (thymer-todo-7r3)", () => {
     reset(w);
     await run(w);
     deep([w.remote.calls.filter((c) => c === "download"), w.store.calls.filter((c) => c === "readFile"), w.store.fileLines(a.guid), w.store.line(a.guid)?.known], [[], [], [["huge.bin", null]], undefined]);
+  });
+
+  it("4is: a dry run and its apply download each attachment once", async () => {
+    const w = await world();
+    const a = link(w);
+    w.remote.addAttachment(a.id, "f.txt", "same");
+    w.store.addFileLine(a.guid, "f.txt", "same"); // an unlinked file of the same name: the plan compares the bytes
+    reset(w);
+    await run(w, { mode: "dry" });
+    await run(w);
+    deep([w.remote.calls.filter((c) => c === "download").length, w.store.calls.filter((c) => c === "readFile").length], [1, 1]);
+    deep([stamps(w, a.guid), w.remote.attachments(a.id).length], [[w.remote.attachments(a.id)[0]?.[0]], 1]); // claimed, not uploaded again
   });
 
   it("thymer-todo-bm8: a file of the same name and size but other content is no claim: both files reach both sides", async () => {
