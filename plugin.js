@@ -396,7 +396,7 @@ export class Plugin extends AppPlugin {
 
   /** @param {Pair} pair */
   async audit(pair) {
-    const r = await this.runCommand(pair, async (deps) => {
+    await this.runCommand(pair, async (deps) => {
       try {
         const a = await audit(pair, deps);
         this.show(`Audit of project ${pair.projectId}: ${a.linkedPairs} linked, ${a.localCount} in Thymer, ${a.remoteCount} in Vikunja, ${a.doubleClaims.length} double claims, ${a.unlinked.length} unlinked, parked ${a.parked.local}/${a.parked.remote}${a.roleConflicts.length ? `, role conflicts: ${a.roleConflicts.length}` : ""}`);
@@ -406,7 +406,6 @@ export class Plugin extends AppPlugin {
         return /** @type {RunReport} */ ({ kind: "full", mode: "dry", errors: [e] });
       }
     }, true);
-    return void r;
   }
 
   /** @param {string} [pairId] The pair of the settings button; the command takes the first pair of the open collection that is inactive or has lost its target record (bj6.94). */
