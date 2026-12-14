@@ -627,7 +627,9 @@ address.
 pair's collection, each only when its ID is missing. The fields are
 `vs_status` (choice: Open or Done), `vs_due`, `vs_start` and `vs_labels`. The
 views are `vs_table` and `vs_board`. The user's own fields and views never
-change.
+change. A fifth field, `vs_line`, is in no view: it names the line whose values
+the other four hold. A stamp counts only while that token names its line, so a
+line that left the record and returned reads as unmirrored.
 
 A record's *main task* is its first top-level task line. Its line meta
 `davdittrich.vikunja-sync.fields` holds the stamp `{rec, status, due, start,

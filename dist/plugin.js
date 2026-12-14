@@ -1519,13 +1519,17 @@ var plugins = (() => {
     ["status", "due", "start", "labels"]
   );
   var FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels" };
+  var LINE_FIELD = "vs_line";
+  var lineToken = /* @__PURE__ */ __name((rec) => rec.getAllProperties().find((p) => p.guid === LINE_FIELD), "lineToken");
   var choice = /* @__PURE__ */ __name((id, label, color) => ({ id, label, icon: "", color, active: true }), "choice");
   var field = /* @__PURE__ */ __name((id, label, type, over = {}) => ({ id, label, type, icon: "ti-refresh", many: false, read_only: false, active: true, ...over }), "field");
   var FIELDS_ADDED = [
     field(FIELD_ID.status, "Vikunja status", "choice", { choices: [choice("open", "Open", "0"), choice("done", "Done", "1")] }),
     field(FIELD_ID.due, "Vikunja due", "datetime"),
     field(FIELD_ID.start, "Vikunja start", "datetime"),
-    field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true })
+    field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
+    field(LINE_FIELD, "Vikunja line", "text")
+    // in no view: the line the other four hold the values of
   ];
   var view = /* @__PURE__ */ __name((id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group }), "view");
   var VIEWS_ADDED = [view("vs_table", "Table", "table", null), view("vs_board", "Board", "board", FIELD_ID.status)];
@@ -1560,9 +1564,13 @@ var plugins = (() => {
     else p.set(v === null ? null : stamp(DT, v).value());
   }
   __name(writeField, "writeField");
-  var markOf = /* @__PURE__ */ __name((line, rec) => {
+  var stampOn = /* @__PURE__ */ __name((line, rec) => {
     const m = json(line.props?.[FIELDS_KEY]);
     return m?.rec === rec.guid ? m : null;
+  }, "stampOn");
+  var markOf = /* @__PURE__ */ __name((line, rec) => {
+    const token = lineToken(rec);
+    return !token || token.text() === line.guid ? stampOn(line, rec) : null;
   }, "markOf");
   var mainOf = /* @__PURE__ */ __name((lines) => lines.find((l) => parentOf(l) === null && l.getTaskStatus() !== null), "mainOf");
   function combine(task, fields, mark) {
@@ -1752,13 +1760,17 @@ var plugins = (() => {
         /** @type {Record<string, any>} */
         asFields(want)
       );
+      let whole = true;
       for (const k of FIELD_KEYS) {
         if (!(k in fields) || same(fields[k], to[k])) continue;
         try {
           writeField(rec, k, to[k], sdk.DateTime);
         } catch {
+          whole = false;
         }
       }
+      const token = lineToken(rec);
+      if (whole && token && token.text() !== line.guid) token.set(line.guid);
       let segments = (
         /** @type {Seg[]} */
         line.segments
@@ -1774,7 +1786,7 @@ var plugins = (() => {
       ok("setMeta", await Promise.all(jobs));
       const mine = JSON.stringify({ rec: rec.guid, ...readFields(rec, sdk.DateTime) });
       if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
-      for (const l of lines) if (l.guid !== line.guid && markOf(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
+      for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
     }
     __name(mirrorNow, "mirrorNow");
     const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {

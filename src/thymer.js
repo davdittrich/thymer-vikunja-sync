@@ -321,6 +321,10 @@ const noteTexts = (d) => (d === "" ? [] : d.split("\n"));
 const FIELD_KEYS = /** @type {const} */ (["status", "due", "start", "labels"]);
 /** The plugin's field per key; fields are read and written by id, never by label. */
 const FIELD_ID = { status: "vs_status", due: "vs_due", start: "vs_start", labels: "vs_labels" };
+/** The record's side of the stamp: the guid of the main task the fields hold (thymer-todo-bcc). */
+const LINE_FIELD = "vs_line";
+/** @param {PluginRecord} rec */
+const lineToken = (rec) => rec.getAllProperties().find((p) => p.guid === LINE_FIELD);
 /** @param {string} id @param {string} label @param {string} color */
 const choice = (id, label, color) => ({ id, label, icon: "", color, active: true });
 /** @param {string} id @param {string} label @param {string} type @param {object} [over] */
@@ -330,6 +334,7 @@ const FIELDS_ADDED = [
   field(FIELD_ID.due, "Vikunja due", "datetime"),
   field(FIELD_ID.start, "Vikunja start", "datetime"),
   field(FIELD_ID.labels, "Vikunja labels", "hashtag", { many: true }),
+  field(LINE_FIELD, "Vikunja line", "text"), // in no view: the line the other four hold the values of
 ];
 /** @param {string} id @param {string} label @param {string} type @param {string | null} group */
 const view = (id, label, type, group) => ({ id, label, description: "", type, icon: group ? "ti-layout-kanban" : "ti-table", shown: true, read_only: false, field_ids: ["title", ...Object.values(FIELD_ID)], sort_field_id: null, sort_dir: "asc", group_by_field_id: group });
@@ -369,10 +374,15 @@ function writeField(rec, k, v, DT) {
   else p.set(v === null ? null : stamp(DT, v).value());
 }
 
-/** The stamp of a line, when it names this record. @param {PluginLineItem} line @param {PluginRecord} rec @returns {Record<string, any> | null} */
-const markOf = (line, rec) => {
+/** The line's stamp, when it names this record. @param {PluginLineItem} line @param {PluginRecord} rec @returns {Record<string, any> | null} */
+const stampOn = (line, rec) => {
   const m = json(line.props?.[FIELDS_KEY]);
   return m?.rec === rec.guid ? m : null;
+};
+/** The stamp that counts: the fields still hold this line's values, so the record's token names it. A line that left and came back reads as unmirrored. A record without the token field (the user removed it) counts. @param {PluginLineItem} line @param {PluginRecord} rec */
+const markOf = (line, rec) => {
+  const token = lineToken(rec);
+  return !token || token.text() === line.guid ? stampOn(line, rec) : null;
 };
 
 /** @param {PluginLineItem[]} lines @returns {PluginLineItem | undefined} a record's main task */
@@ -593,14 +603,18 @@ export function createTaskStore(sdk) {
     if (!Object.keys(fields).length) return;
     const want = combine(task, fields, mark);
     const to = /** @type {Record<string, any>} */ (asFields(want));
+    let whole = true;
     for (const k of FIELD_KEYS) {
       if (!(k in fields) || same(fields[k], to[k])) continue;
       try {
         writeField(rec, k, to[k], sdk.DateTime);
       } catch {
-        // one refused field: the others, the line and the stamp still go
+        whole = false; // one refused field: the others, the line and the stamp still go
       }
     }
+    // Named only when every field holds this line's value; else the fields stay unread for it.
+    const token = lineToken(rec);
+    if (whole && token && token.text() !== line.guid) token.set(line.guid);
     let segments = /** @type {Seg[]} */ (line.segments);
     if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
     if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
@@ -612,7 +626,7 @@ export function createTaskStore(sdk) {
     const mine = JSON.stringify({ rec: rec.guid, ...readFields(rec, sdk.DateTime) });
     if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
     // Another line's stamp is of values the fields no longer hold.
-    for (const l of lines) if (l.guid !== line.guid && markOf(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
+    for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
   }
   /** The records of the pair's collection whose main task has no stamp for the fields it sits in. @param {Scanned[]} all */
   const unfilled = (all) => all.filter(inScope).filter((s) => {

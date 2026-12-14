@@ -173,6 +173,7 @@ function fakeSdk() {
           choice: () => r.values?.[f.id] ?? null,
           datetime: () => (r.values?.[f.id] ? new FakeDateTime(structuredClone(r.values[f.id])) : null),
           texts: () => [r.values?.[f.id] ?? []].flat(),
+          text: () => [r.values?.[f.id] ?? []].flat()[0] ?? null,
           set: put,
           setChoice: (/** @type {string} */ label) => {
             const c = f.choices?.find((/** @type {any} */ x) => x.label === label);
@@ -2164,7 +2165,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     const pair = /** @type {Pair} */ ({ id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true });
     await store.ensureRecords(pair, { activate: true });
     const conf = t.conf("C1");
-    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"]]);
+    assert.deepEqual(conf.fields.map((/** @type {any} */ f) => [f.id, f.label, f.type]), [["f1", "Due", "datetime"], ["vs_status", "Vikunja status", "choice"], ["vs_due", "Vikunja due", "datetime"], ["vs_start", "Vikunja start", "datetime"], ["vs_labels", "Vikunja labels", "hashtag"], ["vs_line", "Vikunja line", "text"]]);
     assert.deepEqual(conf.views.map((/** @type {any} */ v) => [v.id, v.type, v.group_by_field_id]), [["v1", "table", undefined], ["vs_table", "table", null], ["vs_board", "board", "vs_status"]]);
     assert.deepEqual([conf.name, conf.fields[0], conf.views[0], conf.views[1].field_ids], ["Todo", mine, view, ["title", "vs_status", "vs_due", "vs_start", "vs_labels"]]);
     t.reset();
@@ -2182,7 +2183,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await e.go();
     const listed = await w.store.list(w.pair);
     const [main, sub] = ["A", "Sub"].map((title) => /** @type {any} */ (listed.find((l) => l.task.title === title)));
-    assert.deepEqual(w.t.values(main.recordGuid), { vs_status: "done", vs_due: date(5), vs_start: date(1), vs_labels: ["x"] });
+    assert.deepEqual(w.t.values(main.recordGuid), { vs_status: "done", vs_due: date(5), vs_start: date(1), vs_labels: ["x"], vs_line: main.guid });
     assert.equal(sub.recordGuid, main.recordGuid);
     assert.equal(w.t.raw(sub.guid).props[FIELDS_META], undefined);
   });
@@ -2287,7 +2288,7 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     await s.w.store.remove(a.guid, s.w.pair);
     const now = await cur(s.w, child);
     assert.deepEqual([now.done, now.due, now.labels], [false, null, []]);
-    assert.deepEqual(s.w.t.values(a.rec), { vs_status: "open", vs_due: null, vs_labels: [] }); // the start never held a value
+    assert.deepEqual(s.w.t.values(a.rec), { vs_status: "open", vs_due: null, vs_labels: [], vs_line: child }); // the start never held a value
   });
 
   it("a card added with + New has no task line and is not synced", async () => {
@@ -2347,6 +2348,21 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     s.w.t.setValue(a.rec, "vs_due", date(11));
     await s.run();
     assert.equal(s.remote(a.id).due, "2026-03-11");
+    await s.quiet();
+  });
+
+  it("thymer-todo-bcc: a line that left its note and returns does not take the values the fields held meanwhile", async () => {
+    const s = await synced([{ title: "A" }]);
+    const [a] = s.at;
+    s.w.t.moveLine(a.guid, s.w.t.addRecord("C1", "away"));
+    const other = s.w.t.addLine(a.rec, { segments: [tx("B")], status: "done" });
+    await s.w.store.migrate(s.w.pair);
+    assert.equal(s.w.t.values(a.rec).vs_status, "done");
+    await (await s.w.t.data.getLineItem(other))?.delete();
+    s.w.t.moveLine(a.guid, a.rec);
+    assert.equal((await cur(s.w, a.guid)).done, false);
+    await s.w.store.migrate(s.w.pair);
+    assert.deepEqual([s.w.t.values(a.rec).vs_status, s.w.t.values(a.rec).vs_line], ["open", a.guid]);
     await s.quiet();
   });
 

@@ -66,6 +66,9 @@ Activate pair, and each load after an upgrade, add to the collection the fields
 also add the views "Table" and "Board", with the board grouped by status. Your
 own fields and views stay as they are.
 
+A fifth field, "Vikunja line", stands in no view: it records which task the
+other four show. Leave it alone.
+
 The fields show the first top-level task of each note. An edit in a field, for
 example a card that you drag to Done, goes to the task line and to Vikunja on
 the next run. Subtasks and other tasks in a note have no fields.
