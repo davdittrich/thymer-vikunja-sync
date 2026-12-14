@@ -2159,6 +2159,21 @@ describe("engine", () => {
     eq(lt(w, x).description, "x\n\ny");
   });
 
+  it("xkj: the history trim keeps the newest HISTORY_KEEP rows across two conflicts records", async () => {
+    const w = await world();
+    const other = w.store.addRecord("C1", "conflicts", "Conflicts (other device)"); // a later GUID: not the writing record
+    const row = (/** @type {number} */ at) => ({ guid: "g", vikunjaId: 1, field: /** @type {const} */ ("title"), local: "a", remote: "b", at });
+    for (let i = 0; i < 300; i++) await w.store.log(w.pair, "history", row(10_000 + i)); // the newest rows, in the writing record
+    for (let i = 0; i < 300; i++) w.store.logTo(other, "history", row(i));
+    const a = link(w, { title: "A" });
+    w.store.edit(a.guid, { title: "A2" }); // a run with a write holds the lease, so it trims
+    await run(w);
+    const ats = w.store.entries(w.pair, "history").map((e) => e.entry.at).sort((x, y) => x - y);
+    eq(ats.length, 500);
+    eq(ats[0], 100); // the 100 oldest went
+    eq(ats.filter((t) => t >= 10_000).length, 300);
+  });
+
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
     w.store.seed(w.target, task({ title: "A" }));

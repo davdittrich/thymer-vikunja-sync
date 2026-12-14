@@ -4,7 +4,7 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, PLUGIN_ID, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, PLUGIN_ID, audit, byAge, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
 import { createTaskStore, isDataCollection, recordCollection, shown } from "./src/thymer.js";
 import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
@@ -616,8 +616,8 @@ export class Plugin extends AppPlugin {
     const box = h("div", { style: "margin:12px 0" }, h("h4", { textContent: name }));
     try {
       const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
-      const deleted = (await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true).reverse(); // newest first
-      const history = (await this.store.readLog(pair, "history")).reverse(); // newest first
+      const deleted = byAge((await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true)).reverse(); // newest first
+      const history = byAge(await this.store.readLog(pair, "history")).reverse(); // newest first
       const titles = new Map(conflicts.length || history.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
       /** @param {import("./src/engine.js").LogRow} r Both values of one field of one task. */
       const both = (r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`;

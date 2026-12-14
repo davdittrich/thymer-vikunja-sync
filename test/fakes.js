@@ -150,6 +150,8 @@ export function fakeStore() {
   /** @type {Map<string, Line>} */ const lines = new Map();
   const nextGuid = (/** @type {string} */ p) => `${p}${String(++seq).padStart(6, "0")}`;
   const logRole = (/** @type {string} */ kind) => (kind === "tombstone" ? "tombstones" : "conflicts");
+  /** Every log record of the kind, the writing one first, as thymer.js reads them (thymer-todo-p84). @param {Pair} pair @param {string} kind */
+  const logRecs = (pair, kind) => roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"].map((g) => /** @type {Rec} */ (records.get(g)));
 
   /** A role record added to a pair's collection is an older build's: its claim names no collection. @param {Pair} pair @param {string} role */
   const roleRecords = (pair, role) =>
@@ -350,13 +352,11 @@ export function fakeStore() {
     },
     async readLog(pair, kind) {
       await hooks.enter("readLog", false);
-      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
-      return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ id: e.id, entry: /** @type {any} */ (clone(e.entry)), picked: e.picked, ...(e.incomplete ? { incomplete: e.incomplete } : {}) }));
+      return logRecs(pair, kind).flatMap((rec) => rec.entries).filter((e) => e.kind === kind).map((e) => ({ id: e.id, entry: /** @type {any} */ (clone(e.entry)), picked: e.picked, ...(e.incomplete ? { incomplete: e.incomplete } : {}) }));
     },
     async dropLog(pair, kind, ids) {
       await hooks.enter("dropLog", true);
-      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
-      if (rec) rec.entries = rec.entries.filter((e) => !ids.includes(e.id));
+      for (const rec of logRecs(pair, kind)) rec.entries = rec.entries.filter((e) => !ids.includes(e.id));
       hooks.wrote();
     },
     async server(pair) {
@@ -535,9 +535,14 @@ export function fakeStore() {
       const rec = records.get(roles(pair).conflicts[0] ?? "");
       for (const e of rec?.entries ?? []) if (e.kind === "conflict" && which(e.entry)) e.incomplete = true;
     },
+    /** Another device's entry in log record `recordGuid`. @param {string} recordGuid @param {string} kind @param {any} entry */
+    logTo(recordGuid, kind, entry) {
+      const id = nextGuid("e");
+      records.get(recordGuid)?.entries.push({ id, kind, entry: clone(entry), picked: kind === "tombstone" ? false : null });
+      return id;
+    },
     /** @param {Pair} pair @param {string} kind */ entries(pair, kind) {
-      const rec = records.get(roles(pair)[logRole(kind) === "tombstones" ? "tombstones" : "conflicts"][0] ?? "");
-      return (rec?.entries ?? []).filter((e) => e.kind === kind).map((e) => ({ ...e, entry: /** @type {any} */ (clone(e.entry)) }));
+      return logRecs(pair, kind).flatMap((rec) => rec.entries).filter((e) => e.kind === kind).map((e) => ({ ...e, entry: /** @type {any} */ (clone(e.entry)) }));
     },
     /** @param {Pair} pair */ tasks(pair) {
       return [...lines.values()].filter((l) => l.isTask && inScope(l, pair));

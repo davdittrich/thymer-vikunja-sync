@@ -50,7 +50,8 @@
  *   prefer: "none" | "thymer" | "vikunja", active: boolean }} Pair
  * @typedef {{ baseUrl: string, intervalMinutes: number, fullMinutes: number, pairs: Pair[] }} Config
  * @typedef {{ instance: string, until: number }} Lease
- * @typedef {{ guid: string, vikunjaId: number, field: keyof Task, local: any, remote: any }} ConflictEntry
+ * @typedef {{ guid: string, vikunjaId: number, field: keyof Task, local: any, remote: any, at?: number }} ConflictEntry
+ *   `at` (an addition, thymer-todo-xkj): when a history row was logged; the trim and the plugin order rows by it.
  * @typedef {{ guid: string, vikunjaId: number, side: "thymer" | "vikunja", recordGuid: string | null,
  *   at: number, reason: "deleted" | "delete-mode", survivor: Task, base: Task | null,
  *   mode: "flag" | "delete" }} TombstoneEntry
@@ -370,6 +371,12 @@ function cycles(parentOf) {
     for (const x of path) done.add(x);
   }
   return bad;
+}
+
+/** Log rows oldest first: by the time each was logged, then by read position; a row with no time (an older build's) is
+ * oldest (thymer-todo-xkj). @template {LogRow} T @param {T[]} rows @returns {T[]} */
+export function byAge(rows) {
+  return rows.map((row, i) => ({ row, i })).sort((a, b) => (a.row.entry.at ?? 0) - (b.row.entry.at ?? 0) || a.i - b.i).map((x) => x.row);
 }
 
 /**
@@ -1049,7 +1056,7 @@ async function run(pair, deps, opts, rep) {
         // log before the overwrite, so a failed log cannot lose the loser's value (bj6.91); a return that leaves the loser
         // unwritten drops the entries, so the retry logs them once (bj6.55). A throw between log and write may duplicate one.
         /** @type {string[]} */ const hist = [];
-        for (const e of history) hist.push(await store.log(pair, "history", e));
+        for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
         const unlog = async () => { if (hist.length) await store.dropLog(pair, "history", hist); };
         if (has(toRemote) || p.needMarker) {
           let res;
@@ -1105,7 +1112,7 @@ async function run(pair, deps, opts, rep) {
         stage: 80,
         writes: [{ op: "resolve", side: "thymer", ref: row.id, title }],
         async run() {
-          await store.log(pair, "history", e);
+          await store.log(pair, "history", { ...e, at: deps.now() });
           await store.dropLog(pair, "conflict", [row.id]);
         },
       });
@@ -1790,13 +1797,11 @@ async function execute(pair, deps, opts, rep, steps, setup, finish) {
           }
         };
         const tombs = await store.readLog(pair, "tombstone");
-        if (tombs.length > TOMBSTONE_KEEP) {
-          // A ticked row still waits for its restore: it stays (bj6.195).
-          const byAge = tombs.map((row, i) => ({ row, i })).filter((x) => x.row.picked !== true).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
-          await trim("tombstone", byAge.slice(0, tombs.length - TOMBSTONE_KEEP).map((x) => x.row));
-        }
+        // A ticked row still waits for its restore: it stays (bj6.195).
+        if (tombs.length > TOMBSTONE_KEEP) await trim("tombstone", byAge(tombs.filter((row) => row.picked !== true)).slice(0, tombs.length - TOMBSTONE_KEEP));
+        // Rows of two conflicts records come writing record first, so only the time orders them (thymer-todo-xkj).
         const hist = await store.readLog(pair, "history");
-        await trim("history", hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP)));
+        await trim("history", byAge(hist).slice(0, Math.max(0, hist.length - HISTORY_KEEP)));
       }
       if (finish) {
         await renew();

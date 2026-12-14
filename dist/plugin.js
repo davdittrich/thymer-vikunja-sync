@@ -200,6 +200,10 @@ var plugins = (() => {
     return bad;
   }
   __name(cycles, "cycles");
+  function byAge(rows) {
+    return rows.map((row, i) => ({ row, i })).sort((a, b) => (a.row.entry.at ?? 0) - (b.row.entry.at ?? 0) || a.i - b.i).map((x) => x.row);
+  }
+  __name(byAge, "byAge");
   function mergeFields(Lv, Rv, B) {
     const toLocal = {};
     const toRemote2 = {};
@@ -831,7 +835,7 @@ var plugins = (() => {
         writes,
         async run() {
           const hist = [];
-          for (const e of history) hist.push(await store.log(pair, "history", e));
+          for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
           const unlog = /* @__PURE__ */ __name(async () => {
             if (hist.length) await store.dropLog(pair, "history", hist);
           }, "unlog");
@@ -890,7 +894,7 @@ var plugins = (() => {
           stage: 80,
           writes: [{ op: "resolve", side: "thymer", ref: row.id, title }],
           async run() {
-            await store.log(pair, "history", e);
+            await store.log(pair, "history", { ...e, at: deps.now() });
             await store.dropLog(pair, "conflict", [row.id]);
           }
         });
@@ -1510,12 +1514,9 @@ var plugins = (() => {
             }
           }, "trim");
           const tombs = await store.readLog(pair, "tombstone");
-          if (tombs.length > TOMBSTONE_KEEP) {
-            const byAge = tombs.map((row, i) => ({ row, i })).filter((x) => x.row.picked !== true).sort((a, b) => a.row.entry.at - b.row.entry.at || a.i - b.i);
-            await trim("tombstone", byAge.slice(0, tombs.length - TOMBSTONE_KEEP).map((x) => x.row));
-          }
+          if (tombs.length > TOMBSTONE_KEEP) await trim("tombstone", byAge(tombs.filter((row) => row.picked !== true)).slice(0, tombs.length - TOMBSTONE_KEEP));
           const hist = await store.readLog(pair, "history");
-          await trim("history", hist.slice(0, Math.max(0, hist.length - HISTORY_KEEP)));
+          await trim("history", byAge(hist).slice(0, Math.max(0, hist.length - HISTORY_KEEP)));
         }
         if (finish) {
           await renew();
@@ -4069,8 +4070,8 @@ ${planLines(plan)}`, "Confirm")) return;
       const box = h("div", { style: "margin:12px 0" }, h("h4", { textContent: name }));
       try {
         const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
-        const deleted = (await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true).reverse();
-        const history = (await this.store.readLog(pair, "history")).reverse();
+        const deleted = byAge((await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true)).reverse();
+        const history = byAge(await this.store.readLog(pair, "history")).reverse();
         const titles = new Map(conflicts.length || history.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
         const both = /* @__PURE__ */ __name((r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`, "both");
         const pick = /* @__PURE__ */ __name((label, kind, id, side) => once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
