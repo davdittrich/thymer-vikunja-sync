@@ -2614,6 +2614,21 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.deepEqual(s.w.t.values(a.rec), { vs_status: "open", vs_due: null, vs_labels: [], vs_line: child }); // the start never held a value
   });
 
+  it("thymer-todo-s56: a main task moved under another note's task leaves the fields to the task that stays", async () => {
+    const s = await synced([{ title: "A", due: "2026-03-05" }, { title: "B" }]);
+    const [a, b] = s.at;
+    const l = await s.w.store.create(s.w.pair, task({ title: "L" }), null, null, a.rec);
+    await s.run();
+    const lid = /** @type {number} */ ((await row(s.w, l)).meta?.vikunjaId);
+    s.e.remote.edit(a.id, { parent: b.id });
+    await s.run();
+    assert.equal(s.w.t.raw(a.guid).rec, b.rec, "the line moved");
+    assert.deepEqual([s.w.t.values(a.rec).vs_line, s.w.t.values(a.rec).vs_due], [l, null]);
+    s.w.t.setValue(a.rec, "vs_due", date(9));
+    await s.run();
+    assert.equal(s.remote(lid).due, "2026-03-09");
+  });
+
   it("a card added with + New has no task line and is not synced", async () => {
     const s = await synced([{ title: "A" }]);
     const rec = s.w.t.addRecord("C1", "New card");

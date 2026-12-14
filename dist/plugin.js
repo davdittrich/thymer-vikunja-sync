@@ -2493,7 +2493,8 @@ var plugins = (() => {
           }
           if (move) {
             ok("update", [await line.move(move.np, move.after)]);
-            if (rec.getName() === now.title) await trashIfEmpty(rec);
+            const stays = rec.getName() !== now.title || await trashIfEmpty(rec);
+            if (stays && lineToken(rec)?.text() === guid) await mirror(rec, { anew: true });
           }
           return "done";
         },

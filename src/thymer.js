@@ -1098,7 +1098,9 @@ export function createTaskStore(sdk) {
       }
       if (move) {
         ok("update", [await line.move(move.np, move.after)]);
-        if (rec.getName() === now.title) await trashIfEmpty(rec);
+        const stays = rec.getName() !== now.title || (await trashIfEmpty(rec));
+        // the task that is the note's main task now takes the fields over, never with the moved one's values (thymer-todo-s56)
+        if (stays && lineToken(rec)?.text() === guid) await mirror(rec, { anew: true });
       }
       return "done";
     },
