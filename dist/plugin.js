@@ -43,6 +43,12 @@ var plugins = (() => {
   var MAX_FILE_BYTES = 20 * 1024 * 1024;
   var META_VERSION = 2;
   var TESTED_VERSION = "v2.8.0";
+  var PLUGIN_ID = "davdittrich.vikunja-sync";
+  var RESERVED_KINDS = (
+    /** @type {const} */
+    ["deleted", "moved", "duplicate", "unmatched"]
+  );
+  var DATE_ONLY = /^(\d{4})-(\d\d)-(\d\d)$/;
   var FIELDS = (
     /** @type {const} */
     ["title", "done", "due", "start", "labels", "description", "parent", "priority", "assignees"]
@@ -96,7 +102,7 @@ var plugins = (() => {
   function normDate(d) {
     if (d === null || d === void 0 || d === "") return null;
     const s = String(d).trim();
-    if (/^\d{4}-\d\d-\d\d$/.test(s)) return s;
+    if (DATE_ONLY.test(s)) return s;
     if (s.startsWith("0001-01-01")) return null;
     const t = Date.parse(s);
     if (Number.isNaN(t)) return null;
@@ -1596,7 +1602,7 @@ var plugins = (() => {
   __name(decide, "decide");
 
   // src/thymer.js
-  var META_KEY = "davdittrich.vikunja-sync";
+  var META_KEY = PLUGIN_ID;
   var ROLE_KEY = `${META_KEY}.role`;
   var LEASE_KEY = `${META_KEY}.lease`;
   var ENTRY_KEY = `${META_KEY}.entry`;
@@ -1614,10 +1620,6 @@ var plugins = (() => {
   var ROLES = (
     /** @type {const} */
     ["target", "conflicts", "tombstones"]
-  );
-  var RESERVED = (
-    /** @type {const} */
-    ["deleted", "moved", "duplicate", "unmatched"]
   );
   var TITLE_TYPES = /* @__PURE__ */ new Set(["text", "bold", "italic", "code", "link", "linkobj", "ref"]);
   var storeError = /* @__PURE__ */ __name((op, message) => ({ class: "store", op, message }), "storeError");
@@ -1652,8 +1654,8 @@ var plugins = (() => {
     return new Set(lines.filter((l) => l.type !== "file" || any.has(l.guid)).map((l) => l.parent_guid));
   }, "parentSet");
   var tagName = /* @__PURE__ */ __name((s) => String(s.text).replace(/^#/, "").toLowerCase(), "tagName");
-  var reservedKind = /* @__PURE__ */ __name((name) => RESERVED.find((k) => name === `vikunja-${k}`) ?? null, "reservedKind");
-  var foreign = /* @__PURE__ */ __name((name) => /^thymer-(deleted|moved|duplicate|unmatched)$/i.test(name), "foreign");
+  var reservedKind = /* @__PURE__ */ __name((name) => RESERVED_KINDS.find((k) => name === `vikunja-${k}`) ?? null, "reservedKind");
+  var foreign = /* @__PURE__ */ __name((name) => RESERVED_KINDS.some((k) => name.toLowerCase() === `thymer-${k}`), "foreign");
   var pad = /* @__PURE__ */ __name((n) => String(n).padStart(2, "0"), "pad");
   function dateOf(dt) {
     const p = dt.getParts();
@@ -1861,7 +1863,7 @@ var plugins = (() => {
   }
   __name(setLabels, "setLabels");
   function stamp(DT, s) {
-    const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s);
+    const m = DATE_ONLY.exec(s);
     if (m) return DT.dateOnly(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
     const d = new Date(s);
     return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
@@ -2954,10 +2956,9 @@ ${logRole(kind)}`;
   var MIN_GAP_MS = 334;
   var PAGE = 50;
   var ZERO_DATE = "0001-01-01T00:00:00Z";
-  var KINDS = ["deleted", "moved", "duplicate", "unmatched"];
-  var RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
+  var RESERVED_LABEL = new Map(RESERVED_KINDS.map((k) => [`thymer-${k}`, k]));
   var MARKER_LABEL = /^thymer-sync:(.+)$/i;
-  var FOREIGN = /^vikunja-(deleted|moved|duplicate|unmatched)$/i;
+  var FOREIGN = new RegExp(`^vikunja-(${RESERVED_KINDS.join("|")})$`, "i");
   var isLabel = /* @__PURE__ */ __name((title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLowerCase()) && !FOREIGN.test(title), "isLabel");
   var COMMENT = /<!--\s*thymer-sync:([^\s<]+?)\s*-->/;
   var TOKEN_TAIL = /(?:^|<p>\s*|<br\s*\/?>\s*)\[thymer:([^\]\s[]+)\](?:\s*<br\s*\/?>)?(?:\s*<\/p>)?(?:\s*(?:<p>\s*<\/p>|<br\s*\/?>))*\s*$/;
@@ -2983,7 +2984,7 @@ ${logRole(kind)}`;
     return addressForm(u.href);
   }
   __name(normalizeBaseUrl, "normalizeBaseUrl");
-  var dateOut = /* @__PURE__ */ __name((d) => d === null ? ZERO_DATE : /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d, "dateOut");
+  var dateOut = /* @__PURE__ */ __name((d) => d === null ? ZERO_DATE : DATE_ONLY.test(d) ? `${d}T12:00:00Z` : d, "dateOut");
   var ENTITY = new Map(`quot:22 amp:26 apos:27 lt:3c gt:3e nbsp:a0 iexcl:a1 cent:a2 pound:a3 curren:a4 yen:a5 brvbar:a6 sect:a7 uml:a8 copy:a9 ordf:aa laquo:ab not:ac shy:ad 
 reg:ae macr:af deg:b0 plusmn:b1 sup2:b2 sup3:b3 acute:b4 micro:b5 para:b6 middot:b7 cedil:b8 sup1:b9 ordm:ba raquo:bb frac14:bc frac12:bd frac34:be 
 iquest:bf Agrave:c0 Aacute:c1 Acirc:c2 Atilde:c3 Auml:c4 Aring:c5 AElig:c6 Ccedil:c7 Egrave:c8 Eacute:c9 Ecirc:ca Euml:cb Igrave:cc Iacute:cd Icirc:ce 
@@ -3474,9 +3475,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   __name(createRemote, "createRemote");
 
   // plugin.js
-  var KEY = "davdittrich.vikunja-sync";
-  var AUTH_KEY = `${KEY}.auth`;
-  var INSTANCE_KEY = `${KEY}.instance`;
+  var AUTH_KEY = `${PLUGIN_ID}.auth`;
+  var INSTANCE_KEY = `${PLUGIN_ID}.instance`;
   var PANEL_ID = "settings";
   var UI_TIMEOUT_MS = 15e3;
   var ASK_MS = 12e4;
@@ -3499,7 +3499,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       cancelled: "stopped: the plugin was unloaded"
     }
   );
-  var lastFullKey = /* @__PURE__ */ __name((id) => `${KEY}.lastFull.${id}`, "lastFullKey");
+  var lastFullKey = /* @__PURE__ */ __name((id) => `${PLUGIN_ID}.lastFull.${id}`, "lastFullKey");
   var describe = /* @__PURE__ */ __name((e) => e && typeof e === "object" && "message" in e ? String(e.message) : String(e), "describe");
   function withTimeout(p, what) {
     return new Promise((resolve, reject) => {
@@ -3762,7 +3762,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         return null;
       }, "busy");
       if (globalThis.navigator?.locks) {
-        const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => lock ? fn() : "held");
+        const r = await navigator.locks.request(`${PLUGIN_ID}:${pair.id}`, { ifAvailable: true }, async (lock) => lock ? fn() : "held");
         return r === "held" ? busy(BUSY) : r;
       }
       return fn();

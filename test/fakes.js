@@ -17,7 +17,7 @@
  * @typedef {Promise<void> & { resolve: () => void, reached: (n: number) => Promise<void> }} Barrier
  */
 
-import { FIELDS, FORGETTING, FORGOTTEN, HASHTAG, MAX_FILE_BYTES, comparable, normalize, sameTask } from "../src/engine.js";
+import { DATE_ONLY, FIELDS, FORGETTING, FORGOTTEN, HASHTAG, MAX_FILE_BYTES, comparable, normalize, sameTask } from "../src/engine.js";
 import { readMeta, restoresOf } from "../src/thymer.js";
 
 const RECORD_ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
@@ -559,7 +559,7 @@ export function fakeRemote(opts = {}) {
   /** @type {Map<number, Row>} */ const rows = new Map();
 
   /** @param {Row} r */ const bump = (r) => { r.updated = clock; clock += tick; };
-  /** @param {string | null} d */ const raw = (d) => (d && /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d);
+  /** @param {string | null} d */ const raw = (d) => (d && DATE_ONLY.test(d) ? `${d}T12:00:00Z` : d);
   /** @param {Row} r @returns {RemoteTask} */
   const view = (r) => ({
     id: r.id, projectId: r.projectId, updated: iso(r.updated), task: /** @type {Task} */ ({ ...clone(r.task), labels: r.task.labels.filter((x) => HASHTAG.test(x)) }), // as toRemote reads them

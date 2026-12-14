@@ -4,7 +4,7 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, PLUGIN_ID, audit, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
 import { decide } from "./src/schedule.js";
 import { createTaskStore, isDataCollection, recordCollection, shown } from "./src/thymer.js";
 import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
@@ -26,9 +26,8 @@ import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
  * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean }} PairState
  */
 
-const KEY = "davdittrich.vikunja-sync";
-const AUTH_KEY = `${KEY}.auth`;
-const INSTANCE_KEY = `${KEY}.instance`;
+const AUTH_KEY = `${PLUGIN_ID}.auth`;
+const INSTANCE_KEY = `${PLUGIN_ID}.instance`;
 const PANEL_ID = "settings";
 const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stall the plugin
 const ASK_MS = 120_000;
@@ -50,7 +49,7 @@ const HALTS = /** @type {Record<string, string>} */ ({
 });
 
 /** @param {string} id */
-const lastFullKey = (id) => `${KEY}.lastFull.${id}`;
+const lastFullKey = (id) => `${PLUGIN_ID}.lastFull.${id}`;
 /** @param {unknown} e @returns {string} */
 const describe = (e) => (e && typeof e === "object" && "message" in e ? String(e.message) : String(e));
 
@@ -337,7 +336,7 @@ export class Plugin extends AppPlugin {
     };
     if (globalThis.navigator?.locks) {
       // the `ifAvailable` option: the second lock holder test ran live (bj6.7)
-      const r = await navigator.locks.request(`${KEY}:${pair.id}`, { ifAvailable: true }, async (lock) => (lock ? fn() : "held"));
+      const r = await navigator.locks.request(`${PLUGIN_ID}:${pair.id}`, { ifAvailable: true }, async (lock) => (lock ? fn() : "held"));
       return r === "held" ? busy(BUSY) : r;
     }
     return fn();

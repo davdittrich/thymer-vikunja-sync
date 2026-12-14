@@ -9,7 +9,7 @@ import * as engine from "../src/engine.js";
 import { task } from "./fakes.js";
 
 const root = new URL("..", import.meta.url);
-const OWNED = ["FIELDS", "same", "sameTask", "isLoopback", "timer", "isTyped"];
+const OWNED = ["FIELDS", "same", "sameTask", "isLoopback", "timer", "isTyped", "PLUGIN_ID", "RESERVED_KINDS", "DATE_ONLY"];
 /** Modules that must import the owned rules: every other src file, the fakes and the shared contract (bj6.176). */
 const users = [.../** @type {string[]} */ (readdirSync(new URL("src/", root))).filter((f) => f.endsWith(".js") && f !== "engine.js").map((f) => `src/${f}`), "test/fakes.js", "test/contract.js", "plugin.js"];
 /** Test files other than the fakes, which own the Task factory. */
@@ -32,6 +32,20 @@ describe("bj6.21: one owner for shared rules", () => {
       assert.ok(!def.test(text(f)), `${f} defines an owned rule`);
       assert.ok(!copy.test(text(f)), `${f} holds a copy of same`);
     }
+  });
+
+  it("no module copies the plugin ID, the reserved kinds or the date-only pattern", () => {
+    const copies = {
+      "plugin ID": /davdittrich\.vikunja-sync/,
+      "reserved kinds": /"deleted",\s*"moved",\s*"duplicate"|deleted\|moved\|duplicate/,
+      "date-only pattern": /\\d\{4\}\)?-\(?\\d\\d\)?-\(?\\d\\d/,
+    };
+    const found = users.flatMap((f) => Object.entries(copies).filter(([, re]) => re.test(text(f))).map(([n]) => `${f}: ${n}`));
+    assert.deepEqual(found, []);
+  });
+
+  it("PLUGIN_ID is the id of thymer-plugin.json", () => {
+    assert.equal(engine.PLUGIN_ID, JSON.parse(text("thymer-plugin.json")).id);
   });
 
   it("no test file copies the Task factory of test/fakes.js (bj6.176)", () => {

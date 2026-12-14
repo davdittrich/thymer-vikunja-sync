@@ -13,7 +13,7 @@
 //  - a record has `guid`, not `getGuid()`; there is no `getChildren`, children come from
 //    `getLineItems(false)` and `parent_guid`, or for one line from `getTreeContext()` (fresh, live 2026-12-13).
 
-import { FORGETTING, FORGOTTEN, HASHTAG, META_VERSION, groupBy, normalize, same, sameTask } from "./engine.js";
+import { DATE_ONLY, FORGETTING, FORGOTTEN, HASHTAG, META_VERSION, PLUGIN_ID, RESERVED_KINDS, groupBy, normalize, same, sameTask } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").Task} Task
@@ -33,7 +33,7 @@ import { FORGETTING, FORGOTTEN, HASHTAG, META_VERSION, groupBy, normalize, same,
  * @typedef {{ type: string, text: any }} Seg
  */
 
-const META_KEY = "davdittrich.vikunja-sync";
+const META_KEY = PLUGIN_ID;
 const ROLE_KEY = `${META_KEY}.role`;
 const LEASE_KEY = `${META_KEY}.lease`;
 const ENTRY_KEY = `${META_KEY}.entry`;
@@ -60,7 +60,6 @@ const WAS_KEY = `${META_KEY}.was`;
 /** The config custom field that marks a collection as the plugin's data. */
 const DATA_KEY = "vikunjaSyncData";
 const ROLES = /** @type {const} */ (["target", "conflicts", "tombstones"]);
-const RESERVED = /** @type {const} */ (["deleted", "moved", "duplicate", "unmatched"]);
 const TITLE_TYPES = new Set(["text", "bold", "italic", "code", "link", "linkobj", "ref"]);
 
 /** @param {string} op @param {string} message @returns {StoreError} */
@@ -110,9 +109,9 @@ const parentSet = (lines) => {
 /** @param {Seg} s */
 const tagName = (s) => String(s.text).replace(/^#/, "").toLowerCase();
 /** @param {string} name @returns {ReservedKind | null} */
-const reservedKind = (name) => RESERVED.find((k) => name === `vikunja-${k}`) ?? null;
+const reservedKind = (name) => RESERVED_KINDS.find((k) => name === `vikunja-${k}`) ?? null;
 /** Vikunja's reserved labels: state of the other side, never a label here, and a relabel keeps them (bj6.36). @param {string} name */
-const foreign = (name) => /^thymer-(deleted|moved|duplicate|unmatched)$/i.test(name);
+const foreign = (name) => RESERVED_KINDS.some((k) => name.toLowerCase() === `thymer-${k}`);
 
 const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
 /**
@@ -357,7 +356,7 @@ function setLabels(segs, labels) {
 
 /** @param {Sdk["DateTime"]} DT @param {string} s */
 function stamp(DT, s) {
-  const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(s);
+  const m = DATE_ONLY.exec(s);
   if (m) return DT.dateOnly(Number(m[1]), Number(m[2]) - 1, Number(m[3])); // SDK months run 0-11 (bj6.15)
   const d = new Date(s);
   return DT.dateAndTime(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());

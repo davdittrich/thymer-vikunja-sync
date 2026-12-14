@@ -6,7 +6,7 @@
 // 50 per page; `/tasks/all` answers 400; a deleted task answers 404; `updated` has
 // second precision and an offset; there is no conditional update.
 
-import { HASHTAG, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
+import { DATE_ONLY, HASHTAG, RESERVED_KINDS, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, timer } from "./engine.js";
 
 /**
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
@@ -27,12 +27,10 @@ import { HASHTAG, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSI
 export const MIN_GAP_MS = 334;
 const PAGE = 50;
 const ZERO_DATE = "0001-01-01T00:00:00Z";
-/** @type {ReservedKind[]} */
-const KINDS = ["deleted", "moved", "duplicate", "unmatched"];
-const RESERVED_LABEL = new Map(KINDS.map((k) => [`thymer-${k}`, k]));
+const RESERVED_LABEL = new Map(RESERVED_KINDS.map((k) => [`thymer-${k}`, k]));
 const MARKER_LABEL = /^thymer-sync:(.+)$/i;
 /** Thymer's reserved tags: state of the other side, never a label here (bj6.36). */
-const FOREIGN = /^vikunja-(deleted|moved|duplicate|unmatched)$/i;
+const FOREIGN = new RegExp(`^vikunja-(${RESERVED_KINDS.join("|")})$`, "i");
 /** A label that syncs: a hashtag that is no reserved name of either side (a marker label has a colon). @param {string} title */
 const isLabel = (title) => HASHTAG.test(title) && !RESERVED_LABEL.has(title.toLowerCase()) && !FOREIGN.test(title);
 // Linear time on hostile text: a guid stops at white space or `<` (so a match never spans a second marker start), and at `[` in the token.
@@ -70,7 +68,7 @@ export function normalizeBaseUrl(baseUrl, origin = "") {
 // ---------------------------------------------------------------- conversions
 
 /** @param {string | null} d */
-const dateOut = (d) => (d === null ? ZERO_DATE : /^\d{4}-\d\d-\d\d$/.test(d) ? `${d}T12:00:00Z` : d);
+const dateOut = (d) => (d === null ? ZERO_DATE : DATE_ONLY.test(d) ? `${d}T12:00:00Z` : d);
 
 /** The HTML 4.01 named character references (what PHP `htmlentities` and Java `escapeHtml4` write) and `apos`, as name:hex (bj6.324). */
 export const ENTITY = new Map(`quot:22 amp:26 apos:27 lt:3c gt:3e nbsp:a0 iexcl:a1 cent:a2 pound:a3 curren:a4 yen:a5 brvbar:a6 sect:a7 uml:a8 copy:a9 ordf:aa laquo:ab not:ac shy:ad 

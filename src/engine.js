@@ -9,7 +9,7 @@
  *   where nothing states it: a base of an older build, a new line with an empty field. `assignees` (names, comma
  *   separated) goes from Vikunja to Thymer only: a line's value is its link's, a note's main task's the field's, and
  *   Vikunja's value always wins (`mergeFields`).
- * @typedef {"deleted" | "moved" | "duplicate" | "unmatched"} ReservedKind
+ * @typedef {(typeof RESERVED_KINDS)[number]} ReservedKind
  * @typedef {{ v: number, vikunjaId: number, base: Task, moving?: string }} Meta
  *   `moving`: a 0.1.0 start date is coming off the line (thymer-todo-8x7).
  * @typedef {{ v: number, restores: string, start?: string }} RestoreMark
@@ -184,6 +184,12 @@ export const META_VERSION = 2; // 2: a single date on a line is the due date; 1 
 export const TESTED_VERSION = "v2.8.0";
 
 // The shared rules (bj6.21): vikunja.js, thymer.js and test/fakes.js import these, never copy them.
+/** The id in thymer-plugin.json: the prefix of the plugin's storage keys and line-meta keys. */
+export const PLUGIN_ID = "davdittrich.vikunja-sync";
+/** The states one side records about a task on the other: labels in Vikunja, tags in Thymer. */
+export const RESERVED_KINDS = /** @type {const} */ (["deleted", "moved", "duplicate", "unmatched"]);
+/** A date without a time, with year, month and day as groups. No g flag, so test and exec keep no state. */
+export const DATE_ONLY = /^(\d{4})-(\d\d)-(\d\d)$/;
 export const FIELDS = /** @type {const} */ (["title", "done", "due", "start", "labels", "description", "parent", "priority", "assignees"]);
 /** The fields a task may lack: absent is "not stated", never a default. */
 const OPTIONAL = /** @type {const} */ (["priority", "assignees"]);
@@ -249,7 +255,7 @@ function cmpCodePoint(a, b) {
 function normDate(d) {
   if (d === null || d === undefined || d === "") return null;
   const s = String(d).trim();
-  if (/^\d{4}-\d\d-\d\d$/.test(s)) return s;
+  if (DATE_ONLY.test(s)) return s;
   if (s.startsWith("0001-01-01")) return null;
   const t = Date.parse(s);
   if (Number.isNaN(t)) return null;
