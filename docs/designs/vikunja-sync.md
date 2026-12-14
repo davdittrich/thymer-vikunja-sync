@@ -1649,7 +1649,9 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
         `ref` segments; the first `datetime` segment that holds a date is due (a
         range gives start and due); `hashtag` segments are labels, reserved ones go to
         `reserved`; description from child lines with no task
-        status and no children.
+        status and no children other than file lines. A file line under a note
+        is the task's file: it stays when the note's text goes, and goes with
+        the task.
     *   Writing changes only the segments of changed fields; other segments,
         rich formatting and reserved tags stay. Dates are built with
         `DateTime`. All setter promises of a write are collected with

@@ -1534,7 +1534,10 @@ var plugins = (() => {
   var segText = /* @__PURE__ */ __name((s) => typeof s.text === "string" ? s.text : typeof s.text?.title === "string" ? s.text.title : "", "segText");
   var plain = /* @__PURE__ */ __name((l) => l.segments.map(segText).join(""), "plain");
   var isNote = /* @__PURE__ */ __name((l, parents) => l.type === "text" && l.getTaskStatus() === null && !parents.has(l.guid), "isNote");
-  var parentSet = /* @__PURE__ */ __name((lines) => new Set(lines.map((l) => l.parent_guid)), "parentSet");
+  var parentSet = /* @__PURE__ */ __name((lines) => {
+    const any = new Set(lines.map((l) => l.parent_guid));
+    return new Set(lines.filter((l) => l.type !== "file" || any.has(l.guid)).map((l) => l.parent_guid));
+  }, "parentSet");
   var tagName = /* @__PURE__ */ __name((s) => String(s.text).replace(/^#/, "").toLowerCase(), "tagName");
   var reservedKind = /* @__PURE__ */ __name((name) => RESERVED.find((k) => name === `vikunja-${k}`) ?? null, "reservedKind");
   var foreign = /* @__PURE__ */ __name((name) => /^thymer-(deleted|moved|duplicate|unmatched)$/i.test(name), "foreign");
@@ -2385,7 +2388,7 @@ var plugins = (() => {
           if (changed.description !== void 0) {
             const texts = noteTexts(changed.description);
             notes.forEach((n, i) => {
-              if (i >= texts.length) jobs.push(n.delete());
+              if (i >= texts.length) jobs.push(below.some((l) => l.parent_guid === n.guid) ? n.setSegments([]) : n.delete());
               else if (plain(n) !== texts[i]) jobs.push(n.setSegments(
                 /** @type {any} */
                 noteSegments(
@@ -2473,7 +2476,9 @@ var plugins = (() => {
             after = await k.move(up, after);
             ok("remove", [after]);
           }
-          ok("remove", await Promise.all(kids.filter(own).map((k) => k.delete())));
+          const gone = kids.filter(own);
+          ok("remove", await Promise.all(lines.filter((l) => gone.some((k) => k.guid === l.parent_guid)).map((l) => l.delete())));
+          ok("remove", await Promise.all(gone.map((k) => k.delete())));
           if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
           const wasMain = mainOf(lines)?.guid === guid;
           ok("remove", [await line.delete()]);

@@ -99,8 +99,12 @@ const segText = (s) => (typeof s.text === "string" ? s.text : typeof s.text?.tit
 const plain = (l) => l.segments.map(segText).join("");
 /** @param {PluginLineItem} l @param {Set<string | null>} parents A plain leaf note line: no task status, a text line, no children. */
 const isNote = (l, parents) => l.type === "text" && l.getTaskStatus() === null && !parents.has(l.guid);
-/** @param {PluginLineItem[]} lines */
-const parentSet = (lines) => new Set(lines.map((l) => l.parent_guid));
+/** The lines with a child other than a leaf file line: a note with only files below it is still a note, and its files
+ * are its task's (thymer-todo-592). @param {PluginLineItem[]} lines */
+const parentSet = (lines) => {
+  const any = new Set(lines.map((l) => l.parent_guid));
+  return new Set(lines.filter((l) => l.type !== "file" || any.has(l.guid)).map((l) => l.parent_guid));
+};
 /** @param {Seg} s */
 const tagName = (s) => String(s.text).replace(/^#/, "").toLowerCase();
 /** @param {string} name @returns {ReservedKind | null} */
@@ -1054,7 +1058,8 @@ export function createTaskStore(sdk) {
       if (changed.description !== undefined) {
         const texts = noteTexts(changed.description);
         notes.forEach((n, i) => {
-          if (i >= texts.length) jobs.push(n.delete());
+          // a note with files below it is emptied: delete() is refused for a line with children, and the files stay
+          if (i >= texts.length) jobs.push(below.some((l) => l.parent_guid === n.guid) ? n.setSegments([]) : n.delete());
           else if (plain(n) !== texts[i]) jobs.push(n.setSegments(/** @type {any} */ (noteSegments(/** @type {string} */ (texts[i])))));
         });
         more = texts.slice(notes.length);
@@ -1139,7 +1144,10 @@ export function createTaskStore(sdk) {
         after = await k.move(up, after);
         ok("remove", [after]);
       }
-      ok("remove", await Promise.all(kids.filter(own).map((k) => k.delete())));
+      const gone = kids.filter(own);
+      // the file lines below a note go first: delete() is refused for a line with children (thymer-todo-592)
+      ok("remove", await Promise.all(lines.filter((l) => gone.some((k) => k.guid === l.parent_guid)).map((l) => l.delete())));
+      ok("remove", await Promise.all(gone.map((k) => k.delete())));
       // Last look: delete() is refused for a line with children, and must never be tried.
       if ((await rec.getLineItems(false)).some((l) => l.parent_guid === guid)) throw storeError("remove", `line ${guid} still has children`);
       const wasMain = mainOf(lines)?.guid === guid;

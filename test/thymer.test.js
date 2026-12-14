@@ -3219,7 +3219,7 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     assert.ok(kids.indexOf(made.guid) < kids.indexOf(s.sub), "before the subtasks");
     const read = await s.w.store.readFile(made.guid);
     assert.deepEqual([read?.name, read?.mime, new TextDecoder().decode(read?.data)], ["n.txt", "text/plain", "hello"]);
-    assert.equal((await cur(s.w, s.main)).description, ""); // no file line is description text
+    assert.equal((await cur(s.w, s.main)).description, "note"); // no file line is description text
   });
 
   it("a file line that cannot take its blob or its stamp does not stay", async () => {
@@ -3246,6 +3246,14 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
     assert.equal(s.w.t.raw(s.file), undefined);
   });
 
+  it("thymer-todo-592: a note with a file below it stays description text, and a shorter description keeps the file", async () => {
+    const s = await setup();
+    assert.equal((await cur(s.w, s.main)).description, "note");
+    const t = await cur(s.w, s.main);
+    assert.equal(await s.w.store.update(s.main, { description: "" }, t, undefined, s.w.pair), "done");
+    assert.deepEqual([(await cur(s.w, s.main)).description, s.w.t.raw(s.nested)?.blob.fileName], ["", "b.txt"]);
+  });
+
   it("thymer-todo-k6u: removeFile never trusts the run's cached members: a note moved out of the collection keeps its file", async () => {
     const s = await setup();
     const blob = s.w.t.raw(s.file).blob.guid;
@@ -3258,7 +3266,8 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
   it("rule 8: remove takes the file lines with the task, as it takes the notes", async () => {
     const s = await setup();
     await s.w.store.remove(s.main, s.w.pair);
-    assert.deepEqual([s.w.t.raw(s.file), s.w.t.raw(s.image)?.type, s.w.t.raw(s.nested)?.type], [undefined, "image", "file"]);
+    // the note's file is the task's too (thymer-todo-592)
+    assert.deepEqual([s.w.t.raw(s.file), s.w.t.raw(s.image)?.type, s.w.t.raw(s.note), s.w.t.raw(s.nested)], [undefined, "image", undefined, undefined]);
   });
 
   it("forgetLinks forgets the stamps and the known ids", async () => {
