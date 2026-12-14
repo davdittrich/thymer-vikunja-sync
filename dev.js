@@ -24,8 +24,6 @@ const buildCtx = await esbuild.context({
 	plugins     : [{ name: 'push', setup: build => build.onEnd(({ errors }) => { if (!once && !errors.length) reload(); }) }]
 });
 
-const printCode = process.argv.includes('--print-code');
-
 if (once) { await buildCtx.rebuild(); process.exit(0); }
 
 /* -------- live dev -------- */
@@ -98,18 +96,6 @@ try {
 */
 function push(jsCodeStr, jsonConfStr) {
 	console.log('⚡ Pushing code and config to Thymer plugin...');
-	
-	if (printCode) {
-		console.log('\n📄 JavaScript Code:');
-		console.log('='.repeat(50));
-		console.log(jsCodeStr);
-		console.log('='.repeat(50));
-		console.log('\n📄 JSON Configuration:');
-		console.log('='.repeat(50));
-		console.log(jsonConfStr);
-		console.log('='.repeat(50));
-		console.log('\n');
-	}
 	
 	const codeWithName = jsCodeStr + '\n//# sourceURL=thymer-plugin.js';
 	const expr = `window.refreshPlugin(${JSON.stringify(codeWithName)}, ${JSON.stringify(jsonConfStr)})`;  
