@@ -940,7 +940,16 @@ export function createTaskStore(sdk) {
 
     async locate(pair, guid) {
       const line = await located(guid);
-      if (!line) return "gone";
+      // While an older build's claim (one that names no collection) is still there, `migrate` may be moving the line
+      // into a note this device has not received yet: it is not judged until the move is done (thymer-todo-d9e). The
+      // miss has just read every line.
+      if (!line) {
+        const unmoved = [...(workspace ?? new Map()).values()].some((l) => {
+          const c = claimOf([l]);
+          return c?.projectId === pair.projectId && c.collectionGuid === undefined;
+        });
+        return unmoved ? "in-scope" : "gone";
+      }
       const rec = line.getRecord();
       if (!(await inCollection(pair, rec.guid))) return "elsewhere";
       if (!taskRole(claimOf(await rec.getLineItems(false)))) return "elsewhere";

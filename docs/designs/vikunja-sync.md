@@ -438,6 +438,12 @@ The join gives each task the first state that matches:
     more than 10 minutes ahead turns the grace off. A line that sync delivers
     later than the grace counts as deleted.
 
+    **Migration.** The grace measures the task's age. It does not cover an old
+    task that `migrate` on another device moves into a new note: a device that
+    receives the move before the note finds it nowhere. While an older build's
+    role claim (one that names no collection) is still there, a missing task
+    is not judged. Its deletion waits until `migrate` finishes.
+
     **Rebuild.** When Activate creates the target record, the target's
     role carries `rebuild`. The record was lost, so this repairs damage. While
     the flag is set, a marked task whose line is gone counts as new. It gets a

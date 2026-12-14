@@ -1922,6 +1922,20 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual([w.t.calls, e.remote.writes, e.remote.tasks(1).length], [[], 0, 3]);
   });
 
+  it("thymer-todo-d9e: a line gone while the old target record still claims the pair is not judged until migrate ran", async () => {
+    const { w, e, b } = await old(false);
+    w.pair.deleteMode = "delete";
+    const beta = () => e.remote.tasks(1).some((/** @type {any} */ r) => r.task.title === "Beta");
+    // another device moved the line out, and this one has seen it leave but not yet the note it went to
+    await /** @type {any} */ (await w.t.data.getLineItem(b))?.delete();
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.counts.deleted, r.counts.parked, beta()], [undefined, 0, 0, true]);
+    assert.deepEqual(await w.store.readLog(w.pair, "tombstone"), []);
+    await w.store.migrate(w.pair);
+    const after = await e.go();
+    assert.deepEqual([after.halted, after.counts.deleted, beta()], [undefined, 1, false], "a real deletion syncs once migrated");
+  });
+
   it("migrate moves the claim line with lease and server, and the log records, to the data collection", async () => {
     const { w, claim, entry } = await old(false);
     const before = await w.store.roles(w.pair);
