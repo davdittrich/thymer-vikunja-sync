@@ -1,15 +1,16 @@
 /**
- * 'npm run build' bundles plugin.js into dist/plugin.js. 'npm run dev' also rebuilds on each source change and pushes
- * dist/plugin.js and plugin.json to Thymer over a Chrome debugger connection to use hot-reload. plugin.json is only read, never written.
+ * 'npm run build' bundles plugin.js into dist/plugin.js. 'npm run dev' instead bundles into dist/plugin.dev.js on each
+ * source change and pushes that file and plugin.json to Thymer over a Chrome debugger connection to use hot-reload. plugin.json is only read, never written.
  */
 import esbuild from 'esbuild';
 import chokidar from 'chokidar';
 import CDP from 'chrome-remote-interface';
 import fs from 'fs';
 
-const OUT = 'dist/plugin.js';
 const OUT_JSON = 'plugin.json';
 const once = process.argv.includes('--once');
+// The dev bundle carries an inline source map: it must not land on the tracked release file.
+const OUT = once ? 'dist/plugin.js' : 'dist/plugin.dev.js';
 
 const buildCtx = await esbuild.context({
 	entryPoints : ['plugin.js'],
@@ -131,7 +132,7 @@ function reload() {
 		.catch(error => console.error('❌ Error reading files:', error));
 }
 
-// The first build starts here, after the Chrome checks, so a failed check leaves dist/ untouched.
+// The first build starts here, after the Chrome checks, so a failed check writes nothing.
 chokidar.watch(OUT_JSON).on('change', reload);
 await buildCtx.watch();
 console.log('🛠  Watching for changes...');
