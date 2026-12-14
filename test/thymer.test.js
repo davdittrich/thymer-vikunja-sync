@@ -2716,6 +2716,8 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
 
   it("thymer-todo-pww: a restore stopped before its tombstone is dropped keeps the start", () => stoppedRestore((s) => s.w.store, "dropLog"));
 
+  it("thymer-todo-e3n: a restore stopped after its tombstone is dropped keeps the start", () => stoppedRestore((s) => s.e.remote, "create"));
+
   it("thymer-todo-icx: a parked line keeps its start, and a restore makes the task with it", async () => {
     const s = await ticked();
     assert.equal((await cur(s.w, s.a.guid)).start, "2026-03-05");
