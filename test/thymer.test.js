@@ -1902,6 +1902,18 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     }
   });
 
+  it("thymer-todo-w9c: tasks indented under the old reserved line stay visible, each in its own note", async () => {
+    const { w, claim } = await old(false);
+    const c = w.t.addLine(w.target, { parent: claim, segments: [tx("Under")] });
+    const mine = w.t.addLine(w.target, { type: "text", parent: claim, segments: [tx("indented note")] });
+    const sub = w.t.addLine(w.target, { parent: c, segments: [tx("Below")] });
+    await w.store.migrate(w.pair);
+    const listed = await w.store.list(w.pair);
+    assert.deepEqual([c, sub].map((g) => listed.find((l) => l.guid === g)?.recordGuid), Array(2).fill(w.t.raw(c).rec));
+    assert.deepEqual([w.t.name(w.t.raw(c).rec), w.t.kids(w.target)], ["Under", [mine]], "the user's text line stays behind");
+    assert.equal(w.t.kids(w.t.raw(claim).rec, claim).length, 0);
+  });
+
   it("migrate that cannot move a line leaves it and no empty note", async () => {
     const { w, a, claim } = await old(false);
     const before = await count(w);

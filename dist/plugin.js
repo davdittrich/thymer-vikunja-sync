@@ -2038,7 +2038,13 @@ ${logRole(kind)}`;
                 s.claim
               );
               if (role === "target") {
-                for (const l of s.lines) {
+                let after = claim.line;
+                for (const k of s.lines.filter((l) => l.parent_guid === claim.line.guid)) {
+                  await hold();
+                  after = await k.move(s.rec, after);
+                  ok("migrate", [after]);
+                }
+                for (const l of await s.rec.getLineItems(false)) {
                   if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
                   const title = titleOf(l);
                   if (title === null) continue;
