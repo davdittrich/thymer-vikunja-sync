@@ -19,20 +19,20 @@ yet. Plugin ID: `davdittrich.vikunja-sync`. License: [MIT](LICENSE).
 
 ## Status
 
-This is version 0.2.0. The live run covers tag v0.1.0 only. No feature or
-behaviour change after that tag has run live; the unit tests pass for all of
-them. The list follows below, under
-[Not run live since v0.1.0](#not-run-live-since-v010).
+This is version 0.2.0. Its 931 unit tests pass, but it has not run against a
+live Thymer workspace or a live Vikunja server. Only tag v0.1.0 has. What
+changed since that tag is listed under
+[What is new in 0.2.0](#what-is-new-in-020).
 
-Tag v0.1.0 passed its live run against a Vikunja 2.8.0 server. All six journeys
-of the [live-run script](docs/live-run.md) passed: first sync, a Thymer task
-reaching Vikunja, the same field changed on both sides, a task deleted by
+Tag v0.1.0 passed its live run against a Vikunja 2.8.0 server. It passed all
+six journeys of the [live-run script](docs/live-run.md): first sync, a Thymer
+task reaching Vikunja, the same field changed on both sides, a task deleted by
 mistake, a mass deletion and a server that blocks the plugin.
 
-The first five journeys ran again on 2026-12-13 in the desktop app, with a
-script that drove the plugin. Tag v0.1.0 differs from that build only in the
-redraw of an open settings panel and in the status text after an audit. The
-sixth journey and the web app were last checked on 2026-12-12.
+On 2026-12-13 the first five journeys ran again in the desktop app, driven by
+a script. Tag v0.1.0 differs from that build only in the redraw of an open
+settings panel and in the status text after an audit. The sixth journey and the
+web app were last checked on 2026-12-12.
 
 Not verified:
 
@@ -44,10 +44,30 @@ Not verified:
 The "Results" tables of the [design](docs/designs/vikunja-sync.md) list the
 rest.
 
-### Not run live since v0.1.0
+### What is new in 0.2.0
 
-Changes after tag v0.1.0 did not run against a live Thymer workspace or Vikunja
-server; list them with `git log v0.1.0..HEAD`.
+* **One note per task.** Each Vikunja task gets its own note, described under
+  [One note per task](#one-note-per-task).
+* **Table, board and calendar views.** The plugin mirrors each task into the
+  fields of its note, so the views of the collection work like the views in
+  Vikunja. The calendar places a task by its due date. See
+  [Table, board and calendar views](#table-board-and-calendar-views).
+* **More fields.** Priority syncs both ways, attachments sync both ways as
+  file lines, and the assignees of a task appear on its note.
+* **Failed writes lose nothing.** When a write ends half way, the plugin keeps
+  a record of every value it overwrote, and the next run starts from what both
+  sides really hold. You can still restore a task that the plugin parked or
+  deleted.
+* **Fewer reads and requests.** Twelve changes cut the reads and requests of a
+  run.
+* **114 fixes**, most of them found by code reviews.
+
+A note written by 0.1.0 is moved to the new form on the first load; see
+[Upgrade from an earlier build](#one-note-per-task). The full list of changes is
+`git log v0.1.0..v0.2.0`.
+
+None of this has run live yet. The first live trial of 0.2.0 is the first
+check of these points, so expect rough edges and report them as issues.
 
 ## One note per task
 
@@ -653,7 +673,9 @@ The build uses the Thymer plugin SDK files from commit
 ## Known limits
 
 * **Not run live.** Nothing after tag v0.1.0 ran live, as
-  [Status](#status) says. Nothing ran on iOS or Android. Three SDK uses are still
+  [Status](#status) says. The one live measurement of 0.2.0 code paths: on
+  2026-12-15 the desktop app read all records of a collection of 262 records
+  in 2 ms. Nothing ran on iOS or Android. Three SDK uses are still
   unverified or partly verified: reading the open collection and setting the
   calendar view's date field are marked "unverified SDK call", and of the focus
   and visibility events one fired live, which one is not recorded. See the
