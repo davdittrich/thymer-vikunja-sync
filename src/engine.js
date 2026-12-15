@@ -1312,6 +1312,7 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
     const rows = rowsOf.get(l.guid) ?? new Map();
     for (const [f, row] of rows) if (!m.conflicts.includes(/** @type {keyof Task} */ (f)) && !(f === "parent" && held.has(p))) drop.push(row);
     let force = false; // the user picked Thymer's text over a description Vikunja refused to rewrite (thymer-todo-7gj)
+    const opened = open.length;
     for (const f of m.conflicts) {
       const rich = richOf(l.guid, f);
       const entry = /** @type {ConflictEntry} */ ({ guid: l.guid, vikunjaId: r.id, field: f, local: Lv[f], remote: Rv[f], ...(rich ? { rich } : {}) });
@@ -1349,18 +1350,22 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
       for (const f of fs) delete toRemote[f];
       history = history.filter((e) => !fs.includes(e.field)); // their losers stay unwritten
       counts.skipped++;
+      // A refused unpark leaves the task parked: the pair is skipped whole, with no link (thymer-todo-9zu), no conflict
+      // and no write, until the task changes or a new load (thymer-todo-sixf).
+      if (p.unparkR) {
+        open.splice(opened);
+        continue;
+      }
     }
     const needMarker = p.needMarker && !refused;
-    const unparkR = p.unparkR && !refused;
     const toLocalParent = "parent" in toLocal;
-    // a refused unpark leaves the task parked: no link to it (thymer-todo-9zu)
-    const needMeta = !(p.unparkR && refused) && (!l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base));
+    const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
     const writes = /** @type {PlannedWrite[]} */ ([]);
     const expect = { local: l.task, remote: r.task };
     const title = l.task.title;
     if (has(toRemote)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote, expect, title });
     if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
-    if (!writes.length && (needMarker || needMeta || p.unparkL || unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+    if (!writes.length && (needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
     for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
     for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
     if (!writes.length) continue;
@@ -1431,9 +1436,9 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
           counts.updated++;
         }
         if (p.unparkL) await store.park(l.guid, null, pair);
-        // A refused update skipped the task already. A refused unpark writes no link: the line stays new, and a later
-        // run pairs it again by its marker or key (thymer-todo-9zu).
-        if (p.unparkR && !(unparkR && !readOnly && (await unpark(r)))) return;
+        // A refused update or unpark writes no link: the line stays new, and a later run pairs it again by its marker or
+        // key (thymer-todo-9zu).
+        if (p.unparkR && (readOnly || !(await unpark(r)))) return;
         if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
         if (p.mode === "match") counts.linked++;
         else if (p.mode !== "linked") counts.adopted++;

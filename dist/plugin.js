@@ -1030,6 +1030,7 @@ var plugins = (() => {
         f
       ) && !(f === "parent" && held.has(p))) drop.push(row);
       let force = false;
+      const opened = open.length;
       for (const f of m.conflicts) {
         const rich = richOf(l.guid, f);
         const entry = (
@@ -1075,11 +1076,14 @@ var plugins = (() => {
         for (const f of fs) delete toRemote2[f];
         history = history.filter((e) => !fs.includes(e.field));
         counts.skipped++;
+        if (p.unparkR) {
+          open.splice(opened);
+          continue;
+        }
       }
       const needMarker = p.needMarker && !refused;
-      const unparkR = p.unparkR && !refused;
       const toLocalParent = "parent" in toLocal;
-      const needMeta = !(p.unparkR && refused) && (!l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base));
+      const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
       const writes = (
         /** @type {PlannedWrite[]} */
         []
@@ -1088,7 +1092,7 @@ var plugins = (() => {
       const title = l.task.title;
       if (has(toRemote2)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote2, expect, title });
       if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
-      if (!writes.length && (needMarker || needMeta || p.unparkL || unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+      if (!writes.length && (needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
       for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
       for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
       if (!writes.length) continue;
@@ -1163,7 +1167,7 @@ var plugins = (() => {
             counts.updated++;
           }
           if (p.unparkL) await store.park(l.guid, null, pair);
-          if (p.unparkR && !(unparkR && !readOnly && await unpark(r))) return;
+          if (p.unparkR && (readOnly || !await unpark(r))) return;
           if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;

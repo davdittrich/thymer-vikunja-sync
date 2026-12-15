@@ -197,7 +197,7 @@ project.
   refused after its label landed has parked the task, so its tombstone stays
   and you can restore the task.
 * After a refused unpark, a new line that matches the parked task stays
-  unlinked, and a restore keeps its tombstone. Once Vikunja accepts the unpark,
+  unlinked and shows no conflict, and a restore keeps its tombstone. Once Vikunja accepts the unpark,
   the plugin links the line or ends the restore.
 * Uploads and deletions of attachments for the task are skipped too.
 * The plugin does not try a refused task again until the task changes in

@@ -2717,6 +2717,23 @@ describe("engine", () => {
     }
   }
 
+  it("thymer-todo-sixf: a refused unpark under prefer none skips the pair: no hidden conflict, and the runs after it write nothing", async () => {
+    const w = await world();
+    const t = task({ title: "Same", due: "2026-03-01" });
+    const l = w.store.seed(w.target, { ...t, description: "mine" });
+    const id = w.remote.seed(1, { ...t, description: "theirs" }, { reserved: ["unmatched"] });
+    w.remote.fault({ op: "write", error: "forbidden" });
+    await run(w); // the marker write and the unpark are refused
+    reset(w);
+    const r = await run(w);
+    deep([r.halted, r.counts.conflicts, w.store.entries(w.pair, "conflict").length, w.remote.writes, w.store.writes], [undefined, 0, 0, 0, 0], [...w.store.calls, ...w.remote.calls].join(","));
+    deep([lt(w, l).description, w.store.line(l)?.meta], ["mine", null]);
+    w.remote.fault(null); // a new load in a writable project: the pair links and the conflict opens
+    w.deps.cache = newCache();
+    await run(w);
+    deep([w.remote.row(id)?.reserved, w.store.entries(w.pair, "conflict").map((e) => e.entry.field)], [[], ["description"]]);
+  });
+
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
     w.store.seed(w.target, task({ title: "A" }));
