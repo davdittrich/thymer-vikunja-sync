@@ -1220,90 +1220,17 @@ function writers({ pair, deps, rep, link }) {
   return { unparked, unpark, createTask, createLine, markLine };
 }
 
-/** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
-async function run(pair, deps, opts, rep) {
+/** The merge of each linked pair against its base, and the retirement of conflicts whose task is gone. A parent
+ * cycle the merge would make is added to `badL` and `badR`, so it runs before every step that reads `lpar` or `rpar`.
+ * `open` grows again during execute.
+ * @param {RunContext} c @param {ReturnType<typeof writers>} w
+ * @param {{ conflictRows: LogRow[], tombsOf: Map<string, LogRow[]>, newRemote: RemoteTask[], newRemoteIds: Set<number>,
+ *   badL: Set<string>, badR: Set<number>, isComplete: boolean }} o */
+function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete }) {
+  const { pair, deps, rep, j, guidToId, idToGuid, lpar, rpar } = c;
   const { store, remote, cache } = deps;
   const counts = rep.counts;
-  const bad = validate(pair, deps);
-  if (bad) {
-    rep.halted = "config";
-    rep.reason = bad;
-    return;
-  }
-  if (!pair.active && !opts.allowInitialMatch) {
-    rep.halted = "inactive";
-    return;
-  }
-  // 1. List the Thymer side: one scan gives the roles and the lines (thymer-todo-6oa). A failed read ends the run.
-  const { roles, lines: local } = await store.read(pair);
-  if (!roles.target.length) {
-    rep.halted = "target-missing";
-    return;
-  }
-  // The links belong to the server they were made on: another address may be another server, and its task IDs name
-  // other tasks. The user decides in the settings (bj6.196); until then no request and no write.
-  const server = roles.server;
-  if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
-    serverHalt(rep, server);
-    return;
-  }
-  /** Writes that wait for the breaker and the lease (bj6.206): the missing log records and the first stored server. */
-  const setup = async () => {
-    if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
-    if (server === null) await store.setServer(pair, deps.config.baseUrl);
-  };
-
-  // List Vikunja. A failed read ends the run: no decision rests on partial data.
-  if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
-    rep.halted = "config";
-    rep.reason = "meta version is newer than this plugin";
-    return;
-  }
-  if (linksUnplaced(server, local)) {
-    serverHalt(rep, server);
-    return;
-  }
-  const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
-  let isComplete = since === null;
-  let listing = await remote.list(pair.projectId, since === null ? {} : { since });
-  if (!isComplete && listing.needsFull) {
-    listing = await remote.list(pair.projectId, {});
-    isComplete = true;
-  }
-  const remoteTasks = listing.tasks;
-
-  // 2. Join.
-  const tombRows = await store.readLog(pair, "tombstone");
-  const conflictRows = await store.readLog(pair, "conflict");
-  const tombsOf = groupBy(tombRows, (row) => /** @type {string} */ (row.entry.guid));
-  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true,
-    roles.older === true || (roles.migrated !== undefined && deps.now() - roles.migrated < MIGRATE_SETTLE_MS));
-  counts.skipped += j.skipped;
-  const { localByGuid, remoteById } = j;
-
-  const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
-
-  // Parent chains: a cycle is rejected and reported as a warning (`rep.cycles`), not as an error.
-  const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
-  const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
-  rep.cycles = badL.size + badR.size;
-  /** @param {LocalTask} l */
-  const lpar = (l) => (badL.has(l.guid) ? null : l.parentGuid);
-  /** @param {RemoteTask} r */
-  const rpar = (r) => (badR.has(r.id) ? null : r.task.parent);
-
-  /** @type {Map<string, number>} */ const guidToId = new Map();
-  /** @type {Map<number, string>} */ const idToGuid = new Map();
-  /** @param {string} guid @param {number} id */
-  const link = (guid, id) => {
-    guidToId.set(guid, id);
-    idToGuid.set(id, guid);
-  };
-  for (const p of j.pairs) link(p.l.guid, p.r.id);
-  /** @type {RunContext} */ const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
-  const { unparked, unpark, createTask, createLine, markLine } = writers(c);
-  const newRemoteIds = new Set(newRemote.map((r) => r.id));
-  const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
+  const { remoteById } = j;
 
   /** @param {PairItem} p */
   const mergeOf = (p) => {
@@ -1369,20 +1296,8 @@ async function run(pair, deps, opts, rep) {
     }
   }
 
-  /** @type {Step[]} */ let steps = [];
+  /** @type {Step[]} */ const steps = [];
   /** @type {ConflictEntry[]} */ const open = [];
-  /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
-   * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
-   * @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {Promise<string>} the row's id */
-  const tombOnce = async (entry) => {
-    // An edit between the two tries is a new survivor: it gets its own row, or the restore would bring back the old one (bj6.192).
-    const sameLoss = (/** @type {TombstoneEntry} */ x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side
-      && sameTask(x.survivor, entry.survivor, true);
-    return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id
-      ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
-  };
-
-  // 3. Merge each linked pair against its base.
   for (const p of j.pairs) {
     const { l, r } = p;
     const { Lv, Rv, m, unlinked } = /** @type {ReturnType<typeof mergeOf>} */ (merged.get(p));
@@ -1543,6 +1458,108 @@ async function run(pair, deps, opts, rep) {
   }
   counts.conflicts = open.length;
   rep.conflicts = open;
+  return { steps, open };
+}
+
+/** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
+async function run(pair, deps, opts, rep) {
+  const { store, remote, cache } = deps;
+  const counts = rep.counts;
+  const bad = validate(pair, deps);
+  if (bad) {
+    rep.halted = "config";
+    rep.reason = bad;
+    return;
+  }
+  if (!pair.active && !opts.allowInitialMatch) {
+    rep.halted = "inactive";
+    return;
+  }
+  // 1. List the Thymer side: one scan gives the roles and the lines (thymer-todo-6oa). A failed read ends the run.
+  const { roles, lines: local } = await store.read(pair);
+  if (!roles.target.length) {
+    rep.halted = "target-missing";
+    return;
+  }
+  // The links belong to the server they were made on: another address may be another server, and its task IDs name
+  // other tasks. The user decides in the settings (bj6.196); until then no request and no write.
+  const server = roles.server;
+  if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
+    serverHalt(rep, server);
+    return;
+  }
+  /** Writes that wait for the breaker and the lease (bj6.206): the missing log records and the first stored server. */
+  const setup = async () => {
+    if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
+    if (server === null) await store.setServer(pair, deps.config.baseUrl);
+  };
+
+  // List Vikunja. A failed read ends the run: no decision rests on partial data.
+  if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
+    rep.halted = "config";
+    rep.reason = "meta version is newer than this plugin";
+    return;
+  }
+  if (linksUnplaced(server, local)) {
+    serverHalt(rep, server);
+    return;
+  }
+  const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
+  let isComplete = since === null;
+  let listing = await remote.list(pair.projectId, since === null ? {} : { since });
+  if (!isComplete && listing.needsFull) {
+    listing = await remote.list(pair.projectId, {});
+    isComplete = true;
+  }
+  const remoteTasks = listing.tasks;
+
+  // 2. Join.
+  const tombRows = await store.readLog(pair, "tombstone");
+  const conflictRows = await store.readLog(pair, "conflict");
+  const tombsOf = groupBy(tombRows, (row) => /** @type {string} */ (row.entry.guid));
+  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true,
+    roles.older === true || (roles.migrated !== undefined && deps.now() - roles.migrated < MIGRATE_SETTLE_MS));
+  counts.skipped += j.skipped;
+  const { localByGuid, remoteById } = j;
+
+  const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
+
+  // Parent chains: a cycle is rejected and reported as a warning (`rep.cycles`), not as an error.
+  const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
+  const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
+  rep.cycles = badL.size + badR.size;
+  /** @param {LocalTask} l */
+  const lpar = (l) => (badL.has(l.guid) ? null : l.parentGuid);
+  /** @param {RemoteTask} r */
+  const rpar = (r) => (badR.has(r.id) ? null : r.task.parent);
+
+  /** @type {Map<string, number>} */ const guidToId = new Map();
+  /** @type {Map<number, string>} */ const idToGuid = new Map();
+  /** @param {string} guid @param {number} id */
+  const link = (guid, id) => {
+    guidToId.set(guid, id);
+    idToGuid.set(id, guid);
+  };
+  for (const p of j.pairs) link(p.l.guid, p.r.id);
+  /** @type {RunContext} */ const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
+  const w = writers(c);
+  const { unparked, unpark, createTask, createLine, markLine } = w;
+  const newRemoteIds = new Set(newRemote.map((r) => r.id));
+  const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
+
+  // 3. Merge each linked pair against its base.
+  let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
+
+  /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
+   * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
+   * @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {Promise<string>} the row's id */
+  const tombOnce = async (entry) => {
+    // An edit between the two tries is a new survivor: it gets its own row, or the restore would bring back the old one (bj6.192).
+    const sameLoss = (/** @type {TombstoneEntry} */ x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side
+      && sameTask(x.survivor, entry.survivor, true);
+    return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id
+      ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+  };
 
   // New tasks: creates, parents first.
   /** Restore lines whose repair was stale: no task this run (bj6.186). @type {Set<string>} */ const waiting = new Set();
