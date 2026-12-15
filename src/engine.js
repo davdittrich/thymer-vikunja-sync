@@ -142,6 +142,7 @@
  *   attach(taskId: number, file: FileData, projectId: number): Promise<number | null | "stale">,
  *   detach(taskId: number, fileId: number, projectId: number): Promise<"done" | "stale">,
  * }} TaskRemote
+ *   `list` answers each task once: both adapters key what they read by id.
  *   `download` answers null for a file over MAX_FILE_BYTES and reads no further (thymer-todo-dow).
  *   `attach` answers the new attachment's ID, null where the server did not take the file. `attach` and `detach`
  *   answer "stale" with no write for a task in another project (thymer-todo-x56); `download` with a `projectId` too,
@@ -1181,7 +1182,7 @@ async function run(pair, deps, opts, rep) {
     listing = await remote.list(pair.projectId, {});
     isComplete = true;
   }
-  const remoteTasks = [...new Map(listing.tasks.map((r) => [r.id, r])).values()];
+  const remoteTasks = listing.tasks;
 
   // 2. Join.
   const tombRows = await store.readLog(pair, "tombstone");

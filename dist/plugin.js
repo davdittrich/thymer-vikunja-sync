@@ -935,7 +935,7 @@ var plugins = (() => {
       listing = await remote.list(pair.projectId, {});
       isComplete = true;
     }
-    const remoteTasks = [...new Map(listing.tasks.map((r) => [r.id, r])).values()];
+    const remoteTasks = listing.tasks;
     const tombRows = await store.readLog(pair, "tombstone");
     const conflictRows = await store.readLog(pair, "conflict");
     const tombsOf = groupBy(tombRows, (row) => (
