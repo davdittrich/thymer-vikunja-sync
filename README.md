@@ -486,8 +486,10 @@ A parent pick that would make a cycle of subtasks is not applied. It stays in
 the conflict log, and the status bar warns about the parent cycle.
 
 While a conflict waits, the plugin reads its Vikunja task once per load, then
-again only when the task changes. If the task is deleted in Vikunja meanwhile,
-the next full run notices it.
+again only when the task changes. If someone deletes the task in Vikunja or
+moves it to another project, the plugin notices it at the next full run, not
+before. Until then the conflict stays open. This trade-off saves one request
+for each open conflict on each incremental run.
 
 Open the panel with `Vikunja Sync: Open conflict log`.
 
