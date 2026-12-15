@@ -1338,10 +1338,13 @@ async function run(pair, deps, opts, rep) {
         open.push(entry);
       }
     }
-    /** The fields a project shared read-only refuses keep their base: they are not synced (thymer-todo-sj8). */
+    /** The fields a project shared read-only refuses keep their base: they are not synced (thymer-todo-sj8). Their
+     * conflict rows stay, picks included, until the value is written (thymer-todo-gco). */
     const withhold = () => {
       const fs = /** @type {Array<keyof Task>} */ (Object.keys(toRemote));
       for (const f of fs) put(nb, f, p.base?.[f]);
+      const kept = drop.filter((row) => fs.includes(/** @type {keyof Task} */ (row.entry.field)) && m.conflicts.includes(/** @type {keyof Task} */ (row.entry.field)));
+      for (const row of kept) drop.splice(drop.indexOf(row), 1); // in place: the step's run reads it
       return fs;
     };
     // No Vikunja write is planned, but Thymer's side still syncs.

@@ -2346,6 +2346,26 @@ describe("engine", () => {
     eq(lt(w, guid).title, "A2");
   });
 
+  it("thymer-todo-gco: a pick whose value a read-only project refuses stays picked until it is written", async () => {
+    const w = await world();
+    const a = link(w, { title: "T" });
+    w.store.edit(a.guid, { title: "Mine" });
+    w.remote.edit(a.id, { title: "Theirs" });
+    await run(w);
+    w.store.tick(w.pair, "conflict", "local");
+    w.remote.fault({ op: "write", error: "forbidden" });
+    await run(w); // refused now
+    deep(w.store.entries(w.pair, "conflict").map((c) => c.picked), ["local"]);
+    reset(w);
+    await run(w); // refused before: nothing planned
+    deep([w.store.writes, w.remote.writes, w.store.entries(w.pair, "conflict").map((c) => c.picked)], [0, 0, ["local"]]);
+    w.remote.fault(null); // a new load in a writable project
+    w.deps.cache = newCache();
+    await run(w);
+    deep([rt(w, a.id).title, lt(w, a.guid).title, w.store.entries(w.pair, "conflict").length], ["Mine", "Mine", 0]);
+    await settle(w);
+  });
+
   it("thymer-todo-cn8: a refused write is not tried again until its task changes", async () => {
     for (const op of ["update", "marker", "remove", "park", "create"]) {
       const w = await world({ pair: { deleteMode: op === "remove" ? "delete" : "flag" } });

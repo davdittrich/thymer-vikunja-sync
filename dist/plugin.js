@@ -1090,6 +1090,14 @@ var plugins = (() => {
           Object.keys(toRemote2)
         );
         for (const f of fs) put(nb, f, p.base?.[f]);
+        const kept2 = drop.filter((row) => fs.includes(
+          /** @type {keyof Task} */
+          row.entry.field
+        ) && m.conflicts.includes(
+          /** @type {keyof Task} */
+          row.entry.field
+        ));
+        for (const row of kept2) drop.splice(drop.indexOf(row), 1);
         return fs;
       }, "withhold");
       const invalidKey = JSON.stringify([toRemote2, p.needMarker, r.updated]);
