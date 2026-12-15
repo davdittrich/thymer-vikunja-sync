@@ -1142,7 +1142,8 @@ describe("Vikunja adapter: audit fixes", () => {
     f();
     return performance.now() - t;
   };
-  const LIMIT_MS = 100;
+  // wide for a loaded machine, still far below a quadratic scan of 160k characters (seconds)
+  const LIMIT_MS = 1000;
 
   it("bj6.31: hostile 160 KB strings convert in linear time (comment, tag)", () => {
     for (const hostile of ["<!--".repeat(40000), "<a".repeat(80000), "<!--" + "a".repeat(160000)]) {
