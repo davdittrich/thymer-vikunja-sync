@@ -537,8 +537,16 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   /** Sets all labels of a task at once. @param {number} id @param {number[]} ids */
   const setLabels = (id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } });
 
-  /** @param {number} id @param {number} parent */
-  const addParent = (id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true });
+  /** Vikunja answers 404 for a missing parent too: while the task itself is there, that write was rejected, the task is
+   * not gone (thymer-todo-d8r0). @param {number} id @param {number} parent */
+  const addParent = async (id, parent) => {
+    try {
+      await request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true });
+    } catch (e) {
+      if (!isTyped(e) || /** @type {RemoteError} */ (e).class !== "missing" || !(await getRaw(id))) throw e;
+      throw { .../** @type {RemoteError} */ (e), class: /** @type {const} */ ("invalid") };
+    }
+  };
 
   /** The caller named the pair's project and the task lies in another one: not the pair's to write. @param {any} raw @param {number} [projectId] */
   const outside = (raw, projectId) => projectId !== undefined && raw.project_id !== projectId;

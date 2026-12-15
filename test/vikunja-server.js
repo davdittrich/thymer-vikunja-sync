@@ -146,8 +146,9 @@ export function fakeServer(o = {}) {
     }
     if ((m = /^\/tasks\/(\d+)\/relations$/.exec(path)) && method === "PUT") {
       const t = tasks.get(Number(m[1]));
-      if (!t) return json({ message: "no" }, 404);
-      (t.related_tasks[body.relation_kind] ??= []).push({ id: body.other_task_id, project_id: tasks.get(body.other_task_id)?.project_id });
+      // the other task must exist too (Vikunja task_relation.go: lockTasks)
+      if (!t || !tasks.get(body.other_task_id)) return json({ message: "no" }, 404);
+      (t.related_tasks[body.relation_kind] ??= []).push({ id: body.other_task_id, project_id: tasks.get(body.other_task_id).project_id });
       bump(t);
       return json({ ok: true }, 201);
     }

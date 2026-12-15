@@ -3909,7 +3909,19 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     }
     __name(labelId, "labelId");
     const setLabels2 = /* @__PURE__ */ __name((id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } }), "setLabels");
-    const addParent = /* @__PURE__ */ __name((id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true }), "addParent");
+    const addParent = /* @__PURE__ */ __name(async (id, parent) => {
+      try {
+        await request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true });
+      } catch (e) {
+        if (!isTyped(e) || /** @type {RemoteError} */
+        e.class !== "missing" || !await getRaw(id)) throw e;
+        throw { .../** @type {RemoteError} */
+        e, class: (
+          /** @type {const} */
+          "invalid"
+        ) };
+      }
+    }, "addParent");
     const outside = /* @__PURE__ */ __name((raw, projectId) => projectId !== void 0 && raw.project_id !== projectId, "outside");
     const landed = /* @__PURE__ */ __name((e, written) => Object.keys(written).length && isTyped(e) ? { .../** @type {RemoteError} */
     e, written } : e, "landed");

@@ -2997,6 +2997,37 @@ describe("engine", () => {
     deep(w.remote.calls.filter((x) => x === "update"), ["update"]);
   });
 
+  it("thymer-todo-d8r0: a new parent deleted mid-run is not read as this task gone; what landed reaches the base", async () => {
+    for (const step of /** @type {const} */ (["update", "create"])) {
+      const w = await world();
+      const v = exitWorld(w);
+      const p = w.store.seed(w.target, task({ title: "P" }));
+      const a = step === "update" ? w.store.seed(w.target, task({ title: "T", labels: ["a"] })) : "";
+      await v.go();
+      const parentId = /** @type {number} */ (w.store.line(p)?.meta?.vikunjaId);
+      // the other user deletes the parent between the run's listing and its relation write
+      const fetch = v.server.fetch;
+      v.server.fetch = (input, init) => {
+        if (init?.method === "PUT" && String(input).endsWith("/relations")) v.server.remove(parentId);
+        return fetch(input, init);
+      };
+      const make = () => createRemote({ baseUrl: "http://localhost:3456", token: "[REDACTED:API key param]", origin: "https://app.example", fetch: v.server.fetch, sleep: async () => {}, random: () => 1 });
+      v.deps = { ...v.deps, remote: make() };
+      let guid = a;
+      if (step === "update") {
+        w.store.edit(a, { title: "L", labels: ["b"] });
+        w.store.reparent(a, p);
+      } else guid = w.store.seed(w.target, task({ title: "L", labels: ["b"] }), { parentGuid: p });
+      await v.go();
+      const id = /** @type {number} */ (w.store.line(guid)?.meta?.vikunjaId);
+      assert.ok(id, `${step}: the line is linked`);
+      // a later edit on Vikunja's side alone syncs with no conflict
+      await v.user.update(id, { labels: ["c"] }, (await v.user.get(id)).task, undefined, 1);
+      const r = await v.go();
+      deep([r.conflicts, w.store.line(guid)?.task.labels], [[], ["c"]], step);
+    }
+  });
+
   it("thymer-todo-4ddv: each task the server rejects is warned of once per load, not only the first", async () => {
     const w = await world();
     const a = link(w, { title: "A" });
