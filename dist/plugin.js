@@ -932,7 +932,7 @@ var plugins = (() => {
       link(guid, id);
       await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
     }, "createTask");
-    const createLine = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
+    const createLine2 = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
       const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
       link(guid, id);
       if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
@@ -947,7 +947,7 @@ var plugins = (() => {
       await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
       return true;
     }, "markLine");
-    return { unparked, unpark, createTask, createLine, markLine };
+    return { unparked, unpark, createTask, createLine: createLine2, markLine };
   }
   __name(writers, "writers");
   function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete }) {
@@ -1187,7 +1187,7 @@ var plugins = (() => {
     return { steps, open };
   }
   __name(mergeSteps, "mergeSteps");
-  async function restoreSteps(c, { unpark, createTask, createLine, markLine }, { tombRows, parkedRemote, waiting }) {
+  async function restoreSteps(c, { unpark, createTask, createLine: createLine2, markLine }, { tombRows, parkedRemote, waiting }) {
     const { pair, deps, rep, j, guidToId, idToGuid, lpar } = c;
     const { store, remote, cache } = deps;
     const counts = rep.counts;
@@ -1299,7 +1299,7 @@ var plugins = (() => {
           const c2 = cur;
           body = /* @__PURE__ */ __name(async () => {
             const { pg, t } = nest(c2.task);
-            const guid = await createLine(c2.id, t, pg, e.recordGuid);
+            const guid = await createLine2(c2.id, t, pg, e.recordGuid);
             if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
             const free = !c2.reserved.length || await unpark(c2);
             if (await markLine(guid, c2.id, t, c2.task)) counts.restored++;
@@ -1411,7 +1411,7 @@ var plugins = (() => {
     for (const p of j.pairs) link(p.l.guid, p.r.id);
     const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
     const w = writers(c);
-    const { unparked, createTask, createLine, markLine } = w;
+    const { unparked, createTask, createLine: createLine2, markLine } = w;
     const newRemoteIds = new Set(newRemote.map((r) => r.id));
     const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
     let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
@@ -1460,7 +1460,7 @@ var plugins = (() => {
           const pp = rpar(r);
           const pg = pp === null ? null : idToGuid.get(pp) ?? null;
           const t = { ...r.task, parent: pg === null ? null : pp };
-          const guid = await createLine(r.id, t, pg, null);
+          const guid = await createLine2(r.id, t, pg, null);
           if (await markLine(guid, r.id, t, r.task)) counts.created++;
         }
       });
@@ -1800,7 +1800,7 @@ var plugins = (() => {
   }
   __name(decide, "decide");
 
-  // src/thymer.js
+  // src/thymer-line.js
   var META_KEY = PLUGIN_ID;
   var ROLE_KEY = `${META_KEY}.role`;
   var LEASE_KEY = `${META_KEY}.lease`;
@@ -1826,16 +1826,7 @@ var plugins = (() => {
     if (results.some((r) => r === null || r === false)) throw storeError(op, "the Thymer SDK refused a write");
   }
   __name(ok, "ok");
-  var guarded = /* @__PURE__ */ __name((op, fn) => async (...a) => {
-    try {
-      return await fn(...a);
-    } catch (e) {
-      throw typeof e === "object" && e !== null && /** @type {any} */
-      e.class === "store" ? e : storeError(op, e instanceof Error ? e.message : String(e));
-    }
-  }, "guarded");
   var cmp = /* @__PURE__ */ __name((a, b) => a < b ? -1 : a > b ? 1 : 0, "cmp");
-  var shown = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "shown");
   function json(v) {
     if (typeof v !== "string") return null;
     try {
@@ -1998,23 +1989,6 @@ var plugins = (() => {
     return lines.filter((l) => entryOf(l) && task(l));
   }
   __name(taskEntries, "taskEntries");
-  function knownOn(line) {
-    const k = json(line.props?.[KNOWN_KEY]);
-    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger), ...typeof k.at === "number" ? { at: k.at } : {} } } : {};
-  }
-  __name(knownOn, "knownOn");
-  function stampOf(line) {
-    const s = json(line.props?.[ATTACHMENT_KEY]);
-    return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
-  }
-  __name(stampOf, "stampOf");
-  async function fileOf(line) {
-    const blob = await line.getBlob().catch(() => null);
-    const s = stampOf(line);
-    const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
-    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null, ...s && id === null ? { was: s.id } : {} };
-  }
-  __name(fileOf, "fileOf");
   var tx = /* @__PURE__ */ __name((text) => ({ type: "text", text }), "tx");
   var isBlank = /* @__PURE__ */ __name((s) => s.type === "text" && !/\S/.test(s.text), "isBlank");
   var isBlankLine = /* @__PURE__ */ __name((l) => l.type === "text" && l.getTaskStatus() === null && /** @type {Seg[]} */
@@ -2081,6 +2055,75 @@ var plugins = (() => {
   var taskSegments = /* @__PURE__ */ __name((t, DT) => setLabels(setDates([tx(t.title)], t.start, t.due, DT), t.labels), "taskSegments");
   var noteSegments = /* @__PURE__ */ __name((text) => text === "" ? [] : [tx(text)], "noteSegments");
   var noteTexts = /* @__PURE__ */ __name((d) => d === "" ? [] : d.split("\n"), "noteTexts");
+  var asSegs = /* @__PURE__ */ __name((s) => (
+    /** @type {PluginLineItemSegment[]} */
+    /** @type {unknown} */
+    s
+  ), "asSegs");
+  var createLine = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "createLine");
+  async function undate(sdk, op, line, start) {
+    const { task } = readLine(sdk, line, []);
+    if (task.start !== null || task.due === null) return task.due === null;
+    if (task.due !== start) return false;
+    ok(op, [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: start }))]);
+    ok(op, [await line.setSegments(
+      /** @type {any} */
+      setDates(
+        /** @type {Seg[]} */
+        line.segments,
+        null,
+        null,
+        sdk.DateTime
+      )
+    )]);
+    return true;
+  }
+  __name(undate, "undate");
+  async function unlink(sdk, op, line) {
+    const stored = line.props?.[META_KEY];
+    const read = readLine(sdk, line, []).task;
+    const m = readMeta(stored);
+    const { start, priority } = (
+      /** @type {Task} */
+      untitled({ ...read, title: "x" }, m, stored)
+    );
+    if (m?.v === 1 && startOnly(m) && read.start === null && read.due === start) await undate(sdk, op, line, start);
+    const kept = { ...start === null ? {} : { start }, ...priority === void 0 ? {} : { priority } };
+    ok(op, [await line.setMetaProperty(META_KEY, Object.keys(kept).length ? JSON.stringify({ v: META_VERSION, ...kept }) : null)]);
+  }
+  __name(unlink, "unlink");
+  var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId && (s.claim.collectionGuid ?? (s.inPair ? pair.collectionGuid : void 0)) === pair.collectionGuid).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
+  var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...rebuild ? { rebuild } : {} }), "claimJson");
+  var taskRole = /* @__PURE__ */ __name((claim) => !claim || claim.role === "target", "taskRole");
+  var inScope = /* @__PURE__ */ __name((s) => s.inPair && taskRole(s.claim), "inScope");
+
+  // src/thymer.js
+  var guarded = /* @__PURE__ */ __name((op, fn) => async (...a) => {
+    try {
+      return await fn(...a);
+    } catch (e) {
+      throw typeof e === "object" && e !== null && /** @type {any} */
+      e.class === "store" ? e : storeError(op, e instanceof Error ? e.message : String(e));
+    }
+  }, "guarded");
+  var shown = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "shown");
+  function knownOn(line) {
+    const k = json(line.props?.[KNOWN_KEY]);
+    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger), ...typeof k.at === "number" ? { at: k.at } : {} } } : {};
+  }
+  __name(knownOn, "knownOn");
+  function stampOf(line) {
+    const s = json(line.props?.[ATTACHMENT_KEY]);
+    return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
+  }
+  __name(stampOf, "stampOf");
+  async function fileOf(line) {
+    const blob = await line.getBlob().catch(() => null);
+    const s = stampOf(line);
+    const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
+    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null, ...s && id === null ? { was: s.id } : {} };
+  }
+  __name(fileOf, "fileOf");
   var FIELD_KEYS = (
     /** @type {const} */
     ["status", "due", "start", "labels", "priority", "assignees"]
@@ -2252,7 +2295,6 @@ var plugins = (() => {
     }));
   }
   __name(scan, "scan");
-  var claims = /* @__PURE__ */ __name((all, pair, role) => all.filter((s) => s.claim?.role === role && s.claim.projectId === pair.projectId && (s.claim.collectionGuid ?? (s.inPair ? pair.collectionGuid : void 0)) === pair.collectionGuid).sort((a, b) => cmp(a.rec.guid, b.rec.guid)), "claims");
   var serverOn = /* @__PURE__ */ __name((claim) => {
     const url = json(claim?.line.props?.[SERVER_KEY]);
     return typeof url === "string" ? url : null;
@@ -2272,14 +2314,6 @@ var plugins = (() => {
       ...migrated === void 0 ? {} : { migrated }
     };
   }, "rolesOf");
-  var claimJson = /* @__PURE__ */ __name((role, pair, rebuild) => JSON.stringify({ role, projectId: pair.projectId, collectionGuid: pair.collectionGuid, ...rebuild ? { rebuild } : {} }), "claimJson");
-  var taskRole = /* @__PURE__ */ __name((claim) => !claim || claim.role === "target", "taskRole");
-  var inScope = /* @__PURE__ */ __name((s) => s.inPair && taskRole(s.claim), "inScope");
-  var asSegs = /* @__PURE__ */ __name((s) => (
-    /** @type {PluginLineItemSegment[]} */
-    /** @type {unknown} */
-    s
-  ), "asSegs");
   function createTaskStore(sdk) {
     const data = sdk.data;
     const collection = /* @__PURE__ */ __name((pair) => collectionOf(data, pair), "collection");
@@ -2292,7 +2326,6 @@ var plugins = (() => {
       }
       return all;
     }, "scanPair");
-    const createLine = /* @__PURE__ */ __name((rec, parent, after, type, segs, props) => rec.createLineItem(parent, after, type, asSegs(segs), props), "createLine");
     const titleOf = /* @__PURE__ */ __name((line) => untitled(readLine(sdk, line, []).task, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY])?.title ?? null, "titleOf");
     function newRecord(op, col, name) {
       const guid = col.createRecord(name);
@@ -2442,37 +2475,6 @@ var plugins = (() => {
       for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
     }
     __name(mirrorNow, "mirrorNow");
-    async function undate(op, line, start) {
-      const { task } = readLine(sdk, line, []);
-      if (task.start !== null || task.due === null) return task.due === null;
-      if (task.due !== start) return false;
-      ok(op, [await line.setMetaProperty(META_KEY, JSON.stringify({ ...json(line.props?.[META_KEY]), moving: start }))]);
-      ok(op, [await line.setSegments(
-        /** @type {any} */
-        setDates(
-          /** @type {Seg[]} */
-          line.segments,
-          null,
-          null,
-          sdk.DateTime
-        )
-      )]);
-      return true;
-    }
-    __name(undate, "undate");
-    async function unlink(op, line) {
-      const stored = line.props?.[META_KEY];
-      const read = readLine(sdk, line, []).task;
-      const m = readMeta(stored);
-      const { start, priority } = (
-        /** @type {Task} */
-        untitled({ ...read, title: "x" }, m, stored)
-      );
-      if (m?.v === 1 && startOnly(m) && read.start === null && read.due === start) await undate(op, line, start);
-      const kept = { ...start === null ? {} : { start }, ...priority === void 0 ? {} : { priority } };
-      ok(op, [await line.setMetaProperty(META_KEY, Object.keys(kept).length ? JSON.stringify({ v: META_VERSION, ...kept }) : null)]);
-    }
-    __name(unlink, "unlink");
     const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
       const m = readMeta(l.props?.[META_KEY]);
       if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
@@ -2823,13 +2825,14 @@ var plugins = (() => {
             const shown2 = untitled(readLine(sdk, line, []).task, old)?.start;
             if (old.moving === void 0 && shown2 !== meta.base.start && startOnly(meta)) meta = { ...meta, v: 1 };
             else await undate(
+              sdk,
               "setMeta",
               line,
               /** @type {string | null} */
               meta.base.start
             );
           }
-          if (!meta) return unlink("setMeta", line);
+          if (!meta) return unlink(sdk, "setMeta", line);
           const read = readLine(sdk, line, []).task;
           const before = untitled({ ...read, title: "x" }, old, line.props?.[META_KEY]);
           const aside = {
@@ -2855,7 +2858,7 @@ var plugins = (() => {
             /** @type {any} */
             next
           )]);
-          if (kind !== null) await unlink("park", line);
+          if (kind !== null) await unlink(sdk, "park", line);
           return "done";
         },
         /** @param {Pair} pair a line moved out of the pair's collection or into a log record is not deleted (bj6.241)
@@ -2975,7 +2978,7 @@ ${logRole(kind)}`;
           for (const s of all.filter(inScope)) {
             for (const l of s.lines) {
               for (const key of [ATTACHMENT_KEY, KNOWN_KEY]) if (l.props?.[key] !== void 0) ok("forgetLinks", [await l.setMetaProperty(key, null)]);
-              if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) await unlink("forgetLinks", l);
+              if (l.props?.[META_KEY] !== void 0 && !restoresOf(l.props[META_KEY]).restores) await unlink(sdk, "forgetLinks", l);
             }
           }
           for (const s of claims(all, pair, "tombstones")) {
@@ -3115,6 +3118,7 @@ ${logRole(kind)}`;
             await hold();
             const stored = json(l.props?.[META_KEY]);
             if (await undate(
+              sdk,
               "migrate",
               l,
               /** @type {Meta} */
