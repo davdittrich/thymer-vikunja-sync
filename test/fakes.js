@@ -161,11 +161,17 @@ export function fakeStore() {
     target: roleRecords(pair, "target").map((r) => r.guid),
     conflicts: roleRecords(pair, "conflicts").map((r) => r.guid),
     tombstones: roleRecords(pair, "tombstones").map((r) => r.guid),
-    rebuild: roleRecords(pair, "target")[0]?.rebuild === true,
+    rebuild: roleRecords(pair, "target").length > 0 && roleRecords(pair, "target").every((r) => r.rebuild === true),
     server: roleRecords(pair, "target")[0]?.server ?? null,
   });
   /** The line as the adapter reads it: a field the line has no value for comes from its link. @param {Line} l */
   const seen = (l) => normalize({ ...l.task, parent: null, priority: l.task.priority ?? l.meta?.base?.priority, assignees: l.meta?.base?.assignees });
+  /** As the adapter's unlink: a priority the line states only through its link stays on it. @param {Line} l */
+  const unlink = (l) => {
+    const { priority } = seen(l);
+    if (priority !== undefined) l.task.priority = priority;
+    l.meta = null;
+  };
   /** @param {Line} l @param {Pair} pair */
   const inScope = (l, pair) => {
     const r = records.get(l.recordGuid);
@@ -299,7 +305,8 @@ export function fakeStore() {
       const mode = await hooks.enter("setMeta", true);
       const l = lines.get(guid);
       if (!l) throw storeError("setMeta", `no line ${guid}`);
-      l.meta = /** @type {Meta | null} */ (clone(meta));
+      if (meta) l.meta = /** @type {Meta} */ (clone(meta));
+      else unlink(l);
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
     },
@@ -311,7 +318,7 @@ export function fakeStore() {
       if (kind === null) l.reserved = [];
       else {
         if (!l.reserved.includes(kind)) l.reserved.push(kind);
-        l.meta = null;
+        unlink(l);
       }
       hooks.wrote();
       if (mode === "lost") throw hooks.lostError();
@@ -381,7 +388,7 @@ export function fakeStore() {
         for (const f of l.files ?? []) f.id = null;
         if (l.meta === null || "restores" in l.meta) continue; // a restore mark stays (bj6.250)
         hooks.hit("forgetLine", true); // a fault here stops the call midway, as thymer.js can stop between two lines
-        l.meta = null;
+        unlink(l);
       }
       const tombs = records.get(roles(pair).tombstones[0] ?? "");
       for (const e of tombs?.entries ?? []) if (e.kind === "tombstone") e.entry.vikunjaId = 0;
@@ -646,7 +653,8 @@ export function fakeRemote(opts = {}) {
         cursor = { u: last.updated, id: last.id };
       }
       const got = [...seen.values()];
-      return { tasks: got.map(view), maxUpdated: got.length ? iso(Math.max(...got.map((r) => r.updated))) : null, onePage: pages === 1, needsFull };
+      // one full page is one page: the adapter reads the page count, the fake asks once more
+      return { tasks: got.map(view), maxUpdated: got.length ? iso(Math.max(...got.map((r) => r.updated))) : null, onePage: got.length <= pageSize, needsFull };
     },
     async get(id) {
       await hooks.enter("get", false);
@@ -686,6 +694,7 @@ export function fakeRemote(opts = {}) {
       if (Object.keys(changed).length === 0 ? r.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(view(r).task, expect), expect, true)) return "stale";
       // as the adapter: a rich description is not rewritten unless forced; every other field is (thymer-todo-7gj)
       const refused = !!r.rich && !force && changed.description !== undefined && changed.description !== r.task.description;
+      const before = JSON.stringify([r.task, r.markerGuid]);
       for (const f of ["title", "done", "due", "start", "description", "priority"]) {
         if (!(f in changed) || (f === "description" && refused)) continue;
         /** @type {any} */ (r.task)[f] = /** @type {any} */ (changed)[f];
@@ -693,7 +702,7 @@ export function fakeRemote(opts = {}) {
         if (f === "start") r.rawStart = raw(r.task.start);
       }
       if (markerGuid !== undefined) r.markerGuid = markerGuid;
-      bump(r);
+      if (JSON.stringify([r.task, r.markerGuid]) !== before) bump(r); // the adapter sends no request for no change
       hooks.wrote();
       if (changed.labels !== undefined) {
         await hooks.enter("label", false);

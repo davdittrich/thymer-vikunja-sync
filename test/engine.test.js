@@ -3339,6 +3339,23 @@ describe("engine", () => {
   });
 });
 
+describe("thymer-todo-jb2: the fakes answer as the adapters do", () => {
+  it("rebuild needs every target record to carry it, as rolesOf in thymer.js", async () => {
+    const w = await world();
+    await w.store.ensureRecords({ ...w.pair, id: "p2", collectionGuid: "C2" }, { activate: true });
+    eq((await w.store.roles({ ...w.pair, collectionGuid: "C2" })).rebuild, true);
+    w.store.addRecord("C2", "target");
+    eq((await w.store.roles({ ...w.pair, collectionGuid: "C2" })).rebuild, false);
+  });
+
+  it("an incremental listing of exactly one full page is one page", async () => {
+    const remote = fakeRemote({ pageSize: 2 });
+    remote.seed(1, task());
+    remote.seed(1, task());
+    eq((await remote.list(1, { since: "2020-01-01T00:00:00Z" })).onePage, true);
+  });
+});
+
 storeContract("fakeStore", async (opts = {}) => {
   const store = fakeStore();
   /** @type {Pair} */

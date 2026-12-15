@@ -81,6 +81,13 @@ export function storeContract(label, make) {
       assert.equal(l?.meta, null);
     });
 
+    it("thymer-todo-jb2: park keeps a priority the line has only through its link", async () => {
+      const { store, pair } = await make();
+      const guid = await store.create(pair, task(), { v: 1, vikunjaId: 1, base: task({ priority: 3 }) }, null);
+      await store.park(guid, "deleted", pair);
+      assert.equal((await store.list(pair)).find((x) => x.guid === guid)?.task.priority, 3);
+    });
+
     it("remove moves child lines up and deletes the line", async () => {
       const { store, pair } = await make();
       const t = task();
@@ -290,6 +297,14 @@ export function remoteContract(label, make) {
       assert.equal(got.markerGuid, "G2");
       assert.equal(await remote.update(id, {}, got.task, null), "done");
       assert.equal((await remote.get(id)).markerGuid, null);
+    });
+
+    it("thymer-todo-jb2: an update that changes nothing leaves updated as it was", async () => {
+      const { remote, projectId } = await make();
+      const id = await remote.create(projectId, task({ title: "A" }), "G2");
+      const before = await remote.get(id);
+      assert.equal(await remote.update(id, { title: "A" }, before.task, "G2"), "done");
+      assert.equal((await remote.get(id)).updated, before.updated);
     });
 
     it("park removes the marker, null un-parks", async () => {
