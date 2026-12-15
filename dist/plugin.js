@@ -3275,6 +3275,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     const owner = [];
     const blocks = [];
     const open = [];
+    const opened = /* @__PURE__ */ new Map();
     let blk = -1;
     let inText = false;
     let cur = "";
@@ -3332,15 +3333,26 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       if (tag === "pre") lead = pre = !close;
       inText = false;
       if (close) {
+        if (!opened.get(tag)) continue;
         const i = open.lastIndexOf(tag);
-        if (i < 0) continue;
+        for (let k = i; k < open.length; k++) opened.set(
+          /** @type {string} */
+          open[k],
+          /** @type {number} */
+          opened.get(
+            /** @type {string} */
+            open[k]
+          ) - 1
+        );
         open.length = i;
         if (!open.length) blocks[blk].end = at + tok.length;
         continue;
       }
       if (!open.length) begin(at);
-      if (!VOID.test(tag) && !tok.endsWith("/>")) open.push(tag);
-      else if (!open.length) blocks[blk].end = at + tok.length;
+      if (!VOID.test(tag) && !tok.endsWith("/>")) {
+        open.push(tag);
+        opened.set(tag, (opened.get(tag) ?? 0) + 1);
+      } else if (!open.length) blocks[blk].end = at + tok.length;
     }
     flush();
     return { lines, owner, blocks };

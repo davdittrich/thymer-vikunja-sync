@@ -135,6 +135,7 @@ function scan(html) {
   /** @type {number[]} */ const owner = [];
   /** @type {Array<{ start: number, end: number }>} */ const blocks = [];
   /** @type {string[]} */ const open = []; // the elements open at this point, outermost first
+  /** @type {Map<string, number>} */ const opened = new Map(); // `open` by name: a stray close searches nothing (thymer-todo-e7j6)
   let blk = -1;
   let inText = false; // a text block at depth 0 runs on
   let cur = "";
@@ -196,14 +197,18 @@ function scan(html) {
     // The block edges come after the flushes: a line a tag ends belongs to the block before it.
     inText = false;
     if (close) {
+      if (!opened.get(tag)) continue; // a stray closing tag: glue between blocks
       const i = open.lastIndexOf(tag);
-      if (i < 0) continue; // a stray closing tag: glue between blocks
+      for (let k = i; k < open.length; k++) opened.set(/** @type {string} */ (open[k]), /** @type {number} */ (opened.get(/** @type {string} */ (open[k]))) - 1);
       open.length = i;
       if (!open.length) /** @type {{ end: number }} */ (blocks[blk]).end = at + tok.length;
       continue;
     }
     if (!open.length) begin(at);
-    if (!VOID.test(tag) && !tok.endsWith("/>")) open.push(tag);
+    if (!VOID.test(tag) && !tok.endsWith("/>")) {
+      open.push(tag);
+      opened.set(tag, (opened.get(tag) ?? 0) + 1);
+    }
     else if (!open.length) /** @type {{ end: number }} */ (blocks[blk]).end = at + tok.length;
   }
   flush();

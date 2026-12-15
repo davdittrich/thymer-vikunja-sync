@@ -910,6 +910,21 @@ describe("Vikunja adapter: conversions", () => {
     eq(htmlToText("plain text\nsecond"), "plain text\nsecond");
   });
 
+  it("thymer-todo-e7j6: a stray closing tag over many open ones searches nothing; the text is as before", () => {
+    const html = `<p>a${"<b>".repeat(1000)}${"</i>".repeat(1000)}b</p><p>c</p><p><i>d</i>e</p>`;
+    const search = Array.prototype.lastIndexOf;
+    let calls = 0;
+    Array.prototype.lastIndexOf = function (/** @type {any} */ x, /** @type {any} */ from) { calls++; return arguments.length > 1 ? search.call(this, x, from) : search.call(this, x); };
+    let text;
+    try {
+      text = htmlToText(html);
+    } finally {
+      Array.prototype.lastIndexOf = search;
+    }
+    eq(text, "ab\nc\nde");
+    eq(calls, 4, "one search per matched close (three </p>, one </i>), none per stray </i>");
+  });
+
   it("text to html escapes and keeps blank lines", () => {
     eq(textToHtml(""), "");
     eq(textToHtml("a & b <c>\n\nd"), "<p>a &amp; b &lt;c&gt;</p><p></p><p>d</p>");
