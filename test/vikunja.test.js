@@ -751,6 +751,23 @@ describe("Vikunja adapter: attachments", () => {
     }
   });
 
+  it("thymer-todo-nzuy: a download joins its chunks into one buffer, with no Blob copy between", async () => {
+    const chunks = ["ab", "cd", "e"].map((t) => new TextEncoder().encode(t));
+    const s = fakeServer({ onRequest: (e) => (e.method === "GET" && /\/attachments\/\d+$/.test(e.path) ? new Response(new ReadableStream({ pull(c) { const n = chunks.shift(); if (n) c.enqueue(n); else c.close(); } })) : undefined) });
+    const id = s.seed(1, {});
+    const { remote } = make(s);
+    const Blob0 = globalThis.Blob;
+    let made = 0;
+    globalThis.Blob = class extends Blob0 { constructor(/** @type {any[]} */ ...a) { super(...a); made++; } };
+    let bytes;
+    try {
+      bytes = await remote.download(id, 1);
+    } finally {
+      globalThis.Blob = Blob0;
+    }
+    deep([new TextDecoder().decode(/** @type {ArrayBuffer} */ (bytes)), made], ["abcde", 0]);
+  });
+
   it("the token help names the attachment rights", async () => {
     const s = fakeServer({ onRequest: statusOn("/projects", 401) });
     assert.match((await make(s).remote.check()).fix ?? "", /tasks_attachments: read one, create, delete/);

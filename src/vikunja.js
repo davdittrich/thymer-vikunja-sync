@@ -332,7 +332,16 @@ async function capped(res) {
       parts.push(r.value);
     }
   }
-  if (size <= MAX_FILE_BYTES) return new Blob(/** @type {BlobPart[]} */ (parts)).arrayBuffer();
+  if (size <= MAX_FILE_BYTES) {
+    // one copy into one buffer: the chunks and the result are all that coexist (thymer-todo-nzuy)
+    const out = new Uint8Array(size);
+    let at = 0;
+    for (const p of parts) {
+      out.set(p, at);
+      at += p.byteLength;
+    }
+    return out.buffer;
+  }
   await reader.cancel();
   return null;
 }
