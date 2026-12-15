@@ -16,7 +16,7 @@ import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
  * @typedef {import("./src/engine.js").Cache} Cache
  * @typedef {import("./src/engine.js").Report} Report
  * @typedef {import("./src/engine.js").PlannedWrite} PlannedWrite
- * @typedef {import("./src/engine.js").TaskStore} TaskStore
+ * @typedef {import("./src/thymer.js").ThymerStore} ThymerStore
  * @typedef {import("./src/vikunja.js").VikunjaRemote} VikunjaRemote
  * @typedef {import("./src/schedule.js").RunKind} RunKind
  * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
@@ -164,7 +164,7 @@ function h(tag, props = {}, ...kids) {
 export class Plugin extends AppPlugin {
   /** @type {Config} */ cfg = readConfig(null);
   instance = "";
-  store = /** @type {TaskStore} */ (/** @type {unknown} */ (null));
+  store = /** @type {ThymerStore} */ (/** @type {unknown} */ (null));
   /** @type {Map<string, PairState>} */ pairs = new Map();
   /** @type {Map<string, Cache>} */ caches = new Map();
   /** Runs of all pairs go one after another. @type {Promise<unknown>} */ chain = Promise.resolve();
@@ -619,7 +619,8 @@ export class Plugin extends AppPlugin {
       const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
       const deleted = byAge((await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true)).reverse(); // newest first
       const history = byAge(await this.store.readLog(pair, "history")).reverse(); // newest first
-      const titles = new Map(conflicts.length || history.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+      // the rows' own lines, not every line of the pair (thymer-todo-qotu)
+      const titles = await this.store.titles([...conflicts, ...history].map((r) => r.entry.guid));
       /** @param {import("./src/engine.js").LogRow} r Both values of one field of one task. */
       const both = (r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`;
       const pick = (/** @type {string} */ label, /** @type {"conflict" | "tombstone"} */ kind, /** @type {string} */ id, /** @type {"local" | "remote" | undefined} */ side) =>

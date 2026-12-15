@@ -22,6 +22,8 @@ import { DATE_ONLY, FORGETTING, FORGOTTEN, HASHTAG, META_VERSION, PLUGIN_ID, RES
  * @typedef {import("./engine.js").LocalTask} LocalTask
  * @typedef {import("./engine.js").ReservedKind} ReservedKind
  * @typedef {import("./engine.js").TaskStore} TaskStore
+ * @typedef {TaskStore & { titles(guids: string[]): Promise<Map<string, string>> }} ThymerStore The port plus the line
+ *   titles the settings panel shows (thymer-todo-qotu).
  * @typedef {import("./engine.js").StoreError} StoreError
  * @typedef {import("./engine.js").LogKind} LogKind
  * @typedef {import("./engine.js").Roles} Roles
@@ -633,7 +635,7 @@ const asSegs = (s) => /** @type {PluginLineItemSegment[]} */ (/** @type {unknown
 
 // ---------------------------------------------------------------- the store
 
-/** @param {Sdk} sdk @returns {TaskStore} */
+/** @param {Sdk} sdk @returns {ThymerStore} */
 export function createTaskStore(sdk) {
   const data = sdk.data;
   const collection = (/** @type {Pair} */ pair) => collectionOf(data, pair);
@@ -1026,7 +1028,7 @@ export function createTaskStore(sdk) {
     return out;
   }
 
-  const store = /** @satisfies {TaskStore} */ ({
+  const store = /** @satisfies {ThymerStore} */ ({
     async list(pair) {
       return linesOf(await rescanPair(pair));
     },
@@ -1602,7 +1604,18 @@ export function createTaskStore(sdk) {
       if (!target?.claim) throw storeError("clearRebuild", "target record missing");
       if (target.claim.rebuild) ok("clearRebuild", [await target.claim.line.setMetaProperty(ROLE_KEY, claimJson("target", pair, false))]);
     },
+
+    /** The title of each named line, one line read each, as `list` reads it; a line not found is left out. */
+    async titles(guids) {
+      /** @type {Map<string, string>} */ const out = new Map();
+      for (const guid of new Set(guids)) {
+        const line = await data.getLineItem(guid);
+        const title = line ? titleOf(line) : null;
+        if (title !== null) out.set(guid, title);
+      }
+      return out;
+    },
   });
 
-  return /** @type {TaskStore} */ (Object.fromEntries(Object.entries(store).map(([op, fn]) => [op, guarded(op, /** @type {any} */ (fn))])));
+  return /** @type {ThymerStore} */ (Object.fromEntries(Object.entries(store).map(([op, fn]) => [op, guarded(op, /** @type {any} */ (fn))])));
 }

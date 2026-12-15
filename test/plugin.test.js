@@ -264,6 +264,22 @@ describe("the Settings panel lists conflicts and deleted tasks (thymer-todo-ywe)
     assert.equal(nodes(root).filter((n) => n.tag === "button").length, before);
   });
 
+  test("thymer-todo-qotu: the panel reads the titles of its rows' lines, not every line of the pair", async () => {
+    const pr = pair("a");
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    const guid = await st.create(pr, task({ title: "Buy milk" }), null, null);
+    await st.log(pr, "conflict", { guid, vikunjaId: 1, field: "due", local: "2026-03-01", remote: "2026-03-02" });
+    let lists = 0;
+    const p = make([pr]);
+    p.store = Object.assign(Object.create(st), { list: (/** @type {Pair} */ x) => (lists++, st.list(x)) });
+    p.data = { getAllCollections: async () => COLS };
+    const root = settingsRoot();
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
+    assert.match(nodes(root).map((n) => n.textContent ?? "").join("\n"), /Buy milk, due/);
+    assert.equal(lists, 0);
+  });
+
   test("Keep Thymer picks the local side", async () => {
     const r = await render();
     r.button("Keep Thymer").onclick();

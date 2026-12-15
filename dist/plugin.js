@@ -2633,7 +2633,7 @@ var plugins = (() => {
     }
     __name(linesOf, "linesOf");
     const store = (
-      /** @satisfies {TaskStore} */
+      /** @satisfies {ThymerStore} */
       {
         async list(pair) {
           return linesOf(await rescanPair(pair));
@@ -3182,11 +3182,21 @@ ${logRole(kind)}`;
           const target = await claimed(pair, "target");
           if (!target?.claim) throw storeError("clearRebuild", "target record missing");
           if (target.claim.rebuild) ok("clearRebuild", [await target.claim.line.setMetaProperty(ROLE_KEY, claimJson("target", pair, false))]);
+        },
+        /** The title of each named line, one line read each, as `list` reads it; a line not found is left out. */
+        async titles(guids) {
+          const out = /* @__PURE__ */ new Map();
+          for (const guid of new Set(guids)) {
+            const line = await data.getLineItem(guid);
+            const title = line ? titleOf(line) : null;
+            if (title !== null) out.set(guid, title);
+          }
+          return out;
         }
       }
     );
     return (
-      /** @type {TaskStore} */
+      /** @type {ThymerStore} */
       Object.fromEntries(Object.entries(store).map(([op, fn]) => [op, guarded(
         op,
         /** @type {any} */
@@ -3982,7 +3992,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     cfg = readConfig(null);
     instance = "";
     store = (
-      /** @type {TaskStore} */
+      /** @type {ThymerStore} */
       /** @type {unknown} */
       null
     );
@@ -4446,7 +4456,7 @@ ${planLines(plan)}`, "Confirm")) return;
         const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
         const deleted = byAge((await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true)).reverse();
         const history = byAge(await this.store.readLog(pair, "history")).reverse();
-        const titles = new Map(conflicts.length || history.length ? (await this.store.list(pair)).map((l) => [l.guid, l.task.title]) : []);
+        const titles = await this.store.titles([...conflicts, ...history].map((r) => r.entry.guid));
         const both = /* @__PURE__ */ __name((r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`, "both");
         const pick = /* @__PURE__ */ __name((label, kind, id, side) => once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
           try {

@@ -820,6 +820,16 @@ describe("Thymer adapter: update", () => {
     assert.equal(a.w.t.values(a.w.target).vs_line, next);
   });
 
+  it("thymer-todo-qotu: titles reads each named line alone, as list titles it; a missing line is left out", async () => {
+    const w = await world();
+    const a = w.t.addLine(w.target, { segments: [tx("Buy milk")] });
+    const b = w.t.addLine(w.target, { segments: [tx("Call")] });
+    const listed = new Map((await w.store.list(w.pair)).map((l) => [l.guid, l.task.title]));
+    w.t.reads.getLineItems = 0;
+    const got = await w.store.titles([a, b, a, "gone"]);
+    assert.deepEqual([[...got], w.t.reads.getLineItems], [[[a, listed.get(a)], [b, listed.get(b)]], 0]);
+  });
+
   it("thymer-todo-hnnv: list parses each linked main task's meta once", async () => {
     const w = await world();
     for (let i = 0; i < 100; i++) {
@@ -2119,7 +2129,8 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
   });
 
   it("thymer-todo-df7: the engine watches every store method that lists or locates lines", () => {
-    const others = ["create", "update", "setMeta", "park", "remove", "lease", "setLease", "log", "readLog", "dropLog", "pick", "roles", "ensureRecords", "migrate", "clearRebuild", "server", "setServer", "forgetLinks", "readFile", "addFile", "stampFile", "removeFile", "setKnown"];
+    const others = ["create", "update", "setMeta", "park", "remove", "lease", "setLease", "log", "readLog", "dropLog", "pick", "roles", "ensureRecords", "migrate", "clearRebuild", "server", "setServer", "forgetLinks", "readFile", "addFile", "stampFile", "removeFile", "setKnown",
+      "titles"]; // the settings panel's, never the engine's (thymer-todo-qotu)
     assert.deepEqual(Object.keys(legacy().store).sort(), [...Object.keys(SHOWS_LINES), ...others].sort());
   });
 

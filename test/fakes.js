@@ -212,10 +212,18 @@ export function fakeStore() {
           ...(l.known ? { known: /** @type {{ vid: number, ids: number[] }} */ (clone(l.known)) } : {}),
         }));
 
-  const api = /** @satisfies {TaskStore} */ ({
+  const api = /** @satisfies {import("../src/thymer.js").ThymerStore} */ ({
     async list(pair) {
       await hooks.enter("list", false);
       return listed(pair);
+    },
+    /** @param {string[]} guids */
+    async titles(guids) {
+      await hooks.enter("titles", false);
+      return new Map(guids.flatMap((g) => {
+        const l = lines.get(g);
+        return l?.isTask ? [[g, seen(l).title]] : [];
+      }));
     },
     async files(pair, taskGuid) {
       await hooks.enter("files", false);
