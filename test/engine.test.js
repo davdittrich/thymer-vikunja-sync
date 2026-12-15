@@ -2347,24 +2347,26 @@ describe("engine", () => {
   });
 
   it("thymer-todo-cn8: a refused write is not tried again until its task changes", async () => {
-    for (const op of ["update", "marker", "remove", "park"]) {
+    for (const op of ["update", "marker", "remove", "park", "create"]) {
       const w = await world({ pair: { deleteMode: op === "remove" ? "delete" : "flag" } });
       const a = link(w, { title: "A" });
       await run(w); // this load links the line: a deleted one goes at once (thymer-todo-9xv)
       if (op === "update") w.store.edit(a.guid, { title: "A2" });
       if (op === "marker") /** @type {any} */ (w.remote.row(a.id)).markerGuid = null;
-      if (op !== "update" && op !== "marker") w.store.deleteLine(a.guid);
+      if (op === "remove" || op === "park") w.store.deleteLine(a.guid);
+      const c = op === "create" ? w.store.seed(w.target, task({ title: "C" })) : ""; // thymer-todo-djr
       w.remote.fault({ op: "write", error: "forbidden" });
       eq((await run(w)).counts.skipped, 1, op);
       w.box.t += ORPHAN_GRACE_MS; // a refused delete forgets the link: past the wait for a line this load never linked
       reset(w);
       const r = await run(w);
-      deep([r.counts.skipped, w.remote.writes, w.store.writes, w.remote.calls.filter((c) => /update|park|remove/.test(c))], [1, 0, 0, []], `${op}: no write planned`);
-      w.remote.edit(a.id, { due: "2030-01-01" });
+      deep([r.counts.skipped, w.remote.writes, w.store.writes, w.remote.calls.filter((c) => /update|park|remove|create/.test(c))], [1, 0, 0, []], `${op}: no write planned`);
+      if (op === "create") w.store.edit(c, { title: "C2" });
+      else w.remote.edit(a.id, { due: "2030-01-01" });
       w.box.t += ORPHAN_GRACE_MS;
       reset(w);
       await run(w);
-      assert.ok(w.remote.calls.some((c) => /update|park|remove/.test(c)), `${op}: a changed task is tried again`);
+      assert.ok(w.remote.calls.some((c) => /update|park|remove|create/.test(c)), `${op}: a changed task is tried again`);
     }
   });
 

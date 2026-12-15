@@ -1197,7 +1197,13 @@ var plugins = (() => {
     const createTask = /* @__PURE__ */ __name(async (guid, t) => {
       const { assignees, ...rest } = t;
       const sent = { ...rest, priority: rest.priority ?? 0 };
-      const id = await remote.create(pair.projectId, sent, guid);
+      let id;
+      try {
+        id = await remote.create(pair.projectId, sent, guid);
+      } catch (e) {
+        if (isTyped(e) && e.class === "forbidden") cache.forbidden.set(guid, JSON.stringify(t));
+        throw e;
+      }
       link(guid, id);
       await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
     }, "createTask");
@@ -1228,14 +1234,19 @@ var plugins = (() => {
       return d;
     }, "lineDepth");
     for (const { l, copy } of newLocal) {
+      const pg = lpar(l);
+      const sent = /* @__PURE__ */ __name(() => ({ ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null }), "sent");
+      if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) {
+        counts.skipped++;
+        continue;
+      }
       steps.push({
         stage: 10,
         depth: lineDepth(l.guid),
         writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
         async run() {
           if (waiting.has(l.guid)) return;
-          const pg = lpar(l);
-          await createTask(l.guid, { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null });
+          await createTask(l.guid, sent());
           counts.created++;
           if (copy) counts.repaired++;
         }

@@ -34,9 +34,10 @@
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
  *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
  *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number>, digests: Map<string, string>,
- *   forbidden: Map<number, string> }} Cache
+ *   forbidden: Map<number | string, string> }} Cache
  *   `forbidden` (task ID to its `updated`): the tasks whose write a project shared read-only refused in this load; no
- *   write to one is planned again until it changes (thymer-todo-cn8).
+ *   write to one is planned again until it changes (thymer-todo-cn8). A refused create keys its line's GUID to the
+ *   task it sent (thymer-todo-djr).
  *   `digests` ("t:line:blob", "v:vid:id"): the content digests of files and attachments read this load; both keys name
  *   content that does not change, so a dry run's reads serve its apply (thymer-todo-4is).
  *   `missing`: when this load first found a linked line gone while a migration settles (thymer-todo-d9e).
@@ -1462,7 +1463,13 @@ async function run(pair, deps, opts, rep) {
     // The priority always goes: Vikunja gives a task made without one its 0, and a base that does not state it reads a
     // later edit against that 0 as a conflict (thymer-todo-hnh).
     const sent = { ...rest, priority: rest.priority ?? 0 };
-    const id = await remote.create(pair.projectId, sent, guid);
+    let id;
+    try {
+      id = await remote.create(pair.projectId, sent, guid);
+    } catch (e) {
+      if (isTyped(e) && e.class === "forbidden") cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes (thymer-todo-djr)
+      throw e;
+    }
     link(guid, id);
     // The base states the empty assignees: Vikunja answers null for them, read as "" (thymer-todo-m8c).
     await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
@@ -1503,14 +1510,19 @@ async function run(pair, deps, opts, rep) {
     return d;
   };
   for (const { l, copy } of newLocal) {
+    const pg = lpar(l);
+    const sent = () => ({ ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
+    if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) { // refused in this load, unchanged since (thymer-todo-djr)
+      counts.skipped++;
+      continue;
+    }
     steps.push({
       stage: 10,
       depth: lineDepth(l.guid),
       writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
       async run() {
         if (waiting.has(l.guid)) return; // its restore is not finished: the line keeps its mark for the next run
-        const pg = lpar(l);
-        await createTask(l.guid, { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
+        await createTask(l.guid, sent());
         counts.created++;
         if (copy) counts.repaired++;
       },
