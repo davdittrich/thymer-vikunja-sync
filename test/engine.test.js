@@ -386,6 +386,49 @@ async function unparkStep(out, prefer, exit, k, reedit) {
 }
 
 /**
+ * A new line's create (its task, labels and parent) under `prefer` ends early at `exit` (write request `k`); `reedit`
+ * changes the title between runs, then a new load runs without faults. At the end one task holds the line's values and
+ * the user's last title on both sides, with no conflict: the base held what the create landed (thymer-todo-chus).
+ * @param {{ fired: boolean }} out @param {Pair["prefer"]} prefer @param {Exit} exit @param {number} k
+ * @param {"none" | "thymer" | "vikunja"} reedit
+ */
+async function createStep(out, prefer, exit, k, reedit) {
+  const at = `create under prefer ${prefer}, ${exit} at write ${k}, re-edit ${reedit}`;
+  const w = await world({ pair: { prefer } });
+  const v = exitWorld(w);
+  const p = w.store.seed(w.target, task({ title: "P" }));
+  await v.go();
+  const a = w.store.seed(w.target, task({ title: "T", labels: ["a"] }), { parentGuid: p });
+  v.arm(k, exit);
+  await v.go();
+  out.fired = v.hit;
+  v.disarm();
+  const made = async () => (await v.user.list(1)).tasks.filter((t) => t.markerGuid === a);
+  const [t] = await made();
+  // A halt after the task landed writes no base (design: Early exits): an edit before the next run reads as a conflict.
+  const nobase = (exit === "lease" || exit === "cancel") && out.fired && t !== undefined && w.store.line(a)?.meta?.vikunjaId !== t.id;
+  let [mine, theirs] = ["T", "T"];
+  if (reedit === "thymer") {
+    w.store.edit(a, { title: "L2" });
+    mine = "L2";
+  } else if (reedit === "vikunja" && t) {
+    await v.user.update(t.id, { title: "V2" }, t.task, undefined, 1);
+    theirs = "V2";
+  }
+  v.deps.cache = newCache(); // a new load: what this one skipped is tried again
+  w.box.t += ORPHAN_GRACE_MS;
+  await v.go();
+  await v.go();
+  const ts = await made();
+  const conflicts = w.store.entries(w.pair, "conflict").map((e) => e.entry.field);
+  const both = nobase && mine !== theirs;
+  const titles = !both ? (mine === "T" ? [theirs, theirs] : [mine, mine]) : prefer === "none" ? [mine, theirs] : prefer === "thymer" ? [mine, mine] : [theirs, theirs];
+  deep([ts.length, lt(w, a).title, ts[0]?.task.title, ts[0]?.task.labels, ts[0]?.task.parent, w.store.line(a)?.meta?.vikunjaId, conflicts],
+    [1, ...titles, ["a"], w.store.line(p)?.meta?.vikunjaId, ts[0]?.id, both && prefer === "none" ? ["title"] : []], at);
+  if (both && prefer !== "none") assert.ok(w.store.entries(w.pair, "history").some((e) => [e.entry.local, e.entry.remote].includes(prefer === "thymer" ? theirs : mine)), `${at}: the overwritten title is in the history`);
+}
+
+/**
  * A loss and its restore: `side` deletes the task (Thymer its line, Vikunja its task) under `mode`; `half`: the park
  * ended after its label landed (400 at its description write). The user ticks the tombstone, the restore ends early at
  * `exit` (write request `k`), `reedit` changes the title between runs, then a new load runs without faults. After each
@@ -437,13 +480,17 @@ async function restoreStep(out, { side, mode, half }, exit, k, reedit) {
   await check("run 1");
   const [l] = live();
   const t = (await tasks())[0];
+  // A halt after the task landed writes no base (design: Early exits): an edit before the next run reads as a conflict.
+  const nobase = (exit === "lease" || exit === "cancel") && out.fired && t !== undefined && l !== undefined && l.meta?.vikunjaId !== t.id;
+  /** The title each side holds after the edit. */ const titles = ["T", "T"];
   if (reedit === "thymer" && l) {
     w.store.edit(l.guid, { title: "L2" });
-    want.title = "L2";
+    want.title = titles[0] = "L2";
   } else if (reedit === "vikunja" && t) {
     await v.user.update(t.id, { title: "V2" }, t.task, undefined, 1);
-    want.title = "V2";
+    want.title = titles[1] = "V2";
   }
+  const waits = nobase && titles[0] !== titles[1]; // under prefer none
   v.deps.cache = newCache(); // a new load: what this one skipped is tried again
   w.box.t += ORPHAN_GRACE_MS; // and it waits for a line it never linked
   await v.go();
@@ -455,7 +502,9 @@ async function restoreStep(out, { side, mode, half }, exit, k, reedit) {
   const ts = await tasks();
   deep([ls.length, ts.length, ts.filter((x) => x.reserved.length).length, tombs().length], [1, 1, 0, 0], `${at}: one line, one task, no tombstone`);
   const [line, tk] = /** @type {[(typeof ls)[0], (typeof ts)[0]]} */ ([ls[0], ts[0]]);
-  deep([line.meta?.vikunjaId, tk.markerGuid, line.task.title, tk.task.title, line.task.due, tk.task.due], [tk.id, line.guid, want.title, want.title, want.due, want.due], `${at}: linked`);
+  const conflicts = w.store.entries(w.pair, "conflict").map((e) => e.entry.field);
+  deep([line.meta?.vikunjaId, tk.markerGuid, line.task.title, tk.task.title, line.task.due, tk.task.due, conflicts],
+    [tk.id, line.guid, ...(waits ? titles : [want.title, want.title]), want.due, want.due, waits ? ["title"] : []], `${at}: linked`);
 }
 
 /** @param {World} w @param {string} guid */
@@ -3018,9 +3067,10 @@ describe("engine", () => {
     for (const prefer of /** @type {const} */ (["none", "thymer", "vikunja"])) {
       await every((out, exit, k, reedit) => pairStep(out, prefer, exit, k, reedit));
       await every((out, exit, k, reedit) => unparkStep(out, prefer, exit, k, reedit));
+      await every((out, exit, k, reedit) => createStep(out, prefer, exit, k, reedit));
     }
     /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
-    const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }];
+    const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }, { side: "thymer", mode: "delete" }, { side: "vikunja", mode: "delete" }];
     for (const loss of losses) await every((out, exit, k, reedit) => restoreStep(out, loss, exit, k, reedit));
     deep(broken, []);
   });

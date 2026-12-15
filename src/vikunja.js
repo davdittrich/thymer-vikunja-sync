@@ -634,12 +634,19 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
       const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start), ...(t.priority === undefined ? {} : { priority: t.priority }) };
       const id = row(await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true }), `PUT /projects/${projectId}/tasks`, "task").id;
-      if (t.labels.length) {
-        const ids = [];
-        for (const l of t.labels) ids.push(await labelId(l));
-        await setLabels(id, ids);
+      /** @type {Partial<Task>} */ const written = {};
+      try {
+        if (t.labels.length) {
+          const ids = [];
+          for (const l of t.labels) ids.push(await labelId(l));
+          await setLabels(id, ids);
+          written.labels = t.labels;
+        }
+        if (t.parent !== null) await addParent(id, t.parent);
+      } catch (e) {
+        // the task is there without the rest: the engine links it with what landed (thymer-todo-chus)
+        throw isTyped(e) ? { .../** @type {RemoteError} */ (landed(e, written)), created: id } : e;
       }
-      if (t.parent !== null) await addParent(id, t.parent);
       return id;
     },
 

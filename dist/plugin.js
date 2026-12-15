@@ -923,15 +923,24 @@ var plugins = (() => {
     const createTask = /* @__PURE__ */ __name(async (guid, t) => {
       const { assignees, ...rest } = t;
       const sent = { ...rest, priority: rest.priority ?? 0 };
+      const linkTo = /* @__PURE__ */ __name(async (id2, part) => {
+        link(guid, id2);
+        await store.setMeta(guid, { v: META_VERSION, vikunjaId: id2, base: { ...sent, assignees: "", ...part && { ...CREATED, ...part } } });
+      }, "linkTo");
       let id;
       try {
         id = await remote.create(pair.projectId, sent, guid);
       } catch (e) {
         if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t));
+        const made = isTyped(e) && e.class !== "missing" ? (
+          /** @type {RemoteError} */
+          e
+        ) : null;
+        if (made?.created !== void 0) await linkTo(made.created, made.written ?? {}).catch(() => {
+        });
         throw e;
       }
-      link(guid, id);
-      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
+      await linkTo(id);
     }, "createTask");
     const createLine2 = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
       const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
@@ -3995,12 +4004,19 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         const description = textToHtml(t.description) + (markerGuid ? `<p>[thymer:${markerGuid}]</p>` : "");
         const body = { title: t.title, description, done: t.done, due_date: dateOut(t.due), start_date: dateOut(t.start), ...t.priority === void 0 ? {} : { priority: t.priority } };
         const id = row(await request("PUT", `/projects/${projectId}/tasks`, { body, rateOnly: true }), `PUT /projects/${projectId}/tasks`, "task").id;
-        if (t.labels.length) {
-          const ids = [];
-          for (const l of t.labels) ids.push(await labelId(l));
-          await setLabels2(id, ids);
+        const written = {};
+        try {
+          if (t.labels.length) {
+            const ids = [];
+            for (const l of t.labels) ids.push(await labelId(l));
+            await setLabels2(id, ids);
+            written.labels = t.labels;
+          }
+          if (t.parent !== null) await addParent(id, t.parent);
+        } catch (e) {
+          throw isTyped(e) ? { .../** @type {RemoteError} */
+          landed(e, written), created: id } : e;
         }
-        if (t.parent !== null) await addParent(id, t.parent);
         return id;
       },
       async update(id, changed, expect, markerGuid, projectId, force = false) {

@@ -657,9 +657,12 @@ check can end the step, and then no Vikunja write has landed yet.
 
 A link the step makes (a match) is written only once the step is done. A park
 or delete logs its tombstone first and drops it only when nothing was removed:
-the write was stale, or refused before any request landed.
+the write was stale, or refused before any request landed. A create that fails
+after its task landed links the line at once, with the base of what landed: the
+task's fields, and its labels only if they landed (thymer-todo-chus). A task
+that is gone again gets no link, and the next run creates it anew.
 
-**Limit.** A halt writes no base. The next run reads a field that landed as
+**Limit.** A halt writes no base, and links no task a create made. The next run reads a field that landed as
 agreed, but an edit of it on either side before then reads as a conflict, or
 the preferred side wins and the other value goes to the history. A parent write
 halted between its requests leaves no parent in Vikunja, which the next run

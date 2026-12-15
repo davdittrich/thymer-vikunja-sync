@@ -50,14 +50,14 @@
  *   `told`: the warnings given in this load, each once; never pruned, as it is meant to last the load and is bounded
  *   by the distinct file names (thymer-todo-7ux) and rejected tasks (thymer-todo-4ddv).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden" | "invalid", status?: number,
- *   message: string, written?: Partial<Task> & { reserved?: ReservedKind[] } }} RemoteError
+ *   message: string, written?: Partial<Task> & { reserved?: ReservedKind[] }, created?: number }} RemoteError
  *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
  *   skipped with one warning, and the run goes on. `invalid` (an addition, thymer-todo-7jt6): a write the server
  *   rejects as invalid for its task (HTTP 400, 412, 413 or 422); skipped the same way. `written` (an addition,
  *   thymer-todo-3e9m, thymer-todo-8v0f): a write of several requests failed after some landed; it holds each field they
  *   overwrote with the value Vikunja holds now: the task fields of an update (a parent whose old relation is gone and
- *   whose new one is not there yet reads as what is left), `reserved` of a park. A create overwrites nothing: the next
- *   run finds its task by the marker.
+ *   whose new one is not there yet reads as what is left), `reserved` of a park, the labels of a create. `created` (an
+ *   addition, thymer-todo-chus): the task a create made before a later request of it failed.
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
@@ -1191,16 +1191,23 @@ function writers({ pair, deps, rep, link }) {
     // The priority always goes: Vikunja gives a task made without one its 0, and a base that does not state it reads a
     // later edit against that 0 as a conflict (thymer-todo-hnh).
     const sent = { ...rest, priority: rest.priority ?? 0 };
+    /** Links the line; the base is what the create landed. The base states the empty assignees: Vikunja answers null for
+     * them, read as "" (thymer-todo-m8c). @param {number} id @param {Partial<Task>} [part] the labels and parent of a create that failed after its task */
+    const linkTo = async (id, part) => {
+      link(guid, id);
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "", ...(part && { ...CREATED, ...part }) } });
+    };
     let id;
     try {
       id = await remote.create(pair.projectId, sent, guid);
     } catch (e) {
       if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes: createRefused
+      // A task the create made, still there: linked with what landed, so a later edit of it is no conflict (thymer-todo-chus).
+      const made = isTyped(e) && e.class !== "missing" ? /** @type {RemoteError} */ (e) : null;
+      if (made?.created !== undefined) await linkTo(made.created, made.written ?? {}).catch(() => {}); // the run's error matters more
       throw e;
     }
-    link(guid, id);
-    // The base states the empty assignees: Vikunja answers null for them, read as "" (thymer-todo-m8c).
-    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
+    await linkTo(id);
   };
   /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
    * base holds only what the meta write itself leaves on the line: store.create writes the done status and the
