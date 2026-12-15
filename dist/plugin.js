@@ -635,10 +635,9 @@ var plugins = (() => {
   async function audit(pair, unwatched) {
     const deps = watched(unwatched);
     const { store, remote } = deps;
-    const local = await store.list(pair);
+    const { roles, lines: local } = await store.read(pair);
     const listing = await remote.list(pair.projectId, {});
     const j = await join(pair, deps, "full", local, listing.tasks, true);
-    const roles = await store.roles(pair);
     const linked = j.pairs.filter((p) => p.mode === "linked");
     const okL = new Set(linked.map((p) => p.l.guid));
     const okR = new Set(linked.map((p) => p.r.id));
@@ -4535,7 +4534,8 @@ ${planLines(plan)}`, "Confirm")) return;
     async linkedElsewhere(pair, url, old) {
       const stored = await this.store.server(pair);
       if (stored !== null) return serverMoved(stored, url);
-      return (!sameAddress(old, url) || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
+      const { roles, lines } = await this.store.read(pair);
+      return (!sameAddress(old, url) || linksUnplaced(stored, lines)) && roles.target.length > 0;
     }
     /**
      * The server question (bj6.196). Same server: the links stay and `url` is stored as theirs. Another server: the links

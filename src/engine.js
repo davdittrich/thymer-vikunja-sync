@@ -871,10 +871,9 @@ function watched(deps) {
 export async function audit(pair, unwatched) {
   const deps = watched(unwatched);
   const { store, remote } = deps;
-  const local = await store.list(pair);
+  const { roles, lines: local } = await store.read(pair); // one scan for both (thymer-todo-kx9u)
   const listing = await remote.list(pair.projectId, {});
   const j = await join(pair, deps, "full", local, listing.tasks, true);
-  const roles = await store.roles(pair);
   const linked = j.pairs.filter((p) => p.mode === "linked");
   const okL = new Set(linked.map((p) => p.l.guid));
   const okR = new Set(linked.map((p) => p.r.id));

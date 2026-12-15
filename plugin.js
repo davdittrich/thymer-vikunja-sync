@@ -706,7 +706,8 @@ export class Plugin extends AppPlugin {
   async linkedElsewhere(pair, url, old) {
     const stored = await this.store.server(pair);
     if (stored !== null) return serverMoved(stored, url);
-    return (!sameAddress(old, url) || linksUnplaced(stored, await this.store.list(pair))) && (await this.store.roles(pair)).target.length > 0;
+    const { roles, lines } = await this.store.read(pair); // one scan for both (thymer-todo-kx9u)
+    return (!sameAddress(old, url) || linksUnplaced(stored, lines)) && roles.target.length > 0;
   }
 
   /**

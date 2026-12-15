@@ -2366,6 +2366,20 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("thymer-todo-kx9u: an audit reads the pair once: one read, no separate list or roles", async () => {
+    const w = await world();
+    link(w, { title: "A" });
+    /** @type {string[]} */ const asked = [];
+    const s = w.store;
+    const store = Object.assign(Object.create(s), {
+      read: (/** @type {Pair} */ p) => (asked.push("read"), s.read(p)),
+      list: (/** @type {Pair} */ p) => (asked.push("list"), s.list(p)),
+      roles: (/** @type {Pair} */ p) => (asked.push("roles"), s.roles(p)),
+    });
+    const a = await audit(w.pair, { ...w.deps, store });
+    deep([asked, a.linkedPairs, a.roleConflicts], [["read"], 1, []]);
+  });
+
   it("thymer-todo-x3yt: a run looks conflict rows up by task and field, not by a scan per pair", async () => {
     /** @param {number} n @returns {Promise<number>} the reads of a row's entry in one run over n open conflicts */
     const reads = async (n) => {

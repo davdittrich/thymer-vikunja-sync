@@ -87,6 +87,11 @@ function make(pairs) {
   return p;
 }
 
+/** A stub store's `read`, from its own `roles` and `list`, as the adapter's one scan answers both. @this {any} @param {Pair} pair */
+async function read(pair) {
+  return { roles: await this.roles(pair), lines: await this.list(pair) };
+}
+
 /** A run body that sends one request and reports the engine's way: a RemoteError in `errors`. */
 const probe = () => async (/** @type {any} */ deps) => {
   try {
@@ -134,7 +139,7 @@ describe("auth halt (bj6.23)", () => {
 describe("Activate asks, then makes the state record (bj6.25, thymer-todo-64s)", () => {
   /** @param {any} p @param {string[]} asked @param {unknown[]} created */
   function wire(p, asked, created) {
-    p.store = { roles: async () => ({ target: [] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
+    p.store = { roles: async () => ({ target: [] }), server: async () => null, list: async () => [], read, ensureRecords: async (/** @type {unknown} */ _pair, /** @type {unknown} */ o) => void created.push(o) };
     p.ui.getActivePanel = () => null;
     p.ui.getPanels = () => [];
     p.ask = async (/** @type {string} */ _t, /** @type {string} */ m) => (asked.push(m), true);
@@ -312,6 +317,23 @@ describe("status text (bj6.28)", () => {
     await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [], cycles: 0 }), false);
     assert.match(p.lastText, /^Synced/);
     assert.doesNotMatch(p.lastText, /[Ww]arning/);
+  });
+});
+
+describe("the server question reads the pair once (thymer-todo-kx9u)", () => {
+  test("with no stored address: one read, no separate list or roles", async () => {
+    const a = pair("a");
+    const p = make([a]);
+    /** @type {string[]} */ const asked = [];
+    const lines = [{ meta: { vikunjaId: 1 } }];
+    p.store = {
+      server: async () => null,
+      read: async () => (asked.push("read"), { roles: { target: ["t1"] }, lines }),
+      list: async () => (asked.push("list"), lines),
+      roles: async () => (asked.push("roles"), { target: ["t1"] }),
+    };
+    const url = "https://vikunja.example";
+    assert.deepEqual([await p.linkedElsewhere(a, url, url), asked], [true, ["read"]]);
   });
 });
 
@@ -698,7 +720,7 @@ describe("every saved pair has an Activate button (bj6.120)", () => {
     p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Coll", getConfiguration: () => ({}) }] };
     const seen = { scans: 0 };
     /** @type {any[]} */ const created = [];
-    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, list: async () => [], ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
+    p.store = { roles: async () => (seen.scans++, { target: ["t1"] }), server: async () => null, read: async () => ({ roles: { target: ["t1"] }, lines: [] }), ensureRecords: async (/** @type {unknown} */ _p, /** @type {unknown} */ o) => void created.push(o) };
     await p.renderSettings({ getElement: () => root, setTitle() {} });
     const button = nodes(root).find((n) => n.tag === "button" && /ctivate$/.test(n.textContent ?? ""));
     return { p, button, seen, created };
@@ -1925,7 +1947,7 @@ describe("the saved address is the normal form (bj6.301)", () => {
     /** @type {any[]} */ const saved = [];
     p.saveConfig = async (/** @type {any} */ c) => (saved.push(c), true);
     p.ask = async () => true;
-    p.store = { server: async () => null, list: async () => [], roles: async () => ({ target: [] }) };
+    p.store = { server: async () => null, list: async () => [], roles: async () => ({ target: [] }), read };
     assert.equal(await p.saveSettings({ ...p.cfg, baseUrl: " HTTPS://Other.Example:443/v/?x=1#f " }, "newtok"), true);
     assert.equal(saved[0].baseUrl, "https://other.example/v");
     assert.equal(JSON.parse(/** @type {string} */ (store.get(AUTH_KEY))).baseUrl, "https://other.example/v");
@@ -1943,7 +1965,7 @@ describe("another spelling of the address is no move (bj6.336)", () => {
       /** @type {unknown[]} */ const asked = [];
       p.ask = async (/** @type {unknown[]} */ ...a) => (asked.push(a), null);
       p.saveConfig = async () => true;
-      p.store = { server: async () => stored, list: async () => [], roles: async () => ({ target: ["t1"] }) };
+      p.store = { server: async () => stored, list: async () => [], roles: async () => ({ target: ["t1"] }), read };
       assert.equal(await p.saveSettings({ ...p.cfg }, ""), true);
       assert.deepEqual([asked, toasts], [[], []]);
     });
