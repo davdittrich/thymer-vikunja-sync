@@ -167,7 +167,7 @@
  * @typedef {{ created: number, updated: number, linked: number, adopted: number, parked: number,
  *   deleted: number, restored: number, repaired: number, conflicts: number, skipped: number,
  *   stale: number, attached: number, detached: number }} Counts
- * @typedef {{ kind: Opts["kind"], mode: Opts["mode"], durationMs: number, counts: Counts,
+ * @typedef {{ kind: Opts["kind"], mode: Opts["mode"], counts: Counts,
  *   plan?: PlannedWrite[], breaker?: PlannedWrite[], conflicts: ConflictEntry[],
  *   errors: (RemoteError | StoreError)[], cycles: number,
  *   halted?: "config" | "lease" | "breaker" | "error" | "inactive" | "target-missing" | "plan-changed" | "server" | "cancelled" | "incomplete",
@@ -895,9 +895,8 @@ export async function audit(pair, unwatched) {
  * @returns {Promise<Report>}
  */
 export async function sync(pair, deps, opts) {
-  const t0 = deps.now();
   /** @type {Report} */
-  const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
+  const rep = { kind: opts.kind, mode: opts.mode, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
   try {
     await run(pair, watched(deps), opts, rep);
   } catch (e) {
@@ -906,7 +905,6 @@ export async function sync(pair, deps, opts) {
     rep.halted = "error";
     delete rep.watermark;
   }
-  rep.durationMs = deps.now() - t0;
   return rep;
 }
 

@@ -653,8 +653,7 @@ var plugins = (() => {
   }
   __name(audit, "audit");
   async function sync(pair, deps, opts) {
-    const t0 = deps.now();
-    const rep = { kind: opts.kind, mode: opts.mode, durationMs: 0, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
+    const rep = { kind: opts.kind, mode: opts.mode, counts: zeroCounts(), conflicts: [], errors: [], cycles: 0 };
     try {
       await run(pair, watched(deps), opts, rep);
     } catch (e) {
@@ -663,7 +662,6 @@ var plugins = (() => {
       rep.halted = "error";
       delete rep.watermark;
     }
-    rep.durationMs = deps.now() - t0;
     return rep;
   }
   __name(sync, "sync");
