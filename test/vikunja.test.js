@@ -10,7 +10,7 @@ import { ENTITY, MIN_GAP_MS, createRemote, htmlToText, normalizeBaseUrl, textToH
 import * as engine from "../src/engine.js";
 import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TIMEOUT_MS, newCache, normalize, sync } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
-import { fakeStore, task, task as taskOf } from "./fakes.js";
+import { fakeStore, task } from "./fakes.js";
 import { ZERO, fakeServer, fmt, json } from "./vikunja-server.js";
 
 /**
@@ -1030,7 +1030,7 @@ describe("Vikunja adapter: audit fixes", () => {
 
   it("bj6.39: a server that repeats one full page, with no page header, ends each listing after 2 requests", async () => {
     const rows = (/** @type {(i: number) => any} */ f) => Array.from({ length: 50 }, (_, i) => f(i + 1));
-    const task = (/** @type {number} */ id) => ({ id, project_id: 1, title: `t${id}`, description: "", done: false, due_date: ZERO, start_date: ZERO, labels: null, related_tasks: {}, updated: fmt(1_800_000_000 + id) });
+    const row = (/** @type {number} */ id) => ({ id, project_id: 1, title: `t${id}`, description: "", done: false, due_date: ZERO, start_date: ZERO, labels: null, related_tasks: {}, updated: fmt(1_800_000_000 + id) });
     const sent = new Map();
     // After 10 requests to one path the server answers empty, so a missing stop fails the count, not the heap.
     const onRequest = (/** @type {Entry} */ e) => {
@@ -1039,7 +1039,7 @@ describe("Vikunja adapter: audit fixes", () => {
       if (sent.get(e.path) > 10) return json([]);
       return e.path === "/labels" ? json(rows((id) => ({ id, title: `l${id}` })))
         : e.path === "/projects" ? json(rows((id) => ({ id, title: `p${id}` })))
-          : e.path === "/tasks" ? json(rows(task)) : undefined;
+          : e.path === "/tasks" ? json(rows(row)) : undefined;
     };
     const s = fakeServer({ onRequest });
     const { remote } = make(s);
@@ -1366,14 +1366,14 @@ describe("Vikunja adapter: round F", () => {
   });
 
   it("bj6.207: a page that repeats while the header promises more is an incomplete-listing error", async () => {
-    const task = { id: 1, project_id: 1, title: "t", updated: fmt(1_800_000_000) };
+    const row = { id: 1, project_id: 1, title: "t", updated: fmt(1_800_000_000) };
     const onRequest = (/** @type {Entry} */ e) => (e.method === "GET" && ["/tasks", "/projects", "/labels"].includes(e.path)
-      ? json([e.path === "/tasks" ? task : { id: 1, title: "one" }], 200, { "x-pagination-total-pages": "2" }) : undefined);
+      ? json([e.path === "/tasks" ? row : { id: 1, title: "one" }], 200, { "x-pagination-total-pages": "2" }) : undefined);
     const { remote } = make(fakeServer({ onRequest }));
     const incomplete = (/** @type {any} */ e) => e.class === "server" && /incomplete/.test(e.message);
     await assert.rejects(remote.projects(), incomplete);
     await assert.rejects(remote.list(1), incomplete);
-    await assert.rejects(remote.create(1, taskOf({ title: "n", labels: ["x"] }), null), incomplete);
+    await assert.rejects(remote.create(1, task({ title: "n", labels: ["x"] }), null), incomplete);
     eq((await remote.list(1, { since: fmt(1_700_000_000) })).needsFull, true); // the engine's full listing then throws
   });
 
@@ -1386,7 +1386,7 @@ describe("Vikunja adapter: round F", () => {
       await assert.rejects(remote.projects(), typed, `projects ${label}`);
       await assert.rejects(remote.list(1), typed, `list ${label}`);
       await assert.rejects(remote.list(1, { since: fmt(1_700_000_000) }), typed, `since ${label}`);
-      await assert.rejects(remote.create(1, taskOf({ title: "n", labels: ["x"] }), null), typed, `labels ${label}`);
+      await assert.rejects(remote.create(1, task({ title: "n", labels: ["x"] }), null), typed, `labels ${label}`);
     }
   });
 
@@ -1396,7 +1396,7 @@ describe("Vikunja adapter: round F", () => {
       const { remote } = make(fakeServer({ onRequest }));
       const typed = (/** @type {any} */ e) => e.class === "server" && /not a list/.test(e.message);
       await assert.rejects(remote.projects(), typed, `projects ${JSON.stringify(bad)}`);
-      await assert.rejects(remote.create(1, taskOf({ title: "n", labels: ["x"] }), null), typed, `labels ${JSON.stringify(bad)}`);
+      await assert.rejects(remote.create(1, task({ title: "n", labels: ["x"] }), null), typed, `labels ${JSON.stringify(bad)}`);
     }
   });
 
