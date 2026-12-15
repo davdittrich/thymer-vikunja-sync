@@ -3266,6 +3266,168 @@ ${logRole(kind)}`;
   }
   __name(createTaskStore, "createTaskStore");
 
+  // src/settings.js
+  function h(tag, props = {}, ...kids) {
+    const el = document.createElement(tag);
+    Object.assign(el, props);
+    el.append(...kids);
+    return el;
+  }
+  __name(h, "h");
+  async function renderSettings(plugin, panel) {
+    const root = panel.getElement();
+    if (!root) return;
+    plugin.drawn.add(root);
+    panel.setTitle("Vikunja Sync");
+    const cols = (await withTimeout(plugin.data.getAllCollections(), "getAllCollections")).filter((c) => !isDataCollection(c));
+    const draft = JSON.parse(JSON.stringify(plugin.cfg));
+    const auth = readAuth();
+    const field2 = /* @__PURE__ */ __name((label, input2) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input2), "field");
+    const input = /* @__PURE__ */ __name((props, on) => {
+      const el = (
+        /** @type {HTMLInputElement} */
+        h("input", props)
+      );
+      el.oninput = () => on(el.value);
+      return el;
+    }, "input");
+    const select = /* @__PURE__ */ __name((options, value, on, label) => {
+      const el = (
+        /** @type {HTMLSelectElement} */
+        h("select", { ariaLabel: label }, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value })))
+      );
+      el.onchange = () => on(el.value);
+      return el;
+    }, "select");
+    const token = (
+      /** @type {HTMLInputElement} */
+      h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" })
+    );
+    const differs = auth && !sameAddress(auth.baseUrl, plugin.cfg.baseUrl) ? h("p", { textContent: ADDRESS_DIFFERS }) : null;
+    let projects = [];
+    const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: /* @__PURE__ */ __name(() => void plugin.guard(async () => {
+      clearAuth();
+      clear.hidden = true;
+      if (differs) differs.hidden = true;
+      token.placeholder = "API token";
+      plugin.setStatus(NO_TOKEN);
+    }), "onclick") });
+    const once = /* @__PURE__ */ __name((key, label, fn) => {
+      const button = (
+        /** @type {HTMLButtonElement} */
+        h("button", { textContent: label, onclick: /* @__PURE__ */ __name(() => void plugin.guard(() => fn(button)), "onclick") })
+      );
+      const running = plugin.busy.get(key);
+      if (running) {
+        button.disabled = true;
+        running.push(button);
+      }
+      return button;
+    }, "once");
+    const rows = h("div");
+    const draw = /* @__PURE__ */ __name(() => {
+      rows.replaceChildren(...draft.pairs.map((p) => h(
+        "div",
+        { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
+        select([...cols.some((c) => c.getGuid() === p.collectionGuid) ? [] : [
+          /** @type {[string, string]} */
+          [p.collectionGuid, p.collectionGuid ? "Missing collection" : "Choose a collection"]
+        ], ...cols.map((c) => (
+          /** @type {[string, string]} */
+          [c.getGuid(), c.getName()]
+        ))], p.collectionGuid, (v) => p.collectionGuid = v, "Collection"),
+        // The stored value stays the numeric ID; the names only help to pick it.
+        projects.length ? select([...projects.some((x) => x.id === p.projectId) ? [] : [
+          /** @type {[string, string]} */
+          [String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"]
+        ], ...projects.map((x) => (
+          /** @type {[string, string]} */
+          [String(x.id), x.title]
+        ))], String(p.projectId), (v) => p.projectId = Number(v), "Vikunja project") : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID", ariaLabel: "Vikunja project" }, (v) => p.projectId = Number(v)),
+        select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => p.deleteMode = /** @type {Pair["deleteMode"]} */
+        v, "Delete mode"),
+        select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => p.prefer = /** @type {Pair["prefer"]} */
+        v, "Preferred side"),
+        h("span", { textContent: p.active ? " active " : " inactive " }),
+        // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
+        once("activate", p.active ? "Re-activate" : "Activate", async (button) => {
+          const saved = plugin.cfg.pairs.find((x) => x.id === p.id);
+          if (!saved || !same(saved, p)) return plugin.show("Save the settings first, then activate the pair.");
+          await plugin.activate(p.id, button);
+        }),
+        h("button", { textContent: "Remove", onclick: /* @__PURE__ */ __name(() => {
+          draft.pairs = draft.pairs.filter((x) => x !== p);
+          draw();
+        }, "onclick") })
+      )));
+    }, "draw");
+    draw();
+    const logs = h("div");
+    const drawLogs = /* @__PURE__ */ __name(async () => {
+      logs.replaceChildren(...await Promise.all(plugin.cfg.pairs.map((p) => logSection(plugin, p, cols.find((c) => c.getGuid() === p.collectionGuid)?.getName() ?? p.collectionGuid, once, drawLogs))));
+    }, "drawLogs");
+    root.replaceChildren(
+      h("h3", { textContent: "Vikunja Sync" }),
+      ...differs ? [differs] : [],
+      field2("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => draft.baseUrl = v)),
+      field2("API token", token),
+      clear,
+      field2("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => draft.intervalMinutes = Number(v))),
+      field2("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => draft.fullMinutes = Number(v))),
+      rows,
+      h("button", { textContent: "Add pair", onclick: /* @__PURE__ */ __name(() => {
+        draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols.find((c) => !draft.pairs.some((p) => p.collectionGuid === c.getGuid()))?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false });
+        draw();
+      }, "onclick") }),
+      once("save", "Save", (button) => plugin.alone("save", async () => {
+        if (await plugin.saveSettings(draft, token.value)) token.value = "";
+      }, button)),
+      h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void plugin.guard(() => plugin.testConnection()), "onclick") }),
+      logs
+    );
+    await drawLogs();
+    projects = await plugin.loadProjects();
+    if (!plugin.unloaded && root.isConnected) draw();
+  }
+  __name(renderSettings, "renderSettings");
+  async function logSection(plugin, pair, name, once, redraw) {
+    const box = h("div", { style: "margin:12px 0" }, h("h4", { textContent: name }));
+    try {
+      const conflicts = (await plugin.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
+      const deleted = byAge((await plugin.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true)).reverse();
+      const history = byAge(await plugin.store.readLog(pair, "history")).reverse();
+      const titles = await plugin.store.titles([...conflicts, ...history].map((r) => r.entry.guid));
+      const both = /* @__PURE__ */ __name((r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`, "both");
+      const pick = /* @__PURE__ */ __name((label, kind, id, side) => once(`pick:${id}`, label, (button) => plugin.alone(`pick:${id}`, async () => {
+        try {
+          await plugin.store.pick(pair, kind, id, side);
+          await plugin.syncNow(pair);
+        } finally {
+          await redraw();
+        }
+      }, button)), "pick");
+      const section = /* @__PURE__ */ __name((title, rows) => box.append(h("h5", { textContent: title }), ...rows.length ? rows : [h("p", { textContent: "None" })]), "section");
+      section("Conflicts", conflicts.map((r) => h(
+        "div",
+        {},
+        h("span", { textContent: `${both(r)} ` }),
+        pick("Keep Thymer", "conflict", r.id, "local"),
+        pick("Keep Vikunja", "conflict", r.id, "remote")
+      )));
+      section("Deleted tasks", deleted.map((r) => h(
+        "div",
+        {},
+        h("span", { textContent: `${r.entry.survivor.title}, deleted in ${r.entry.side === "thymer" ? "Thymer" : "Vikunja"} (${r.entry.reason}) ` }),
+        pick("Restore", "tombstone", r.id, void 0)
+      )));
+      section("History", history.map((r) => h("div", {}, h("span", { textContent: both(r) }))));
+    } catch (e) {
+      box.append(h("p", { textContent: redactText(describe(e)) }));
+    }
+    return box;
+  }
+  __name(logSection, "logSection");
+
   // src/vikunja.js
   var MIN_GAP_MS = 334;
   var PAGE = 50;
@@ -4009,13 +4171,6 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     return `${r.audit ? "Audit" : r.mode === "dry" ? "Dry run" : "Synced"} ${(/* @__PURE__ */ new Date()).toTimeString().slice(0, 5)}${counts ? `: ${counts}` : ""}${warn}`;
   }
   __name(describeReport, "describeReport");
-  function h(tag, props = {}, ...kids) {
-    const el = document.createElement(tag);
-    Object.assign(el, props);
-    el.append(...kids);
-    return el;
-  }
-  __name(h, "h");
   var Plugin = class extends AppPlugin {
     static {
       __name(this, "Plugin");
@@ -4360,163 +4515,9 @@ ${planLines(plan)}`, "Confirm")) return;
         if (root && !this.drawn.has(root) && panel.getNavigation()?.subId?.endsWith(own)) void this.guard(() => this.renderSettings(panel));
       }
     }
-    /** @param {PluginPanel} panel */
-    async renderSettings(panel) {
-      const root = panel.getElement();
-      if (!root) return;
-      this.drawn.add(root);
-      panel.setTitle("Vikunja Sync");
-      const cols = (await withTimeout(this.data.getAllCollections(), "getAllCollections")).filter((c) => !isDataCollection(c));
-      const draft = JSON.parse(JSON.stringify(this.cfg));
-      const auth = readAuth();
-      const field2 = /* @__PURE__ */ __name((label, input2) => h("label", { style: "display:block;margin:8px 0" }, `${label} `, input2), "field");
-      const input = /* @__PURE__ */ __name((props, on) => {
-        const el = (
-          /** @type {HTMLInputElement} */
-          h("input", props)
-        );
-        el.oninput = () => on(el.value);
-        return el;
-      }, "input");
-      const select = /* @__PURE__ */ __name((options, value, on, label) => {
-        const el = (
-          /** @type {HTMLSelectElement} */
-          h("select", { ariaLabel: label }, ...options.map(([v, t]) => h("option", { value: v, textContent: t, selected: v === value })))
-        );
-        el.onchange = () => on(el.value);
-        return el;
-      }, "select");
-      const token = (
-        /** @type {HTMLInputElement} */
-        h("input", { type: "password", autocomplete: "off", placeholder: auth ? "stored on this device; type to replace" : "API token" })
-      );
-      const differs = auth && !sameAddress(auth.baseUrl, this.cfg.baseUrl) ? h("p", { textContent: ADDRESS_DIFFERS }) : null;
-      let projects = [];
-      const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
-        clearAuth();
-        clear.hidden = true;
-        if (differs) differs.hidden = true;
-        token.placeholder = "API token";
-        this.setStatus(NO_TOKEN);
-      }), "onclick") });
-      const once = /* @__PURE__ */ __name((key, label, fn) => {
-        const button = (
-          /** @type {HTMLButtonElement} */
-          h("button", { textContent: label, onclick: /* @__PURE__ */ __name(() => void this.guard(() => fn(button)), "onclick") })
-        );
-        const running = this.busy.get(key);
-        if (running) {
-          button.disabled = true;
-          running.push(button);
-        }
-        return button;
-      }, "once");
-      const rows = h("div");
-      const draw = /* @__PURE__ */ __name(() => {
-        rows.replaceChildren(...draft.pairs.map((p) => h(
-          "div",
-          { style: "margin:6px 0;padding:6px;border:1px solid #8884" },
-          select([...cols.some((c) => c.getGuid() === p.collectionGuid) ? [] : [
-            /** @type {[string, string]} */
-            [p.collectionGuid, p.collectionGuid ? "Missing collection" : "Choose a collection"]
-          ], ...cols.map((c) => (
-            /** @type {[string, string]} */
-            [c.getGuid(), c.getName()]
-          ))], p.collectionGuid, (v) => p.collectionGuid = v, "Collection"),
-          // The stored value stays the numeric ID; the names only help to pick it.
-          projects.length ? select([...projects.some((x) => x.id === p.projectId) ? [] : [
-            /** @type {[string, string]} */
-            [String(p.projectId), p.projectId ? `Project ${p.projectId}` : "Choose a project"]
-          ], ...projects.map((x) => (
-            /** @type {[string, string]} */
-            [String(x.id), x.title]
-          ))], String(p.projectId), (v) => p.projectId = Number(v), "Vikunja project") : input({ type: "number", value: String(p.projectId), placeholder: "Vikunja project ID", ariaLabel: "Vikunja project" }, (v) => p.projectId = Number(v)),
-          select([["flag", "flag deletions"], ["delete", "delete"]], p.deleteMode, (v) => p.deleteMode = /** @type {Pair["deleteMode"]} */
-          v, "Delete mode"),
-          select([["none", "no preferred side"], ["thymer", "prefer Thymer"], ["vikunja", "prefer Vikunja"]], p.prefer, (v) => p.prefer = /** @type {Pair["prefer"]} */
-          v, "Preferred side"),
-          h("span", { textContent: p.active ? " active " : " inactive " }),
-          // An active pair gets the button too: its target record may be gone (bj6.94). No scan on open; a healthy pair answers with a toast.
-          once("activate", p.active ? "Re-activate" : "Activate", async (button) => {
-            const saved = this.cfg.pairs.find((x) => x.id === p.id);
-            if (!saved || !same(saved, p)) return this.show("Save the settings first, then activate the pair.");
-            await this.activate(p.id, button);
-          }),
-          h("button", { textContent: "Remove", onclick: /* @__PURE__ */ __name(() => {
-            draft.pairs = draft.pairs.filter((x) => x !== p);
-            draw();
-          }, "onclick") })
-        )));
-      }, "draw");
-      draw();
-      const logs = h("div");
-      const drawLogs = /* @__PURE__ */ __name(async () => {
-        logs.replaceChildren(...await Promise.all(this.cfg.pairs.map((p) => this.logSection(p, cols.find((c) => c.getGuid() === p.collectionGuid)?.getName() ?? p.collectionGuid, once, drawLogs))));
-      }, "drawLogs");
-      root.replaceChildren(
-        h("h3", { textContent: "Vikunja Sync" }),
-        ...differs ? [differs] : [],
-        field2("Server address", input({ type: "text", value: draft.baseUrl, placeholder: "https://vikunja.example" }, (v) => draft.baseUrl = v)),
-        field2("API token", token),
-        clear,
-        field2("Incremental run every (minutes, 1-60)", input({ type: "number", value: String(draft.intervalMinutes) }, (v) => draft.intervalMinutes = Number(v))),
-        field2("Full run every (minutes, 15-1440)", input({ type: "number", value: String(draft.fullMinutes) }, (v) => draft.fullMinutes = Number(v))),
-        rows,
-        h("button", { textContent: "Add pair", onclick: /* @__PURE__ */ __name(() => {
-          draft.pairs.push({ id: globalThis.crypto.randomUUID(), collectionGuid: cols.find((c) => !draft.pairs.some((p) => p.collectionGuid === c.getGuid()))?.getGuid() ?? "", projectId: 0, deleteMode: "flag", prefer: "none", active: false });
-          draw();
-        }, "onclick") }),
-        once("save", "Save", (button) => this.alone("save", async () => {
-          if (await this.saveSettings(draft, token.value)) token.value = "";
-        }, button)),
-        h("button", { textContent: "Test connection", onclick: /* @__PURE__ */ __name(() => void this.guard(() => this.testConnection()), "onclick") }),
-        logs
-      );
-      await drawLogs();
-      projects = await this.loadProjects();
-      if (!this.unloaded && root.isConnected) draw();
-    }
-    /**
-     * The open conflicts, deleted tasks and history of a saved pair. A button stores the pick and syncs, which applies it.
-     * @param {Pair} pair @param {string} name
-     * @param {(key: string, label: string, fn: (button: HTMLButtonElement) => Promise<unknown>) => HTMLButtonElement} once
-     * @param {() => Promise<void>} redraw
-     */
-    async logSection(pair, name, once, redraw) {
-      const box = h("div", { style: "margin:12px 0" }, h("h4", { textContent: name }));
-      try {
-        const conflicts = (await this.store.readLog(pair, "conflict")).filter((r) => r.picked !== "local" && r.picked !== "remote" && !r.incomplete);
-        const deleted = byAge((await this.store.readLog(pair, "tombstone")).filter((r) => r.picked !== true)).reverse();
-        const history = byAge(await this.store.readLog(pair, "history")).reverse();
-        const titles = await this.store.titles([...conflicts, ...history].map((r) => r.entry.guid));
-        const both = /* @__PURE__ */ __name((r) => `${titles.get(r.entry.guid) ?? r.entry.guid}, ${r.entry.field}: Thymer ${shown(r.entry.local)}, Vikunja ${shown(r.entry.remote)}`, "both");
-        const pick = /* @__PURE__ */ __name((label, kind, id, side) => once(`pick:${id}`, label, (button) => this.alone(`pick:${id}`, async () => {
-          try {
-            await this.store.pick(pair, kind, id, side);
-            await this.syncNow(pair);
-          } finally {
-            await redraw();
-          }
-        }, button)), "pick");
-        const section = /* @__PURE__ */ __name((title, rows) => box.append(h("h5", { textContent: title }), ...rows.length ? rows : [h("p", { textContent: "None" })]), "section");
-        section("Conflicts", conflicts.map((r) => h(
-          "div",
-          {},
-          h("span", { textContent: `${both(r)} ` }),
-          pick("Keep Thymer", "conflict", r.id, "local"),
-          pick("Keep Vikunja", "conflict", r.id, "remote")
-        )));
-        section("Deleted tasks", deleted.map((r) => h(
-          "div",
-          {},
-          h("span", { textContent: `${r.entry.survivor.title}, deleted in ${r.entry.side === "thymer" ? "Thymer" : "Vikunja"} (${r.entry.reason}) ` }),
-          pick("Restore", "tombstone", r.id, void 0)
-        )));
-        section("History", history.map((r) => h("div", {}, h("span", { textContent: both(r) }))));
-      } catch (e) {
-        box.append(h("p", { textContent: redactText(describe(e)) }));
-      }
-      return box;
+    /** The screen itself is src/settings.js. @param {PluginPanel} panel */
+    renderSettings(panel) {
+      return renderSettings(this, panel);
     }
     /** Project names for the pair picker: one request per opened panel. Without a usable server the list is empty and the panel asks for the number. @returns {Promise<Array<{ id: number, title: string }>>} */
     async loadProjects() {
