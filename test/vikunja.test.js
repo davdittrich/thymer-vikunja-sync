@@ -168,6 +168,16 @@ describe("Vikunja adapter: token and origin", () => {
     await assert.rejects(remote.projects(), (/** @type {any} */ e) => e.class === "auth" && e.status === 403);
   });
 
+  it("thymer-todo-7jt6: a write answered 400, 412, 413 or 422 is invalid; other statuses and reads stay server", async () => {
+    for (const [status, method, cls] of /** @type {const} */ ([[400, "POST", "invalid"], [412, "POST", "invalid"], [413, "POST", "invalid"], [422, "POST", "invalid"], [409, "POST", "server"], [400, "GET", "server"]])) {
+      const s = fakeServer({ onRequest: (/** @type {{ path: string, method: string }} */ e) => (method === "POST" ? e.path === "/tasks/1" && e.method === "POST" : e.path === "/projects") ? new Response(JSON.stringify({ message: "x" }), { status }) : undefined });
+      const { remote } = make(s);
+      s.seed(1, { title: "a" });
+      const call = method === "POST" ? remote.update(1, { title: "x" }, task({ title: "a" })) : remote.projects();
+      await assert.rejects(call, (/** @type {any} */ e) => e.class === cls && e.status === status, `${method} ${status}`);
+    }
+  });
+
   it("jdj: a marker write alone ignores a field edit, and is stale on a parked task", async () => {
     const s = fakeServer();
     const { remote } = make(s);

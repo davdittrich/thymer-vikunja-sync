@@ -47,10 +47,11 @@
  *   files found over MAX_FILE_BYTES only when moved, though their stated size is less; not read again (thymer-todo-dow).
  *   `told`: the warnings given in this load, each once; never pruned, as it is meant to last the load and is bounded
  *   by the distinct file names (thymer-todo-7ux).
- * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden", status?: number,
+ * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden" | "invalid", status?: number,
  *   message: string }} RemoteError
  *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
- *   skipped with one warning, and the run goes on.
+ *   skipped with one warning, and the run goes on. `invalid` (an addition, thymer-todo-7jt6): a write the server
+ *   rejects as invalid for its task (HTTP 400, 412, 413 or 422); skipped the same way.
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
@@ -181,15 +182,19 @@ const TOMBSTONE_KEEP = 500;
 const HISTORY_KEEP = 500;
 /** The one warning for writes a read-only project refuses (thymer-todo-dr1). @param {Pair} pair */
 const forbiddenText = (pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`;
-/** A write a project shared read-only refused: the task is skipped, with one warning per load (thymer-todo-dr1), and
- * no write to `task` is planned again until it changes (thymer-todo-cn8).
- * @param {Pair} pair @param {Deps} deps @param {Report} rep @param {RemoteTask} [task] */
-const skipForbidden = (pair, deps, rep, task) => {
+/** A write Vikunja refuses for its task alone: a read-only project's (thymer-todo-dr1) or an invalid one (thymer-todo-7jt6).
+ * @param {unknown} e @returns {RemoteError | null} */
+const refusal = (e) => (isTyped(e) && (e.class === "forbidden" || e.class === "invalid") ? /** @type {RemoteError} */ (e) : null);
+/** A refused write (`refusal`): the task is skipped, with one warning of each class per load (thymer-todo-dr1), and
+ * no write to `task` is planned again until it changes (thymer-todo-cn8). `title` names the task in the invalid warning.
+ * @param {Pair} pair @param {Deps} deps @param {Report} rep @param {RemoteError} e @param {string} title @param {RemoteTask} [task] */
+const skipRefused = (pair, deps, rep, e, title, task) => {
   rep.counts.skipped++;
   if (task) deps.cache.forbidden.set(task.id, task.updated);
-  if (deps.cache.told.has("forbidden")) return;
-  deps.cache.told.add("forbidden");
-  (rep.warnings ??= []).push(forbiddenText(pair));
+  if (deps.cache.told.has(e.class)) return;
+  deps.cache.told.add(e.class);
+  (rep.warnings ??= []).push(e.class === "forbidden" ? forbiddenText(pair)
+    : `Vikunja rejected a write for "${title}" (${e.message}). Tasks it rejects are not synced to Vikunja until they change.`);
 };
 /** A write to `t` was refused in this load and `t` is unchanged since: none is planned again (thymer-todo-cn8).
  * @param {Cache} cache @param {RemoteTask} t */
@@ -928,7 +933,7 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
         refused = true;
         warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
       } else if (/** @type {RemoteError} */ (e).status === 413) warn("413", "Attachments: the server or a proxy refused a file as too large.");
-      else if (e.class === "forbidden") skipForbidden(pair, deps, rep, task);
+      else if (refusal(e)) skipRefused(pair, deps, rep, /** @type {RemoteError} */ (e), task?.task.title ?? "", task);
       else if (e.class !== "missing") throw e;
       return SKIPPED;
     }
@@ -1280,8 +1285,9 @@ async function run(pair, deps, opts, rep) {
     try {
       await remote.park(t.id, null, pair.projectId);
     } catch (e) {
-      if (!(isTyped(e) && e.class === "forbidden")) throw e;
-      skipForbidden(pair, deps, rep, t);
+      const why = refusal(e);
+      if (!why) throw e;
+      skipRefused(pair, deps, rep, why, t.task.title, t);
       return false;
     }
     unparked.add(t.id);
@@ -1339,7 +1345,8 @@ async function run(pair, deps, opts, rep) {
       return fs;
     };
     // No Vikunja write is planned, but Thymer's side still syncs.
-    const refused = (has(toRemote) || p.needMarker || p.unparkR) && refusedBefore(cache, r);
+    const invalidKey = JSON.stringify([toRemote, p.needMarker, r.updated]); // an invalid write's memory: the write and the task it went to (thymer-todo-7jt6)
+    const refused = (has(toRemote) || p.needMarker || p.unparkR) && (refusedBefore(cache, r) || cache.forbidden.get(l.guid) === invalidKey);
     if (refused) {
       const fs = withhold();
       for (const f of fs) delete toRemote[f];
@@ -1381,17 +1388,18 @@ async function run(pair, deps, opts, rep) {
               await unlog();
               return;
             }
-            if (!(isTyped(e) && e.class === "forbidden")) throw e;
+            const why = refusal(e);
+            if (!why) throw e;
+            // A project shared read-only refused the write (thymer-todo-sj8), or the server rejected it as invalid
+            // (thymer-todo-7jt6): Thymer's side, a line's unpark and the meta are still written, so the line stays linked,
+            // unless the task needs an unpark (below). The refused fields' losers stay unwritten.
             readOnly = true;
-          }
-          if (readOnly) {
-            // A project shared read-only refused the write (thymer-todo-sj8): Thymer's side, a line's unpark and the meta
-            // are still written, so the line stays linked, unless the task needs an unpark (below). The refused fields'
-            // losers stay unwritten.
             const fs = withhold();
             const lost = hist.filter((_, i) => fs.some((f) => f === history[i]?.field));
             if (lost.length) await store.dropLog(pair, "history", lost);
-            skipForbidden(pair, deps, rep, r);
+            // an invalid write waits for a change on either side, such as a shortened tag
+            if (why.class === "invalid") cache.forbidden.set(l.guid, invalidKey);
+            skipRefused(pair, deps, rep, why, title, why.class === "forbidden" ? r : undefined);
           }
           if (res === "stale") {
             counts.stale++;
@@ -1467,7 +1475,7 @@ async function run(pair, deps, opts, rep) {
     try {
       id = await remote.create(pair.projectId, sent, guid);
     } catch (e) {
-      if (isTyped(e) && e.class === "forbidden") cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes (thymer-todo-djr)
+      if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes (thymer-todo-djr)
       throw e;
     }
     link(guid, id);
@@ -1726,7 +1734,7 @@ async function run(pair, deps, opts, rep) {
         try {
           res = await (del ? remove() : park("deleted"));
         } catch (e) {
-          if (isTyped(e) && e.class === "forbidden") await store.dropLog(pair, "tombstone", [tomb]); // nothing was removed: as on stale
+          if (refusal(e)) await store.dropLog(pair, "tombstone", [tomb]); // nothing was removed: as on stale
           throw e;
         }
         if (res === "stale") {
@@ -1969,8 +1977,9 @@ async function execute(pair, deps, opts, rep, steps, setup, finish) {
         try {
           await s.run(renew);
         } catch (e) {
-          if (!(isTyped(e) && e.class === "forbidden")) throw e;
-          skipForbidden(pair, deps, rep, s.task); // this write only: the run and the other pairs go on
+          const why = refusal(e);
+          if (!why) throw e;
+          skipRefused(pair, deps, rep, why, s.writes[0]?.title ?? "", s.task); // this write only: the run and the other pairs go on
         }
       }
       // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no

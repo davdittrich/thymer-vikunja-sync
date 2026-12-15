@@ -414,7 +414,10 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
     if (res.ok) return { ok: true, body: data, headers: res.headers };
     const s = res.status;
     // A 403 on a write is the task's project refusing it (shared read-only), not the token (thymer-todo-dr1).
-    const cls = s === 403 && method !== "GET" ? "forbidden" : s === 401 || s === 403 ? "auth" : s === 404 ? "missing" : s === 429 ? "rate" : "server";
+    // A write the server rejects as invalid for its task (such as a label over 250 characters) is "invalid" (thymer-todo-7jt6);
+    // a GET 400 stays "server": list's composite-filter fallback reads it.
+    const cls = s === 403 && method !== "GET" ? "forbidden" : s === 401 || s === 403 ? "auth" : s === 404 ? "missing" : s === 429 ? "rate"
+      : method !== "GET" && [400, 412, 413, 422].includes(s) ? "invalid" : "server";
     const detail = typeof data?.message === "string" ? `: ${data.message.slice(0, 200)}` : "";
     const after = res.headers.get("retry-after");
     const ms = after === null ? NaN : /^\d+$/.test(after.trim()) ? Number(after) * 1000 : Date.parse(after) - now();
@@ -545,7 +548,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       } catch (e) {
         if (!isTyped(e)) throw e;
         const c = /** @type {RemoteError} */ (e).class; // this adapter throws no StoreError
-        const cls = c === "forbidden" ? "auth" : c; // check only reads: a 403 here is the token
+        const cls = c === "forbidden" ? "auth" : c === "invalid" ? "server" : c; // check only reads: a 403 here is the token, and no write is invalid
         const fix = cls === "network"
           ? `The server at ${base} could not be reached. Check the address and that the server is up, and allow the origin in Vikunja's CORS setting: set cors.enable to true and add VIKUNJA_CORS_ORIGINS=${origin} (cors.origins). Or, only when that setting is off, let the proxy in front of /api/ send Access-Control-Allow-Origin: ${origin}, Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS and Access-Control-Expose-Headers: X-Pagination-Total-Pages, Retry-After, and answer OPTIONS with 204. Snippets for nginx and Caddy: the README, CORS.`
           : FIX[cls];

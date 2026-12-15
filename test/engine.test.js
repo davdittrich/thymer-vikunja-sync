@@ -2370,6 +2370,43 @@ describe("engine", () => {
     }
   });
 
+  it("thymer-todo-7jt6: a create the server rejects as invalid skips its line; later writes land; it is sent again once the line changes", async () => {
+    const w = await world();
+    const b = link(w, { title: "B" });
+    await run(w);
+    const c = w.store.seed(w.target, task({ title: "C" }));
+    w.store.edit(b.guid, { title: "B2" });
+    w.remote.fault({ op: "create", error: "invalid" });
+    const r = await run(w);
+    deep([r.halted, r.errors, r.counts.skipped, r.warnings?.filter((t) => t.includes('"C"')).length], [undefined, [], 1, 1]);
+    eq(rt(w, b.id).title, "B2", "the later update lands");
+    reset(w);
+    const r2 = await run(w);
+    deep([r2.counts.skipped, r2.warnings, w.remote.calls.filter((x) => x === "create")], [1, undefined, []]);
+    w.store.edit(c, { title: "C2" });
+    reset(w);
+    await run(w);
+    deep(w.remote.calls.filter((x) => x === "create"), ["create"]);
+  });
+
+  it("thymer-todo-7jt6: an update the server rejects as invalid keeps the link; Vikunja's side syncs; it is sent again once the write changes", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    await run(w);
+    w.store.edit(a.guid, { title: "A2" });
+    w.remote.edit(a.id, { due: "2030-01-01" });
+    w.remote.fault({ op: "update", error: "invalid" });
+    const r = await run(w);
+    deep([r.halted, r.counts.skipped, lt(w, a.guid).due, w.store.line(a.guid)?.meta?.vikunjaId], [undefined, 1, "2030-01-01", a.id]);
+    reset(w);
+    await run(w);
+    deep(w.remote.calls.filter((x) => x === "update"), []);
+    w.store.edit(a.guid, { title: "A3" });
+    reset(w);
+    await run(w);
+    deep(w.remote.calls.filter((x) => x === "update"), ["update"]);
+  });
+
   it("thymer-todo-ve6: a refused unpark or attachment write is not tried again until its task changes", async () => {
     for (const path of ["match", "restore", "attachment"]) {
       const w = await world();

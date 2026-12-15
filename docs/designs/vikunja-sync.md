@@ -990,7 +990,9 @@ A refused configuration save shows "Thymer did not save the configuration."
     from another origin), auth (401, or 403 on a read: syncing stops until the
     token changes), forbidden (403 on a write: the task's project is shared
     read-only; that task is skipped with one warning, and the run goes on),
-    rate (429), missing (404), server (every other status, such as
+    invalid (400, 412, 413 or 422 on a write: the server rejects the write for
+    its task, such as a label over 250 characters; skipped like forbidden, and
+    not sent again until the write or the task changes), rate (429), missing (404), server (every other status, such as
     400, 409, 422 or 5xx; a timeout; an answer of the wrong shape). A rejection
     of a token that is replaced by now stops nothing. One
     exception: a 403 on a per-task read (get, update, park, remove) means the
