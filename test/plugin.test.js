@@ -396,6 +396,20 @@ describe("status bar with two pairs (thymer-todo-b2s)", () => {
     assert.match(String(shown.at(-1)), /^Vikunja: Work: Sync failed \(server\): HTTP 500$/);
   });
 
+  test("a lease or cancelled halt leaves the bar as it is: a failed pair or a rejected token stays (thymer-todo-7tec)", async () => {
+    const [a, b] = [pair("a"), pair("b")];
+    const p = make([a, b]);
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Work" }] };
+    /** @type {string[]} */ const shown = [];
+    p.bar = { setLabel: (/** @type {string} */ s) => shown.push(s), setTooltip() {} };
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [{ class: "server", message: "HTTP 500" }] }), false);
+    for (const halted of ["lease", "cancelled"]) await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", halted, errors: [] }), false);
+    assert.match(String(shown.at(-1)), /^Vikunja: Work: Sync failed \(server\): HTTP 500$/);
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [] }), false);
+    await p.setStatus("Token rejected: syncing stops until the token changes");
+    await p.exec(b, "full", async () => ({ kind: "full", mode: "apply", halted: "lease", errors: [] }), false);
+    assert.equal(shown.at(-1), "Vikunja: Token rejected: syncing stops until the token changes");
+  });
 });
 
 describe("device storage (bj6.30)", () => {
@@ -1339,9 +1353,11 @@ describe("the halt texts of the server check and the unload (bj6.196, bj6.209)",
     test(halted, async () => {
       const a = pair("a");
       const p = make([a]);
-      await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [], halted, reason }), false);
-      assert.match(p.lastText, re);
-      assert.doesNotMatch(p.lastText, /halted:/);
+      const body = async () => ({ kind: "full", mode: "apply", errors: [], halted, reason, counts: {} });
+      // an unload leaves the bar as it is (thymer-todo-7tec): its text is the command's toast
+      const text = halted === "cancelled" ? (await p.runCommand(a, body), String(toasts.at(-1)?.message)) : (await p.exec(a, "full", body, false), p.lastText);
+      assert.match(text, re);
+      assert.doesNotMatch(text, /halted:/);
     });
   }
 });
