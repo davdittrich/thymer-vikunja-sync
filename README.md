@@ -5,8 +5,8 @@ of a collection in step with a project in [Vikunja](https://vikunja.io), the
 open-source task manager that you can run yourself. Add, edit, complete or
 delete a task on either side, and the plugin carries the change to the other.
 
-* Syncs titles, completion, due and start dates, labels, descriptions and
-  subtasks.
+* Syncs titles, completion, due and start dates, labels and descriptions.
+  Also syncs subtasks, priority and attachments.
 * Merges field by field. If the same field changes on both sides, you pick the
   value, or the plugin follows the side you prefer.
 * Stops before a mass deletion, and records each deletion so you can restore
@@ -19,14 +19,18 @@ yet. Plugin ID: `davdittrich.vikunja-sync`. License: [MIT](LICENSE).
 
 ## Status
 
-Version 0.1.0 passed its live run against a Vikunja 2.8.0 server, and the unit
-tests pass. All six journeys of the [live-run script](docs/live-run.md) passed:
-first sync, a Thymer task reaching Vikunja, the same field changed on both
-sides, a task deleted by mistake, a mass deletion and a server that blocks the
-plugin.
+This is version 0.2.0. The live run covers tag v0.1.0 only. No feature or
+behaviour change after that tag has run live; the unit tests pass for all of
+them. The list follows below, under
+[Not run live since v0.1.0](#not-run-live-since-v010).
+
+Tag v0.1.0 passed its live run against a Vikunja 2.8.0 server. All six journeys
+of the [live-run script](docs/live-run.md) passed: first sync, a Thymer task
+reaching Vikunja, the same field changed on both sides, a task deleted by
+mistake, a mass deletion and a server that blocks the plugin.
 
 The first five journeys ran again on 2026-12-13 in the desktop app, with a
-script that drove the plugin. Version 0.1.0 differs from that build only in the
+script that drove the plugin. Tag v0.1.0 differs from that build only in the
 redraw of an open settings panel and in the status text after an audit. The
 sixth journey and the web app were last checked on 2026-12-12.
 
@@ -39,6 +43,128 @@ Not verified:
 
 The "Results" tables of the [design](docs/designs/vikunja-sync.md) list the
 rest.
+
+### Not run live since v0.1.0
+
+These changes came after tag v0.1.0 (`git log v0.1.0..HEAD`). None of them ran
+against a live Thymer workspace or Vikunja server.
+
+New features:
+
+* One note per Vikunja task, and the move of old task lines into notes at load
+  (76a1ef1).
+* The plugin's own data collection for its records (39b62a4).
+* Table and board views with their fields (9a07244), and the calendar view
+  (93eb3f5).
+* Priority both ways (0555aa7), assignees from Vikunja (89d766b) and
+  attachments both ways (c51655d).
+* History lines in the settings panel (6dca0f5).
+* A single date on a line is the due date (8b47538).
+
+Notes, fields and views:
+
+* The note follows its task after a title conflict (05ab383). An emptied note
+  stays when it holds your field values (8937f05), or when something links to
+  it (cc64cfb).
+* No empty note stays after a crash while a note is made or a migration runs
+  (cb73a64, 12cb935, d5c2d8d).
+* The meta is written when the note cannot be renamed (574d364). Link writes
+  continue when a status field cannot be set (543397d).
+* Fields are stamped when a conflict is logged (201cb26). A returning line
+  does not read another task's field values (f0175e6).
+* Your own status choices (5273123), your own fields with a `vs_` ID
+  (4f7ac83) and the views and fields you delete (202f61b) stay as they are.
+* A refused field write stays pending and its field stays editable (7938ae8).
+* A note's fields go to the task that stays when its main task moves out
+  (ec098b2).
+
+Migration, records and leases:
+
+* Plugin records stay out of your collection (39b62a4). Lines indented under
+  the old reserved line stay (adb5f4b).
+* The winning state claim survives migration (c7282b7). An unmarked data
+  collection is found by its role claims (36373c1). Every role record is read,
+  not only the winning one (304cecf).
+* Old conflict and deletion entries are written again as text lines
+  (7642d69). Half-done log rewrites show each entry once (988257c), and old
+  log lines go only after their copy holds the entry (3141093, bffd64f).
+* A load takes the pair lease only when something must move (6d5aa2b), and a
+  long migration renews it (80f24fd). A migration that another holder blocks
+  is retried and reported (bbe5ba8).
+* What two devices each logged is acted on once (409fb90).
+* After a torn scan, a read takes its lines from the second scan (bb2bf3f).
+
+Dates and priority:
+
+* A lone date keeps its role, its field and its other role apart
+  (2058c64, 27cc93a, c709db2, c889757).
+* A start that the line cannot show stays in its field (6bd7620). The start
+  stays on a parked line (75060ce), in a stopped restore (f318b14) and when
+  the links are forgotten (4e0bd56).
+* A start that 0.1.0 cleared stays cleared (a413ec5). A 0.1.0 line that
+  Thymer refused to mark is not written (9a765ef).
+* A due time in the repeated hour of a clock change keeps its instant
+  (fd5d537).
+* Every created task states its priority (a231f43). The priority stays on a
+  line whose link is dropped (fa4ca3d) and in a restore's mark (6b75cab).
+  A waiting conflict's base keeps the start and the priority (042ea72).
+
+Sync rules:
+
+* A task that is still there is never treated as deleted (9a9b333). A gone
+  line that turns up elsewhere is parked, not deleted (c29590e).
+* A missing line waits for a time after a migration, never for good
+  (bc13aa9, 3df913f). The wait ends when a read shows the line, and an Audit
+  keeps it (fa325b8, c4ca9cb, 9a22b74, 6ffd6b5).
+* In delete mode, a task whose line this load never saw waits before it is
+  deleted (c2bbdbd). A stale removal keeps its link, so the next run deletes
+  at once (12a3b47). A delete-mode removal compares the task first (e89b284).
+* Vikunja's assignees overwrite an edit in their field (676b2ed). A created
+  task's base states empty assignees (ef1c172).
+* The survivor of a task lost in Vikunja keeps its parent (fe13b95). A base
+  parent that left the pair reads as no parent (8c5d9a3).
+* History rows are trimmed by the time they were logged (396c952).
+* An interrupted create is adopted without a label or parent conflict
+  (88a8974).
+* A marker is written alone, whatever fields changed meanwhile (aeb5a1e).
+
+Descriptions:
+
+* A Thymer edit keeps links, images and checklists in the Vikunja text
+  (7b15853).
+* HTML entities are decoded in a description with no tag (6b618ce).
+* A plain description is written whole when a partial rewrite reads back
+  otherwise (1b0ae48).
+
+Attachments:
+
+* A file line is stamped with the file it was made from (96aea34). An
+  attachment is claimed only when its bytes match (e5e0b35).
+* No attachment goes to a task outside the pair's project (19a4346), and none
+  comes from a task moved to another project (4f6bc63).
+* An attachment is deleted only for a line this device saw go (f015d8c).
+* A note with a file below it stays in the description (5d471fb).
+* Downloads stop at 20 MB, and a too big file is not fetched again
+  (28661cf, 6b80fd8).
+* An attachment that a file replaced stays until that file is up (e1d6f6a).
+* The file plan is checked again under the lease (88ca1ac, 1e23756, bf15898),
+  and the lease is checked after each upload and answer (1ee2f5f, 45a5f33).
+  No stamp follows a lost lease, and a late upload is claimed (16262e5).
+* A run writes only its own changes to a task's known attachments (db9a6a5). A
+  file moved to another task stays when a stale delete runs (4105c5b).
+* The cached attachment keys of a task whose link is gone are dropped
+  (50d053b).
+* Fewer reads: each same-named file once (4063e39), each attachment once for
+  a dry run and its apply (334f3ba), the pair once per run (50e8589).
+
+Read-only projects, the panel and the timer:
+
+* A write that a read-only project refuses is skipped, not a halt (4612b59).
+  The pair still links (c098e48). The write is not tried again until its task
+  changes (7c70b22), and this holds for unparks and attachments too
+  (4fde604).
+* The project picker sends no rejected token (2c2cd38).
+* One run starts per return to the window (c1d1578).
 
 ## One note per task
 
@@ -75,8 +201,11 @@ It also adds the views "Table", "Board" and "Calendar", with the board grouped
 by status and the calendar set to "Vikunja due".
 After an upgrade, a load does the same for a collection that has none of these
 fields. A collection that has the older fields gets the newer two, once, also
-in those views. Your own fields and views stay as they are. A view or field
-of the plugin that you delete stays deleted at the next load.
+in those views. A load adds no view to it, so a collection made before the
+calendar view gets that view only from Activate pair.
+
+Your own fields and views stay as they are. A view or field of the plugin that you delete stays deleted
+at the next load. Activate pair adds it again.
 
 One more field, "Vikunja line", stands in no view: it records which task the
 other fields show. Leave it alone.
@@ -166,6 +295,22 @@ Without the last group, tasks sync and attachments do not. The plugin says so
 once.
 
 Revoke the token when you stop using the plugin.
+
+## A project you may only read
+
+If the project is shared with your Vikunja user read-only, Vikunja refuses the
+plugin's writes there. The plugin skips each refused task, and the run goes on.
+Once per load, the status bar warns that Vikunja refused a write and names the
+project.
+
+* Changes made in Vikunja still reach Thymer, and the line still links to its
+  task.
+* A refused field keeps its last synced value as the base, so your Thymer edit
+  stays and no history line is written for it.
+* A refused delete or park removes nothing and writes no tombstone.
+* Uploads and deletions of attachments for the task are skipped too.
+* The plugin does not try a refused task again until the task changes in
+  Vikunja or the plugin loads again.
 
 ## Settings
 
@@ -336,6 +481,11 @@ text: a link target, an image, a heading or a checklist. Then the plugin keeps
 the Vikunja text and shows a conflict, whatever side the pair prefers. "Keep
 Thymer" writes your text, and the changed parts lose their formatting.
 
+In rare cases the rewritten paragraphs would not read back as your text, for
+example after an indent change. Then the plugin writes the whole description
+anew if it holds only plain paragraphs. Otherwise it shows the conflict, and
+"Keep Thymer" writes the whole description as plain text.
+
 From Vikunja to Thymer only:
 
 * assignees, in the text field "Vikunja assignees" of a note's first top-level
@@ -407,9 +557,13 @@ tombstone is unticked, a retry for the same deleted line adds no second one.
 * **flag** (default). A task deleted on one side stays on the other side and
   gets the reserved tag or label above.
 * **delete**. The deletion reaches the other side. Child task lines move up
-  one level first. A Thymer line deleted while the plugin was off reaches
-  Vikunja after the plugin has found it missing for 10 minutes. Until then,
-  the line may still be on its way from another device.
+  one level first. A Thymer line that this load of the plugin never linked,
+  for example one deleted while the plugin was off, reaches Vikunja only after
+  this load has found it missing for 10 minutes. Until then, the line may still
+  be on its way from another device. A reload starts the wait again.
+
+For a day after a load moved task lines into notes, a missing line waits the
+same 10 minutes in both modes.
 
 **Breaker.** If one run would delete or park more than
 `max(3, 10 % of the linked tasks)` tasks, the run stops before it writes.
@@ -590,7 +744,8 @@ The build uses the Thymer plugin SDK files from commit
 
 ## Known limits
 
-* **Not run live.** Nothing ran on iOS or Android. Three SDK uses are still
+* **Not run live.** Nothing after tag v0.1.0 ran live, as
+  [Status](#status) says. Nothing ran on iOS or Android. Three SDK uses are still
   unverified or partly verified: reading the open collection and setting the
   calendar view's date field are marked "unverified SDK call", and of the focus
   and visibility events one fired live, which one is not recorded. See the
