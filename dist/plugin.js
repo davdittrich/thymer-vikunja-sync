@@ -2097,33 +2097,7 @@ var plugins = (() => {
   var taskRole = /* @__PURE__ */ __name((claim) => !claim || claim.role === "target", "taskRole");
   var inScope = /* @__PURE__ */ __name((s) => s.inPair && taskRole(s.claim), "inScope");
 
-  // src/thymer.js
-  var guarded = /* @__PURE__ */ __name((op, fn) => async (...a) => {
-    try {
-      return await fn(...a);
-    } catch (e) {
-      throw typeof e === "object" && e !== null && /** @type {any} */
-      e.class === "store" ? e : storeError(op, e instanceof Error ? e.message : String(e));
-    }
-  }, "guarded");
-  var shown = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "shown");
-  function knownOn(line) {
-    const k = json(line.props?.[KNOWN_KEY]);
-    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger), ...typeof k.at === "number" ? { at: k.at } : {} } } : {};
-  }
-  __name(knownOn, "knownOn");
-  function stampOf(line) {
-    const s = json(line.props?.[ATTACHMENT_KEY]);
-    return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
-  }
-  __name(stampOf, "stampOf");
-  async function fileOf(line) {
-    const blob = await line.getBlob().catch(() => null);
-    const s = stampOf(line);
-    const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
-    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null, ...s && id === null ? { was: s.id } : {} };
-  }
-  __name(fileOf, "fileOf");
+  // src/thymer-fields.js
   var FIELD_KEYS = (
     /** @type {const} */
     ["status", "due", "start", "labels", "priority", "assignees"]
@@ -2228,6 +2202,129 @@ var plugins = (() => {
     const t = combine(task, fields, markOf(line, rec), own);
     return own && task.assignees !== void 0 && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
   }, "combined");
+  function createFields(sdk, { collection, linesNoting, notMain }) {
+    async function addViews(op, pair, upgrade = false) {
+      const col = await collection(pair);
+      const next = completed(
+        /** @type {any} */
+        col.getConfiguration(),
+        upgrade
+      );
+      if (next) ok(op, [await col.saveConfiguration(next)]);
+    }
+    __name(addViews, "addViews");
+    async function mirror(rec, o) {
+      try {
+        await mirrorNow(rec, o);
+      } catch {
+      }
+    }
+    __name(mirror, "mirror");
+    async function mirrorNow(rec, { guid, meta, anew } = {}) {
+      if (guid !== void 0 && await notMain(rec, guid)) return;
+      const lines = await linesNoting(rec);
+      const line = mainOf(lines);
+      if (!line || guid !== void 0 && line.guid !== guid) return;
+      const now = meta ?? readMeta(line.props?.[META_KEY]);
+      const base = now?.base;
+      const read = readLine(sdk, line, [], base).task;
+      const mark = anew ? null : markOf(line, rec);
+      const fields = readFields(rec, sdk.DateTime, base);
+      if (!Object.keys(fields).length) return;
+      const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
+      const own = !anew && ownFields(line, rec);
+      const want = combine(task, fields, mark, own);
+      const to = (
+        /** @type {Record<string, any>} */
+        asFields(want)
+      );
+      if (to.priority === void 0) to.priority = own ? fields.priority : null;
+      if (to.assignees === void 0) to.assignees = own ? fields.assignees : "";
+      const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
+      for (const k of tried) {
+        try {
+          writeField(rec, k, to[k], sdk.DateTime);
+        } catch {
+        }
+      }
+      const token = lineToken(rec);
+      if (token && token.text() !== line.guid) token.set(line.guid);
+      let segments = (
+        /** @type {Seg[]} */
+        line.segments
+      );
+      if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
+      if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
+      const jobs = [];
+      if (!same(segments, line.segments)) jobs.push(line.setSegments(
+        /** @type {any} */
+        segments
+      ));
+      if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
+      ok("setMeta", await Promise.all(jobs));
+      const held = (
+        /** @type {Record<string, any>} */
+        readFields(rec, sdk.DateTime, base)
+      );
+      const failed = tried.filter((k) => !same(held[k], to[k]));
+      const after = readLine(
+        sdk,
+        /** @type {PluginLineItem} */
+        /** @type {unknown} */
+        { segments, getTaskStatus: /* @__PURE__ */ __name(() => null, "getTaskStatus") },
+        [],
+        base
+      ).task;
+      const shown2 = asFields(
+        /** @type {Task} */
+        untitled(after, now, line.props?.[META_KEY]) ?? after
+      );
+      const mine = JSON.stringify({
+        rec: rec.guid,
+        ...held,
+        ...userStatus(held.status) ? { status: "open" } : {},
+        ...Object.fromEntries(
+          /** @type {const} */
+          ["start", "due", "priority"].filter((k) => k in held).map((k) => [k, shown2[k]])
+        ),
+        ...Object.fromEntries(failed.map((k) => [k, to[k]])),
+        ...failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}
+      });
+      if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
+      for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
+    }
+    __name(mirrorNow, "mirrorNow");
+    return { mirror, addViews };
+  }
+  __name(createFields, "createFields");
+
+  // src/thymer.js
+  var guarded = /* @__PURE__ */ __name((op, fn) => async (...a) => {
+    try {
+      return await fn(...a);
+    } catch (e) {
+      throw typeof e === "object" && e !== null && /** @type {any} */
+      e.class === "store" ? e : storeError(op, e instanceof Error ? e.message : String(e));
+    }
+  }, "guarded");
+  var shown = /* @__PURE__ */ __name((v) => typeof v === "string" ? v : JSON.stringify(v), "shown");
+  function knownOn(line) {
+    const k = json(line.props?.[KNOWN_KEY]);
+    return Number.isInteger(k?.vid) && Array.isArray(k.ids) ? { known: { vid: k.vid, ids: k.ids.filter(Number.isInteger), ...typeof k.at === "number" ? { at: k.at } : {} } } : {};
+  }
+  __name(knownOn, "knownOn");
+  function stampOf(line) {
+    const s = json(line.props?.[ATTACHMENT_KEY]);
+    return Number.isInteger(s?.id) && typeof s.blob === "string" ? s : null;
+  }
+  __name(stampOf, "stampOf");
+  async function fileOf(line) {
+    const blob = await line.getBlob().catch(() => null);
+    const s = stampOf(line);
+    const id = s && (!blob || s.blob === blob.guid) ? s.id : null;
+    return { guid: line.guid, name: blob?.fileName ?? null, size: blob?.fileSize ?? 0, id, blob: blob?.guid ?? null, ...s && id === null ? { was: s.id } : {} };
+  }
+  __name(fileOf, "fileOf");
   async function collectionOf(data, pair) {
     const col = (await data.getAllCollections()).find((c) => c.getGuid() === pair.collectionGuid);
     if (!col) throw storeError("scan", `collection ${pair.collectionGuid} not found`);
@@ -2384,97 +2481,6 @@ var plugins = (() => {
       return copy;
     }
     __name(asText, "asText");
-    async function addViews(op, pair, upgrade = false) {
-      const col = await collection(pair);
-      const next = completed(
-        /** @type {any} */
-        col.getConfiguration(),
-        upgrade
-      );
-      if (next) ok(op, [await col.saveConfiguration(next)]);
-    }
-    __name(addViews, "addViews");
-    async function mirror(rec, o) {
-      try {
-        await mirrorNow(rec, o);
-      } catch {
-      }
-    }
-    __name(mirror, "mirror");
-    async function mirrorNow(rec, { guid, meta, anew } = {}) {
-      if (guid !== void 0 && await notMain(rec, guid)) return;
-      const lines = await linesNoting(rec);
-      const line = mainOf(lines);
-      if (!line || guid !== void 0 && line.guid !== guid) return;
-      const now = meta ?? readMeta(line.props?.[META_KEY]);
-      const base = now?.base;
-      const read = readLine(sdk, line, [], base).task;
-      const mark = anew ? null : markOf(line, rec);
-      const fields = readFields(rec, sdk.DateTime, base);
-      if (!Object.keys(fields).length) return;
-      const task = untitled(read, now, line.props?.[META_KEY]) ?? read;
-      const own = !anew && ownFields(line, rec);
-      const want = combine(task, fields, mark, own);
-      const to = (
-        /** @type {Record<string, any>} */
-        asFields(want)
-      );
-      if (to.priority === void 0) to.priority = own ? fields.priority : null;
-      if (to.assignees === void 0) to.assignees = own ? fields.assignees : "";
-      const tried = FIELD_KEYS.filter((k) => k in fields && !same(fields[k], to[k]) && !(k === "status" && userStatus(fields[k]) && to[k] === "open"));
-      for (const k of tried) {
-        try {
-          writeField(rec, k, to[k], sdk.DateTime);
-        } catch {
-        }
-      }
-      const token = lineToken(rec);
-      if (token && token.text() !== line.guid) token.set(line.guid);
-      let segments = (
-        /** @type {Seg[]} */
-        line.segments
-      );
-      if (want.start !== task.start || want.due !== task.due) segments = setDates(segments, want.start, want.due, sdk.DateTime);
-      if (!same(want.labels, task.labels)) segments = setLabels(segments, want.labels);
-      const jobs = [];
-      if (!same(segments, line.segments)) jobs.push(line.setSegments(
-        /** @type {any} */
-        segments
-      ));
-      if (want.done !== task.done) jobs.push(line.setTaskStatus(want.done ? "done" : "none"));
-      ok("setMeta", await Promise.all(jobs));
-      const held = (
-        /** @type {Record<string, any>} */
-        readFields(rec, sdk.DateTime, base)
-      );
-      const failed = tried.filter((k) => !same(held[k], to[k]));
-      const after = readLine(
-        sdk,
-        /** @type {PluginLineItem} */
-        /** @type {unknown} */
-        { segments, getTaskStatus: /* @__PURE__ */ __name(() => null, "getTaskStatus") },
-        [],
-        base
-      ).task;
-      const shown2 = asFields(
-        /** @type {Task} */
-        untitled(after, now, line.props?.[META_KEY]) ?? after
-      );
-      const mine = JSON.stringify({
-        rec: rec.guid,
-        ...held,
-        ...userStatus(held.status) ? { status: "open" } : {},
-        ...Object.fromEntries(
-          /** @type {const} */
-          ["start", "due", "priority"].filter((k) => k in held).map((k) => [k, shown2[k]])
-        ),
-        ...Object.fromEntries(failed.map((k) => [k, to[k]])),
-        ...failed.length ? { pending: Object.fromEntries(failed.map((k) => [k, held[k]])) } : {}
-      });
-      if (mine !== line.props?.[FIELDS_KEY]) ok("setMeta", [await line.setMetaProperty(FIELDS_KEY, mine)]);
-      for (const l of lines) if (l.guid !== line.guid && stampOn(l, rec)) ok("setMeta", [await l.setMetaProperty(FIELDS_KEY, null)]);
-    }
-    __name(mirrorNow, "mirrorNow");
     const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
       const m = readMeta(l.props?.[META_KEY]);
       if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
@@ -2570,6 +2576,7 @@ var plugins = (() => {
       return false;
     }
     __name(notMain, "notMain");
+    const { mirror, addViews } = createFields(sdk, { collection, linesNoting, notMain });
     let blanks = /* @__PURE__ */ new Map();
     async function spareFor(pair, name) {
       for (const r of blanks.get(name) ?? []) if (await inCollection(pair, r.guid, true) && await isSpare(r)) return r;
