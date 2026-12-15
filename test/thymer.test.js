@@ -192,7 +192,9 @@ function fakeSdk() {
           },
         };
       }),
-      getLineItems: async () => {
+      getLineItems: async (/** @type {boolean} */ expand) => {
+        // the real default includes referenced lines (types.d.ts), which the stand-in does not model (thymer-todo-t8n)
+        if (expand !== false) throw new Error("references not modelled");
         reads.getLineItems++;
         const all = flat(guid);
         reads.lineSnapshots += all.length;
