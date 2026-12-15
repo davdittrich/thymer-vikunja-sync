@@ -216,12 +216,11 @@ function fakeSdk() {
     getConfiguration: () => structuredClone(c.conf),
     saveConfiguration: async (/** @type {any} */ conf) => write("saveConfiguration", c.guid, () => { c.conf = structuredClone(conf); return true; }),
     getAllRecords: async () => (reads.getAllRecords++, [...recs.values()]).filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
-    createRecord: (/** @type {string} */ name) => {
-      if (inject.get("createRecord") === null) return null;
+    createRecord: (/** @type {string} */ name) => write("createRecord", c.guid, () => {
       const g = gid("r");
       recs.set(g, { guid: g, name, col: c.guid, kids: new Map() });
       return g;
-    },
+    }),
   });
 
   /** @param {string} fileName @param {string} contentType @param {ArrayBuffer} bytes @param {number} [fileSize] the size is a client's hint */
