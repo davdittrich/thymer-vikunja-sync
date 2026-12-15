@@ -2690,10 +2690,12 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     s.e.remote.edit(a.id, { due: "2026-03-08" });
     await s.run();
     s.w.t.refuse();
-    await s.w.store.setLease(s.w.pair, { instance: "other", until: Date.now() + 60_000 });
+    s.e.remote.edit(a.id, { title: "B" }); // a pending field alone plans no write, so the run would take no lease
+    // the engine's clock, not Date.now(): a lease it reads as expired holds nothing back (thymer-todo-ig8)
+    await s.w.store.setLease(s.w.pair, { instance: "other", until: s.e.box.t + 60_000 });
     s.w.t.reset();
     s.e.remote.resetCounters();
-    await s.e.go();
+    assert.equal((await s.e.go()).halted, "lease");
     assert.deepEqual([s.w.t.calls, s.e.remote.writes], [[], 0]);
   });
 
