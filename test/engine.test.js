@@ -430,31 +430,27 @@ async function createStep(out, prefer, exit, k, reedit) {
 
 /**
  * A loss and its restore: `side` deletes the task (Thymer its line, Vikunja its task) under `mode`; `half`: the park
- * ended after its label landed (400 at its description write). The user ticks the tombstone, the restore ends early at
- * `exit` (write request `k`), `reedit` changes the title between runs, then a new load runs without faults. After each
- * run, a tombstone is gone only when a live line holds the task again and no task is left parked; at the end there is
- * one line and one task, linked both ways, with the user's last title and no tombstone.
+ * ended after its label landed (400 at its description write). The exit fires in `phase`: the park or delete of the
+ * loss, or the restore after the user ticks its tombstone; `reedit` changes the title between that run and a new load
+ * without faults. After each run a task the sync parked or deleted has its tombstone, and a tombstone goes only when a
+ * live line holds the task again with no task left parked; at the end there is one line and one task, linked both
+ * ways, with the user's last title and no tombstone.
  * @param {{ fired: boolean }} out @param {{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }} loss
- * @param {Exit} exit @param {number} k @param {"none" | "thymer" | "vikunja"} reedit
+ * @param {"park" | "restore"} phase @param {Exit} exit @param {number} k @param {"none" | "thymer" | "vikunja"} reedit
  */
-async function restoreStep(out, { side, mode, half }, exit, k, reedit) {
-  const at = `restore of a ${side} deletion in ${mode} mode${half ? " after a half park" : ""}, ${exit} at write ${k}, re-edit ${reedit}`;
+async function lossStep(out, { side, mode, half }, phase, exit, k, reedit) {
+  const at = `${phase} of a ${side} deletion in ${mode} mode${half ? " after a half park" : ""}, ${exit} at write ${k}, re-edit ${reedit}`;
   const w = await world({ pair: { deleteMode: mode } });
   const v = exitWorld(w);
   const a = w.store.seed(w.target, task({ title: "T", labels: ["a"] }));
   await v.go();
   const id = /** @type {number} */ (w.store.line(a)?.meta?.vikunjaId);
-  if (side === "thymer") w.store.deleteLine(a);
-  else v.server.remove(id);
-  if (half) v.arm(3, 400); // the park's label landed, its description write is refused: the marker stays
-  await v.go();
-  v.disarm();
   const want = { title: "T", due: /** @type {string | null} */ (null) };
   const tasks = async () => (await v.user.list(1)).tasks;
   const live = () => w.store.tasks(w.pair).filter((l) => !l.reserved.length);
   const tombs = () => w.store.entries(w.pair, "tombstone");
-  assert.ok(tombs().length, `${at}: the loss is logged`);
-  w.store.tick(w.pair, "tombstone", true, (e) => e.guid === a);
+  let ticked = false;
+  let gone = false;
   v.edit.vikunja = () => {
     if (!v.server.raw(id)) return;
     v.server.edit(id, { due_date: "2026-04-04T12:00:00Z" });
@@ -466,38 +462,72 @@ async function restoreStep(out, { side, mode, half }, exit, k, reedit) {
     w.store.edit(l.guid, { due: "2026-05-05" });
     want.due = "2026-05-05";
   };
-  /** A tombstone goes only when a live line holds the task again and no task is left parked. @param {string} run */
+  /** A task the sync parked or deleted keeps its tombstone; a ticked one goes only once a live line holds the task again
+   * and no task is left parked. @param {string} run */
   const check = async (run) => {
-    if (tombs().length) return;
-    const parked = (await tasks()).filter((t) => t.reserved.length);
-    assert.ok(live().length === 1 && !parked.length, `${at}, ${run}: the tombstone is gone, the task is not restored`);
+    const rows = tombs();
+    if (rows.some((r) => r.picked === true) || ((!ticked || gone) && rows.length)) return; // a task another user deleted is a loss of its own
+    const ts = await tasks();
+    const untouched = !ticked && side === "thymer" && ts.some((t) => t.id === id && !t.reserved.length); // nothing removed
+    assert.ok(untouched || (live().length === 1 && !ts.some((t) => t.reserved.length)), `${at}, ${run}: the tombstone is gone, the task is not restored`);
   };
-  v.arm(k, exit);
-  await v.go();
-  out.fired = v.hit;
-  const gone = v.gone; // another user deleted the task: a loss of its own
-  v.disarm();
-  await check("run 1");
-  const [l] = live();
-  const t = (await tasks())[0];
-  // A halt after the task landed writes no base (design: Early exits): an edit before the next run reads as a conflict.
-  const nobase = (exit === "lease" || exit === "cancel") && out.fired && t !== undefined && l !== undefined && l.meta?.vikunjaId !== t.id;
-  /** The title each side holds after the edit. */ const titles = ["T", "T"];
-  if (reedit === "thymer" && l) {
-    w.store.edit(l.guid, { title: "L2" });
-    want.title = titles[0] = "L2";
-  } else if (reedit === "vikunja" && t) {
-    await v.user.update(t.id, { title: "V2" }, t.task, undefined, 1);
-    want.title = titles[1] = "V2";
+  /** The exit fires in this run when `now`. @param {boolean} now */
+  const go = async (now) => {
+    if (now) v.arm(k, exit);
+    await v.go();
+    if (now) out.fired = v.hit;
+    gone ||= now && v.gone; // another user deleted the task: a loss of its own
+    v.disarm();
+    await check(now ? "the faulty run" : "a later run");
+  };
+  /** The user's edit between runs, then a new load. @returns {Promise<string[]>} the title each side holds after it */
+  const edit = async () => {
+    const [l] = live();
+    const t = (await tasks())[0];
+    /** @type {[string, string]} */ const titles = ["T", "T"];
+    if (reedit === "thymer" && l) {
+      w.store.edit(l.guid, { title: "L2" });
+      want.title = titles[0] = "L2";
+    } else if (reedit === "vikunja" && t) {
+      await v.user.update(t.id, { title: "V2" }, t.task, undefined, 1);
+      want.title = titles[1] = "V2";
+    }
+    v.deps.cache = newCache(); // a new load: what this one skipped is tried again
+    w.box.t += ORPHAN_GRACE_MS; // and it waits for a line it never linked
+    return titles;
+  };
+  if (side === "thymer") w.store.deleteLine(a);
+  else v.server.remove(id);
+  if (half) v.arm(3, 400); // the park's label landed, its description write is refused: the marker stays
+  await go(phase === "park");
+  /** The user restores the loss: each of its tombstone rows gets the tick. */
+  const restore = () => {
+    w.store.tick(w.pair, "tombstone", true);
+    ticked ||= tombs().length > 0;
+  };
+  if (phase === "park") {
+    restore(); // at once: a removal that ended early may still be pending (thymer-todo-1i5a)
+    await edit();
+    await go(false);
+    w.box.t += ORPHAN_GRACE_MS; // in delete mode a new load waits that long for a line it never linked (thymer-todo-9xv)
+    await go(false);
+  } else assert.ok(tombs().length, `${at}: the loss is logged`);
+  restore();
+  let titles = ["T", "T"];
+  let nobase = false;
+  if (phase === "restore") {
+    await go(true);
+    const [l] = live();
+    const t = (await tasks())[0];
+    // A halt after the task landed writes no base (design: Early exits): an edit before the next run reads as a conflict.
+    nobase = (exit === "lease" || exit === "cancel") && out.fired && t !== undefined && l !== undefined && l.meta?.vikunjaId !== t.id;
+    titles = await edit();
   }
-  const waits = nobase && titles[0] !== titles[1]; // under prefer none
-  v.deps.cache = newCache(); // a new load: what this one skipped is tried again
-  w.box.t += ORPHAN_GRACE_MS; // and it waits for a line it never linked
-  await v.go();
-  await check("run 2");
-  await v.go();
-  await check("run 3");
+  await go(false);
+  w.box.t += ORPHAN_GRACE_MS;
+  await go(false);
   if (gone && tombs().length) return; // the deletion is a loss of its own, logged
+  const waits = nobase && titles[0] !== titles[1]; // under prefer none
   const ls = live();
   const ts = await tasks();
   deep([ls.length, ts.length, ts.filter((x) => x.reserved.length).length, tombs().length], [1, 1, 0, 0], `${at}: one line, one task, no tombstone`);
@@ -1942,7 +1972,7 @@ describe("engine", () => {
     await settle(w);
   });
 
-  it("bj6.107: a ticked tombstone does not stand for a new loss: a park retried after the tick logs a fresh one", async () => {
+  it("bj6.107, thymer-todo-1i5a: a restore asked before a failed park is retried takes the task: no park, and a new line links it", async () => {
     const w = await world();
     const s = link(w, { title: "S" });
     await run(w);
@@ -1952,10 +1982,9 @@ describe("engine", () => {
     w.remote.fault(null);
     w.store.tick(w.pair, "tombstone", true); // the user asks to restore before the park was retried
     eq((await run(w)).halted, undefined);
-    const tombs = w.store.entries(w.pair, "tombstone");
-    eq(tombs.length, 1, "the parked task keeps a tombstone to restore from");
-    eq(tombs[0]?.picked, false);
-    deep(w.remote.row(s.id)?.reserved, ["deleted"]);
+    eq(w.store.entries(w.pair, "tombstone").length, 0);
+    const [l] = w.store.tasks(w.pair);
+    deep([w.store.tasks(w.pair).length, l?.meta?.vikunjaId, w.remote.row(s.id)?.reserved, w.remote.row(s.id)?.markerGuid], [1, s.id, [], l?.guid]);
   });
 
   it("bj6.186: a restore line edited while its notes are repaired keeps its mark and tombstone; the next run finishes it", async () => {
@@ -3071,7 +3100,9 @@ describe("engine", () => {
     }
     /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
     const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }, { side: "thymer", mode: "delete" }, { side: "vikunja", mode: "flag" }, { side: "vikunja", mode: "delete" }];
-    for (const loss of losses) await every((out, exit, k, reedit) => restoreStep(out, loss, exit, k, reedit));
+    for (const loss of losses) {
+      for (const phase of /** @type {Array<"park" | "restore">} */ (loss.half ? ["restore"] : ["park", "restore"])) await every((out, exit, k, reedit) => lossStep(out, loss, phase, exit, k, reedit));
+    }
     deep(broken, []);
   });
 

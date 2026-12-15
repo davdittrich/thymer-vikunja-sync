@@ -1536,6 +1536,8 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
   const restoredAs = new Map();
   /** The record a restore put its line in, for the line's tombstone if it is deleted before a run lists it (bj6.315). @type {Map<string, string>} */
   const restoredIn = new Map();
+  /** The tasks a restore links to a new line: the run does not park or delete them for their lost line (thymer-todo-1i5a). @type {Set<number>} */
+  const taken = new Set();
   for (const row of ticked) {
     const e = /** @type {TombstoneEntry} */ (row.entry);
     // Vikunja ID 0: the links were forgotten (bj6.196), and the survivor's parent ID names a task of the old server.
@@ -1607,12 +1609,14 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
         }
         if (cur && cur.projectId !== pair.projectId) cur = null; // moved out of scope: restore a fresh task here (bj6.49)
       }
-      // A parked task is linked to nothing: a park that ended after its label still names the lost line (thymer-todo-wur6).
-      if (cur && cur.markerGuid !== null && !cur.reserved.length) {
+      // A parked task is linked to nothing: a park that ended after its label still names the lost line (thymer-todo-wur6);
+      // so is one whose park or delete has not landed yet (thymer-todo-1i5a).
+      if (cur && cur.markerGuid !== null && cur.markerGuid !== e.guid && !cur.reserved.length) {
         op = "resolve";
         body = drop; // the survivor gained a new link: only mark the tombstone resolved
       } else if (cur) {
         const c = cur;
+        taken.add(c.id);
         body = async () => {
           const { pg, t } = nest(c.task);
           const guid = await createLine(c.id, t, pg, e.recordGuid);
@@ -1654,7 +1658,7 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
     // a fresh memo per restore: a shared one would change the order inside a cycle of tombstones
     steps.push({ stage, depth: stage === 30 ? depth(row, restoredAbove, new Map()) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
   }
-  return { steps, restoredIn };
+  return { steps, restoredIn, taken };
 }
 
 /** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
@@ -1810,7 +1814,7 @@ async function run(pair, deps, opts, rep) {
   // Restores: ticked tombstones, parents first.
   const restores = await restoreSteps(c, w, { tombRows, parkedRemote, waiting });
   steps.push(...restores.steps);
-  const { restoredIn } = restores;
+  const { restoredIn, taken } = restores;
 
   // Deletions, parks and moves; every removal writes its tombstone first.
   /** Lines whose loss was stale: their links stay known, so the next run judges them at once (thymer-todo-b09). @type {Set<string>} */
@@ -1875,6 +1879,7 @@ async function run(pair, deps, opts, rep) {
     lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair, l.task));
   }
   for (const { r, guid, kind } of j.lostLocal) {
+    if (taken.has(r.id)) continue; // its restore links it to a new line in this run (thymer-todo-1i5a)
     const lost = { guid, vikunjaId: r.id, side: /** @type {const} */ ("thymer"), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
     lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid), r);
   }

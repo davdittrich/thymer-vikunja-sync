@@ -1258,6 +1258,7 @@ var plugins = (() => {
     const restoring = new Map(j.liveL.flatMap((l) => l.restores === void 0 ? [] : [[l.restores, l]]));
     const restoredAs = /* @__PURE__ */ new Map();
     const restoredIn = /* @__PURE__ */ new Map();
+    const taken = /* @__PURE__ */ new Set();
     for (const row of ticked) {
       const e = (
         /** @type {TombstoneEntry} */
@@ -1331,11 +1332,12 @@ var plugins = (() => {
           }
           if (cur && cur.projectId !== pair.projectId) cur = null;
         }
-        if (cur && cur.markerGuid !== null && !cur.reserved.length) {
+        if (cur && cur.markerGuid !== null && cur.markerGuid !== e.guid && !cur.reserved.length) {
           op = "resolve";
           body = drop;
         } else if (cur) {
           const c2 = cur;
+          taken.add(c2.id);
           body = /* @__PURE__ */ __name(async () => {
             const { pg, t } = nest(c2.task);
             const guid = await createLine2(c2.id, t, pg, e.recordGuid);
@@ -1374,7 +1376,7 @@ var plugins = (() => {
       if (op === "resolve" && !marked) stage = 80;
       steps.push({ stage, depth: stage === 30 ? depth(row, restoredAbove, /* @__PURE__ */ new Map()) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
-    return { steps, restoredIn };
+    return { steps, restoredIn, taken };
   }
   __name(restoreSteps, "restoreSteps");
   async function run(pair, deps, opts, rep) {
@@ -1511,7 +1513,7 @@ var plugins = (() => {
     }
     const restores = await restoreSteps(c, w, { tombRows, parkedRemote, waiting });
     steps.push(...restores.steps);
-    const { restoredIn } = restores;
+    const { restoredIn, taken } = restores;
     const kept = /* @__PURE__ */ new Set();
     const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look, task) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
@@ -1564,6 +1566,7 @@ var plugins = (() => {
       lose(kind, { side: "thymer", ref: l.guid, title: l.task.title }, lost, (k) => store.park(l.guid, k, pair), () => store.remove(l.guid, pair, l.task));
     }
     for (const { r, guid, kind } of j.lostLocal) {
+      if (taken.has(r.id)) continue;
       const lost = { guid, vikunjaId: r.id, side: (
         /** @type {const} */
         "thymer"
