@@ -579,9 +579,9 @@ here *(unmeasured)*.
     that deletes or parks more than max(3, 10 % of the pair's links) tasks
     stops the run. Then the run takes the pair lease.
 6.  **Execute**: creates (parents first), updates, parent changes, then
-    deletions and parks. Per task, the Vikunja calls run in sequence (task
-    fields, labels, parent) and the base is written once, after all of them
-    succeed. Before each update the adapter re-reads the task and compares it
+    deletions and parks. Per task, the Thymer write comes first. The Vikunja
+    calls follow in sequence: task fields, labels, parent. The base is written
+    once, from what landed (see [Early exits](#early-exits)). Before each update the adapter re-reads the task and compares it
     with the expected values; on a difference it skips the write and leaves
     the task for the next run. A task found gone during an update is also
     left for the next run, whose join and breaker handle it. A park or delete
@@ -609,6 +609,58 @@ move are written after later `await`s.
 When `getLineItem` misses the line, the adapter reads the record once and takes
 the line from that read. On the Vikunja side, an edit between
 the re-read and the update can be overwritten unless Q11 passes.
+
+### Early exits
+
+A step can end before its last write lands (re-diagnosis of
+thymer-todo-wur6, thymer-todo-8v0f, thymer-todo-cm5u):
+
+| Exit | What happened |
+| --- | --- |
+| stale | the task or the line changed, moved or went since the run read it; that side writes nothing |
+| forbidden, invalid | Vikunja refused the write (403, or 400, 412, 413, 422); that request did not land |
+| missing | the task is gone (404) |
+| partial | one of these after an earlier request of the same write landed; the error's `written` holds what landed |
+| thrown | a network, server, rate, auth or store error; the failed request may or may not have landed |
+| halt | the lease is lost, the plugin unloads, or the server moved; no Thymer write may follow |
+
+The records a step can leave behind are the Vikunja task, the Thymer line, the
+base in the line's meta, history rows, conflict rows and tombstones. These rules
+hold at every exit:
+
+1.  An overwritten value keeps a record until the user drops it. A conflict
+    loser keeps its history row once the write of its side may have landed.
+    A parked or deleted task keeps its tombstone.
+2.  The base records only what both sides are known to hold. A field whose
+    write landed takes the value the written side holds now; a parent write
+    that ended between its two requests leaves no parent, and the base says
+    so. A field whose write did not land keeps its base. So a later edit on
+    one side alone syncs with no conflict.
+3.  A tombstone goes when its task is restored or a live line links it again,
+    and at no other time.
+
+One owner keeps rules 1 and 2 for a pair step: `settle` in `mergeSteps`, which
+every end of the step goes through. The Thymer write comes first: its stale
+check can end the step, and then no Vikunja write has landed yet.
+
+| End of a pair step | History rows | Base | Meta |
+| --- | --- | --- | --- |
+| done (a refused Vikunja write also ends here) | dropped for the losers left unwritten | fields that landed move, refused ones keep theirs | written |
+| Thymer write stale | all dropped: nothing landed | unchanged | not written |
+| Vikunja write stale | Vikunja losers dropped | Thymer's fields move | written for a link that exists |
+| task missing | dropped for the losers left unwritten | unchanged | not written |
+| thrown | all kept: the failed request may have landed | fields that landed move | written for a link that exists, best effort |
+| halt | all kept | unchanged | not written |
+
+A link the step makes (a match) is written only once the step is done. A park
+or delete logs its tombstone first and drops it only when nothing was removed:
+the write was stale, or refused before any request landed.
+
+**Limit.** A halt writes no base. The next run reads a field that landed as
+agreed, but an edit of it on either side before then reads as a conflict, or
+the preferred side wins and the other value goes to the history. A parent write
+halted between its requests leaves no parent in Vikunja, which the next run
+reads as a Vikunja edit in the same way. No value is lost.
 
 ### Deletion
 
@@ -1057,9 +1109,10 @@ A refused configuration save shows "Thymer did not save the configuration."
     invalid (400, 412, 413 or 422 on a write: the server rejects the write for
     its task, such as a label over 250 characters; skipped like forbidden, and
     not sent again until the write or the task changes; a write of several
-    requests that fails after some landed names what they overwrote in
-    `written`, and the engine keeps their history rows and a park's tombstone,
-    thymer-todo-3e9m, thymer-todo-61xi), rate (429), missing (404), server (every other status, such as
+    requests that fails after some landed holds what they overwrote in
+    `written`, with the value Vikunja holds now, and the engine keeps their
+    history rows, their base and a park's tombstone, thymer-todo-3e9m,
+    thymer-todo-61xi, thymer-todo-8v0f), rate (429), missing (404), server (every other status, such as
     409 or 5xx, and 400 or 422 on a read; a timeout; an answer of the wrong
     shape). A rejection
     of a token that is replaced by now stops nothing. One
@@ -1172,7 +1225,7 @@ investigated.
 | Server address changed by a member | [token bound to its address](#stored-state) | Never sent unconfirmed | G7 |
 | Token sent in clear text | [HTTPS or loopback only](#vikunja-transport) | No plain-HTTP token on a network | G7 |
 | Partial listing | [any failed read ends the run](#one-sync-run) | No decision on partial data | G2, G3 |
-| Partial write | [base written after all of a task's calls](#one-sync-run) | Finished tasks stay correct | G2 |
+| Partial write | [the base follows what landed](#early-exits) | Finished tasks stay correct | G2 |
 | Interrupted create | [write order and adoption](#identity-the-link) | No duplicate, no erased description | G2, G4 |
 | Duplicate create | [lease, create retried only on rate limit, repair](#identity-the-link) | No lasting duplicate | G2 |
 | Copy and paste | [marker-named line wins](#identity-the-link) | The original keeps its link | G2 |

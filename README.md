@@ -192,7 +192,9 @@ project.
   stays and no history line is written for it. A conflict you resolved for
   that field stays resolved and is applied once Vikunja accepts the write.
 * Vikunja can refuse a write after part of it landed, such as the tags after
-  the title. The history then keeps each Vikunja value that part overwrote.
+  the title. The history then keeps each Vikunja value that part overwrote,
+  and the fields that landed count as synced, so a later edit of one of them
+  syncs with no conflict.
 * A refused delete or park that removed nothing writes no tombstone. A park
   refused after its label landed has parked the task, so its tombstone stays
   and you can restore the task.

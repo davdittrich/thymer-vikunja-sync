@@ -9,6 +9,7 @@
 import { DATE_ONLY, HASHTAG, RESERVED_KINDS, MAX_FILE_BYTES, RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TESTED_VERSION, TIMEOUT_MS, TRANSFER_TIMEOUT_MS, addressForm, comparable, isSafeUrl, isTyped, normalize, redact, same, sameTask, storable, timer } from "./engine.js";
 
 /**
+ * @typedef {import("./engine.js").Task} Task
  * @typedef {import("./engine.js").RemoteTask} RemoteTask
  * @typedef {import("./engine.js").RemoteError} RemoteError
  * @typedef {import("./engine.js").ReservedKind} ReservedKind
@@ -542,9 +543,10 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   /** The caller named the pair's project and the task lies in another one: not the pair's to write. @param {any} raw @param {number} [projectId] */
   const outside = (raw, projectId) => projectId !== undefined && raw.project_id !== projectId;
 
-  /** An error after some requests of a write landed names what they overwrote, so the engine keeps its record
-   * (thymer-todo-3e9m). @param {unknown} e @param {string[]} written @returns {unknown} */
-  const landed = (e, written) => (written.length && isTyped(e) ? { .../** @type {RemoteError} */ (e), written } : e);
+  /** An error after some requests of a write landed names what they overwrote, with the value Vikunja holds now, so the
+   * engine keeps its record and its base (thymer-todo-3e9m, thymer-todo-8v0f).
+   * @param {unknown} e @param {NonNullable<RemoteError["written"]>} written @returns {unknown} */
+  const landed = (e, written) => (Object.keys(written).length && isTyped(e) ? { .../** @type {RemoteError} */ (e), written } : e);
 
   /** @type {VikunjaRemote} */
   const remote = {
@@ -676,11 +678,11 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       if (html !== null) put("description", html + tail, "description");
       // A dropped marker label may be the only place the marker is: write it to the description first (bj6.276).
       else if (marker !== cur.markerGuid || dropMarkerLabel) put("description", withMarker(String(raw.description ?? ""), marker));
-      /** @type {string[]} */ const written = [];
+      /** @type {Partial<Task>} */ const written = {};
       try {
         if (!same(body, raw)) {
           await request("POST", `/tasks/${id}`, { body });
-          written.push(...sent);
+          Object.assign(written, Object.fromEntries(sent.map((f) => [f, changed[/** @type {keyof Task} */ (f)]])));
         }
 
         const relabel = changed.labels !== undefined && !same(changed.labels, cur.task.labels);
@@ -690,16 +692,20 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
           const ids = keep.map((l) => l.id);
           if (relabel) for (const l of /** @type {string[]} */ (changed.labels)) ids.push(await labelId(l));
           await setLabels(id, ids);
-          if (relabel) written.push("labels");
+          if (relabel) written.labels = changed.labels;
         }
 
         if (changed.parent !== undefined && changed.parent !== cur.task.parent) {
-          const have = pairParents(raw);
-          for (const p of have) if (p !== changed.parent) {
+          let left = pairParents(raw);
+          for (const p of [...left]) if (p !== changed.parent) {
             await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
-            written.push("parent");
+            left = left.filter((x) => x !== p);
+            written.parent = left.length ? Math.min(...left) : null; // an old parent is gone, the new one not there yet
           }
-          if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
+          if (changed.parent !== null && !left.includes(changed.parent)) {
+            await addParent(id, changed.parent);
+            written.parent = changed.parent;
+          }
         }
       } catch (e) {
         throw landed(e, written);
@@ -730,7 +736,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         try {
           if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
         } catch (e) {
-          throw landed(e, relabel ? ["labels"] : []); // the task is parked: its tombstone stays (thymer-todo-61xi)
+          throw landed(e, relabel ? { reserved: [...new Set([...toRemote(raw).reserved, kind])] } : {}); // the task is parked: its tombstone stays (thymer-todo-61xi)
         }
       }
       return "done";

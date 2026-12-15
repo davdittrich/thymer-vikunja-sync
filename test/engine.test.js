@@ -205,6 +205,129 @@ function exitWorld(w) {
   return v;
 }
 
+/** @param {unknown} a @param {unknown} b */
+const alike = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** The fields the early-exit property test edits. */
+const EDITED = /** @type {const} */ (["title", "labels", "parent", "due", "start", "description"]);
+
+/**
+ * One pair step under `prefer` that ends early at `exit` (write request `k`), a `reedit` of the labels between runs,
+ * then a new load without faults. After each run: every value the user wrote is on a side, in a history row or in a
+ * conflict row, and every conflict the run reports is logged. At the end, a field the user edited on one side only since
+ * both sides last agreed holds that side's value on both, with no conflict: the base held what both sides held. A halt
+ * (lease, cancel) writes no base (design: Early exits), so a value it wrote on a side counts as an edit there.
+ * @param {{ fired: boolean }} out `fired`: the exit fired @param {Pair["prefer"]} prefer @param {Exit} exit @param {number} k
+ * @param {"none" | "thymer" | "vikunja"} reedit
+ */
+async function pairStep(out, prefer, exit, k, reedit) {
+  const at = `prefer ${prefer}, ${exit} at write ${k}, re-edit ${reedit}`;
+  const w = await world({ pair: { prefer } });
+  const v = exitWorld(w);
+  const [p1, p2] = /** @type {[string, string]} */ (["P1", "P2"].map((title) => w.store.seed(w.target, task({ title }))));
+  const a = w.store.seed(w.target, task({ title: "T", labels: ["a"] }), { parentGuid: p1 });
+  await v.go();
+  const vid = (/** @type {string} */ g) => /** @type {number} */ (w.store.line(g)?.meta?.vikunjaId);
+  const id = vid(a);
+  // A rich description reaches Thymer; Thymer's edit of it waits for a pick, and the user keeps Thymer's text.
+  v.server.edit(id, { description: `<p>see <a href="https://x.example">site</a></p>${v.server.raw(id).description}` });
+  await v.go();
+  w.store.edit(a, { description: "mine" });
+  await v.go();
+  w.store.tick(w.pair, "conflict", "local", (e) => e.field === "description");
+  // A conflict on the title, Thymer's labels and parent, Vikunja's due date.
+  w.store.edit(a, { title: "L", labels: ["b"] });
+  w.store.reparent(a, p2);
+  await v.user.update(id, { title: "R", due: "2026-03-03" }, (await v.user.get(id)).task, undefined, 1);
+  /** @type {Array<{ f: string, side: string, value: unknown }>} The values the user wrote. Under prefer none the pick drops
+   * Vikunja's description; else the history keeps it. */
+  const kept = [
+    { f: "title", side: "thymer", value: "L" }, { f: "title", side: "vikunja", value: "R" }, { f: "labels", side: "thymer", value: ["b"] },
+    { f: "parent", side: "thymer", value: vid(p2) }, { f: "due", side: "vikunja", value: "2026-03-03" },
+    { f: "description", side: "thymer", value: "mine" }, ...(prefer === "none" ? [] : [{ f: "description", side: "vikunja", value: "see site" }]),
+  ];
+  /** @type {Record<string, Record<string, unknown>>} Each side's last value of each field it changed. */
+  const latest = { thymer: { title: "L", labels: ["b"], parent: vid(p2) }, vikunja: { title: "R", due: "2026-03-03" } };
+  /** @type {Record<string, Set<string>>} The sides each field changed on since both last held one value. */
+  const edited = { title: new Set(["thymer", "vikunja"]), labels: new Set(["thymer"]), parent: new Set(["thymer"]), due: new Set(["vikunja"]), start: new Set(), description: new Set() };
+  /** @param {"thymer" | "vikunja"} side @param {string} f @param {unknown} value */
+  const userEdit = (side, f, value) => {
+    kept.splice(0, kept.length, ...kept.filter((x) => !(x.side === side && x.f === f)), { f, side, value });
+    /** @type {Record<string, unknown>} */ (latest[side])[f] = value;
+    edited[f]?.add(side);
+  };
+  v.edit.vikunja = () => {
+    v.server.edit(id, { start_date: "2026-04-04T12:00:00Z" });
+    userEdit("vikunja", "start", "2026-04-04");
+  };
+  v.edit.thymer = () => {
+    w.store.edit(a, { start: "2026-05-05" });
+    userEdit("thymer", "start", "2026-05-05");
+  };
+  /** Each side's values, parents as Vikunja IDs; none for a task that is gone. */
+  const sides = async () => {
+    const l = /** @type {NonNullable<ReturnType<typeof w.store.line>>} */ (w.store.line(a));
+    /** @type {Record<string, any>} */ const thymer = normalize({ ...l.task, parent: l.parentGuid === null ? null : vid(l.parentGuid) });
+    /** @type {Record<string, any>} */ const vikunja = v.server.raw(id) ? (await v.user.get(id)).task : {};
+    return { thymer, vikunja };
+  };
+  /** @param {import("../src/engine.js").Report} r @param {string} run */
+  const check = async (r, run) => {
+    const s = await sides();
+    const rows = [...w.store.entries(w.pair, "history"), ...w.store.entries(w.pair, "conflict")].map((e) => e.entry);
+    for (const { f, side, value } of kept) {
+      const found = alike(s.thymer[f], value) || alike(s.vikunja[f], value) || rows.some((e) => e.field === f && (alike(e.local, value) || alike(e.remote, value)));
+      assert.ok(found, `${at}, ${run}: ${side}'s ${f} ${JSON.stringify(value)} is overwritten with no record`);
+    }
+    return s;
+  };
+  const s0 = await sides();
+  v.arm(k, exit);
+  const r1 = await v.go();
+  out.fired = v.hit;
+  const gone = v.gone;
+  v.disarm();
+  if (gone) kept.splice(0, kept.length, ...kept.filter((x) => x.side === "thymer")); // another user deleted the task
+  const s1 = await check(r1, "run 1");
+  const halt = out.fired && (exit === "lease" || exit === "cancel");
+  for (const f of EDITED) {
+    for (const side of /** @type {const} */ (["thymer", "vikunja"])) {
+      if (!halt || alike(s0[side][f], s1[side][f])) continue;
+      /** @type {Record<string, unknown>} */ (latest[side])[f] = s1[side][f];
+      edited[f]?.add(side);
+    }
+    // Where both sides hold one value now, it is the base: the user's values of that field need no record any more.
+    if (halt || !alike(s1.thymer[f], s1.vikunja[f])) continue;
+    edited[f]?.clear();
+    kept.splice(0, kept.length, ...kept.filter((x) => !(x.f === f && alike(x.value, s1.thymer[f]))));
+  }
+  if (reedit === "thymer") {
+    w.store.edit(a, { labels: ["b2"] });
+    userEdit("thymer", "labels", ["b2"]);
+  } else if (reedit === "vikunja" && !gone) {
+    await v.user.update(id, { labels: ["c"] }, (await v.user.get(id)).task, undefined, 1);
+    userEdit("vikunja", "labels", ["c"]);
+  }
+  v.deps.cache = newCache(); // a new load: what this one skipped is tried again
+  await check(await v.go(), "run 2");
+  const s = await check(await v.go(), "run 3");
+  if (gone) {
+    deep([w.store.line(a)?.reserved, w.store.entries(w.pair, "tombstone").map((e) => e.entry.guid)], [["deleted"], [a]], `${at}: the line is parked, its loss logged`);
+    return;
+  }
+  const open = w.store.entries(w.pair, "conflict").map((e) => e.entry.field);
+  for (const f of EDITED) {
+    const by = /** @type {Set<string>} */ (edited[f]);
+    const [mine, theirs] = [latest.thymer?.[f], latest.vikunja?.[f]];
+    const both = by.size === 2 && !alike(mine, theirs);
+    if (f !== "description" && both && prefer === "none") {
+      deep([s.thymer[f], s.vikunja[f], open.includes(f)], [mine, theirs, true], `${at}: ${f} waits`);
+      continue;
+    }
+    const want = f === "description" ? "mine" : both ? latest[prefer]?.[f] : by.has("thymer") ? mine : by.has("vikunja") ? theirs : s.vikunja[f];
+    deep([s.thymer[f], s.vikunja[f], open.includes(f)], [want, want, false], `${at}: ${f}`);
+  }
+}
+
 /**
  * A loss and its restore: `side` deletes the task (Thymer its line, Vikunja its task) under `mode`; `half`: the park
  * ended after its label landed (400 at its description write). The user ticks the tombstone, the restore ends early at
@@ -2064,7 +2187,7 @@ describe("engine", () => {
       });
     }
 
-    it("bj6.91: prefer thymer, the Vikunja write lands and the Thymer write is stale: the history entry keeps the overwritten Vikunja value", async () => {
+    it("bj6.91: prefer thymer, the Thymer write is stale: no Vikunja value is overwritten before it, and the next run logs the one it overwrites once", async () => {
       const w = await world({ pair: { prefer: "thymer" } });
       const a = link(w, { title: "T" });
       w.store.edit(a.guid, { title: "L" });
@@ -2075,9 +2198,10 @@ describe("engine", () => {
       w.store.edit(a.guid, { due: "2026-03-03" });
       gate.resolve();
       eq((await p).counts.stale, 1);
-      eq(rt(w, a.id).title, "L");
-      deep(w.store.entries(w.pair, "history").map((e) => e.entry.remote), ["V"]);
+      eq(rt(w, a.id).title, "V"); // the Thymer write comes first (thymer-todo-8v0f)
+      deep(w.store.entries(w.pair, "history"), []);
       eq((await run(w)).counts.stale, 0);
+      eq(rt(w, a.id).title, "L");
       deep(w.store.entries(w.pair, "history").map((e) => e.entry.remote), ["V"]);
     });
 
@@ -2834,6 +2958,7 @@ describe("engine", () => {
         }
       }
     };
+    for (const prefer of /** @type {const} */ (["none", "thymer", "vikunja"])) await every((out, exit, k, reedit) => pairStep(out, prefer, exit, k, reedit));
     /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
     const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }];
     for (const loss of losses) await every((out, exit, k, reedit) => restoreStep(out, loss, exit, k, reedit));

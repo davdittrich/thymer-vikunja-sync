@@ -1055,27 +1055,19 @@ var plugins = (() => {
           open.push(entry);
         }
       }
-      const withhold = /* @__PURE__ */ __name(() => {
-        const fs = (
-          /** @type {Array<keyof Task>} */
-          Object.keys(toRemote2)
-        );
-        for (const f of fs) put(nb, f, p.base?.[f]);
-        const kept = drop.filter((row) => fs.includes(
-          /** @type {keyof Task} */
-          row.entry.field
-        ) && m.conflicts.includes(
-          /** @type {keyof Task} */
-          row.entry.field
-        ));
-        for (const row of kept) drop.splice(drop.indexOf(row), 1);
-        return fs;
-      }, "withhold");
       const invalidKey = JSON.stringify([toRemote2, p.needMarker, r.updated]);
       const refused = (has(toRemote2) || p.needMarker || p.unparkR) && (refusedBefore(cache, r) || cache.forbidden.get(l.guid) === invalidKey);
       if (refused) {
-        const fs = withhold();
-        for (const f of fs) delete toRemote2[f];
+        const fs = Object.keys(toRemote2);
+        for (const f of fs) put(nb, f, p.base?.[
+          /** @type {keyof Task} */
+          f
+        ]);
+        for (const row of drop.filter((x) => fs.includes(x.entry.field) && m.conflicts.includes(x.entry.field))) drop.splice(drop.indexOf(row), 1);
+        for (const f of fs) delete toRemote2[
+          /** @type {keyof Task} */
+          f
+        ];
         history = history.filter((e) => !fs.includes(e.field));
         counts.skipped++;
         if (p.unparkR) {
@@ -1101,80 +1093,99 @@ var plugins = (() => {
       steps.push({
         stage: 50,
         writes,
-        async run() {
+        async run(renew) {
           const hist = [];
           for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
-          const unlog = /* @__PURE__ */ __name(async (fs, written = []) => {
-            const ids = hist.filter((_, i) => {
-              const f = (
-                /** @type {string} */
-                history[i]?.field
-              );
-              return (!fs || fs.includes(f)) && !written.includes(f);
-            });
-            if (ids.length) await store.dropLog(pair, "history", ids);
-          }, "unlog");
+          let landed = {};
+          let local = false;
           let readOnly = false;
+          let rich = false;
+          const settle = /* @__PURE__ */ __name(async (end) => {
+            const over = /* @__PURE__ */ __name((f) => end === "throw" || (f in toRemote2 ? f in landed : local), "over");
+            const unsent = hist.filter((_, i) => !over(
+              /** @type {string} */
+              history[i]?.field
+            ));
+            if (unsent.length) await store.dropLog(pair, "history", unsent);
+            const base = (
+              /** @type {Task} */
+              { ...nb }
+            );
+            for (
+              const f of
+              /** @type {Array<keyof Task>} */
+              Object.keys(toRemote2)
+            ) put(base, f, f in landed ? landed[f] : p.base?.[f]);
+            if (!local) for (
+              const f of
+              /** @type {Array<keyof Task>} */
+              Object.keys(toLocal)
+            ) put(base, f, p.base?.[f]);
+            if (rich) put(base, "description", void 0);
+            const link = end === "done" || p.mode !== "match" && end !== "gone" && (local || has(landed));
+            if (link && (!l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(base, p.base))) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base });
+            if (end !== "done") return;
+            if (p.mode === "match") counts.linked++;
+            else if (p.mode !== "linked") counts.adopted++;
+            const gone = drop.filter((row) => !(readOnly && row.entry.field in toRemote2 && !(row.entry.field in landed) && m.conflicts.includes(row.entry.field)));
+            if (gone.length) await store.dropLog(pair, "conflict", gone.map((row) => row.id));
+            for (const e of fresh) await store.log(pair, "conflict", e);
+          }, "settle");
+          if (has(toLocal)) {
+            const parentArg = toLocalParent ? toLocal.parent == null ? null : idToGuid.get(toLocal.parent) ?? null : void 0;
+            if (await store.update(l.guid, toLocal, l.task, parentArg, pair) === "stale") {
+              counts.stale++;
+              c.retry = true;
+              return settle("short");
+            }
+            local = true;
+            counts.updated++;
+          }
           if (has(toRemote2) || needMarker) {
             let res;
             try {
               res = await remote.update(r.id, toRemote2, r.task, needMarker ? l.guid : void 0, pair.projectId, force);
             } catch (e) {
-              if (isTyped(e) && e.class === "missing") {
+              if (!isTyped(e)) throw e;
+              landed = /** @type {RemoteError} */
+              e.written ?? {};
+              if (e.class === "missing") {
                 counts.skipped++;
                 c.retry = true;
-                await unlog(
-                  void 0,
-                  /** @type {RemoteError} */
-                  e.written
-                );
-                return;
+                return settle("gone");
               }
               const why = refusal(e);
-              if (!why) throw e;
+              if (!why) {
+                await renew().then(() => settle("throw")).catch(() => {
+                });
+                throw e;
+              }
               readOnly = true;
-              await unlog(withhold(), why.written);
               if (why.class === "invalid") cache.forbidden.set(l.guid, invalidKey);
               skipRefused(pair, deps, rep, why, title, why.class === "forbidden" ? r : void 0);
             }
             if (res === "stale") {
               counts.stale++;
               c.retry = true;
-              await unlog();
-              return;
+              return settle("short");
             }
+            if (res) landed = { ...toRemote2 };
             if (res === "refused") {
               const e = (
                 /** @type {ConflictEntry} */
                 { guid: l.guid, vikunjaId: r.id, field: "description", local: Lv.description, remote: Rv.description, rich: true }
               );
-              const lost = hist.filter((_, i) => history[i]?.field === "description");
-              if (lost.length) await store.dropLog(pair, "history", lost);
               await store.log(pair, "conflict", e);
               open.push(e);
               counts.conflicts++;
-              put(nb, "description", void 0);
+              delete landed.description;
+              rich = true;
             }
             if (has(toRemote2) && !readOnly) counts.updated++;
           }
-          if (has(toLocal)) {
-            const parentArg = toLocalParent ? toLocal.parent == null ? null : idToGuid.get(toLocal.parent) ?? null : void 0;
-            const res = await store.update(l.guid, toLocal, l.task, parentArg, pair);
-            if (res === "stale") {
-              counts.stale++;
-              c.retry = true;
-              if (pair.prefer === "vikunja") await unlog();
-              return;
-            }
-            counts.updated++;
-          }
           if (p.unparkL) await store.park(l.guid, null, pair);
-          if (p.unparkR && (readOnly || !await unpark(r))) return;
-          if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
-          if (p.mode === "match") counts.linked++;
-          else if (p.mode !== "linked") counts.adopted++;
-          if (drop.length) await store.dropLog(pair, "conflict", drop.map((row) => row.id));
-          for (const e of fresh) await store.log(pair, "conflict", e);
+          if (p.unparkR && (readOnly || !await unpark(r))) return settle("short");
+          await settle("done");
         }
       });
     }
@@ -1516,7 +1527,7 @@ var plugins = (() => {
             res = await (del ? remove() : park("deleted"));
           } catch (e) {
             if (refusal(e) && !/** @type {RemoteError} */
-            e.written?.length) await store.dropLog(pair, "tombstone", [tomb]);
+            e.written) await store.dropLog(pair, "tombstone", [tomb]);
             throw e;
           }
           if (res === "stale") {
@@ -3887,7 +3898,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     const setLabels2 = /* @__PURE__ */ __name((id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } }), "setLabels");
     const addParent = /* @__PURE__ */ __name((id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true }), "addParent");
     const outside = /* @__PURE__ */ __name((raw, projectId) => projectId !== void 0 && raw.project_id !== projectId, "outside");
-    const landed = /* @__PURE__ */ __name((e, written) => written.length && isTyped(e) ? { .../** @type {RemoteError} */
+    const landed = /* @__PURE__ */ __name((e, written) => Object.keys(written).length && isTyped(e) ? { .../** @type {RemoteError} */
     e, written } : e, "landed");
     const remote = {
       /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
@@ -4025,11 +4036,14 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         }
         if (html !== null) put2("description", html + tail2, "description");
         else if (marker !== cur.markerGuid || dropMarkerLabel) put2("description", withMarker(String(raw.description ?? ""), marker));
-        const written = [];
+        const written = {};
         try {
           if (!same(body, raw)) {
             await request("POST", `/tasks/${id}`, { body });
-            written.push(...sent);
+            Object.assign(written, Object.fromEntries(sent.map((f) => [f, changed[
+              /** @type {keyof Task} */
+              f
+            ]])));
           }
           const relabel = changed.labels !== void 0 && !same(changed.labels, cur.task.labels);
           if (relabel || dropMarkerLabel) {
@@ -4041,15 +4055,19 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
               changed.labels
             ) ids.push(await labelId(l));
             await setLabels2(id, ids);
-            if (relabel) written.push("labels");
+            if (relabel) written.labels = changed.labels;
           }
           if (changed.parent !== void 0 && changed.parent !== cur.task.parent) {
-            const have = pairParents(raw);
-            for (const p of have) if (p !== changed.parent) {
+            let left = pairParents(raw);
+            for (const p of [...left]) if (p !== changed.parent) {
               await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
-              written.push("parent");
+              left = left.filter((x) => x !== p);
+              written.parent = left.length ? Math.min(...left) : null;
             }
-            if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
+            if (changed.parent !== null && !left.includes(changed.parent)) {
+              await addParent(id, changed.parent);
+              written.parent = changed.parent;
+            }
           }
         } catch (e) {
           throw landed(e, written);
@@ -4081,7 +4099,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
           try {
             if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
           } catch (e) {
-            throw landed(e, relabel ? ["labels"] : []);
+            throw landed(e, relabel ? { reserved: [.../* @__PURE__ */ new Set([...toRemote(raw).reserved, kind])] } : {});
           }
         }
         return "done";

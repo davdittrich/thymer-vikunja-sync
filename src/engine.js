@@ -50,12 +50,14 @@
  *   `told`: the warnings given in this load, each once; never pruned, as it is meant to last the load and is bounded
  *   by the distinct file names (thymer-todo-7ux) and rejected tasks (thymer-todo-4ddv).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden" | "invalid", status?: number,
- *   message: string, written?: string[] }} RemoteError
+ *   message: string, written?: Partial<Task> & { reserved?: ReservedKind[] } }} RemoteError
  *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
  *   skipped with one warning, and the run goes on. `invalid` (an addition, thymer-todo-7jt6): a write the server
  *   rejects as invalid for its task (HTTP 400, 412, 413 or 422); skipped the same way. `written` (an addition,
- *   thymer-todo-3e9m): a write of several requests failed after some landed; it names what they overwrote: the task
- *   fields of an update, "labels" of a park. A create overwrites nothing: the next run finds its task by the marker.
+ *   thymer-todo-3e9m, thymer-todo-8v0f): a write of several requests failed after some landed; it holds each field they
+ *   overwrote with the value Vikunja holds now: the task fields of an update (a parent whose old relation is gone and
+ *   whose new one is not there yet reads as what is left), `reserved` of a park. A create overwrites nothing: the next
+ *   run finds its task by the marker.
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
@@ -1338,22 +1340,17 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
         open.push(entry);
       }
     }
-    /** The fields a project shared read-only refuses keep their base: they are not synced (thymer-todo-sj8). Their
-     * conflict rows stay, picks included, until the value is written (thymer-todo-gco). */
-    const withhold = () => {
-      const fs = /** @type {Array<keyof Task>} */ (Object.keys(toRemote));
-      for (const f of fs) put(nb, f, p.base?.[f]);
-      const kept = drop.filter((row) => fs.includes(/** @type {keyof Task} */ (row.entry.field)) && m.conflicts.includes(/** @type {keyof Task} */ (row.entry.field)));
-      for (const row of kept) drop.splice(drop.indexOf(row), 1); // in place: the step's run reads it
-      return fs;
-    };
     // No Vikunja write is planned, but Thymer's side still syncs.
     const invalidKey = JSON.stringify([toRemote, p.needMarker, r.updated]); // an invalid write's memory: the write and the task it went to (thymer-todo-7jt6)
     const refused = (has(toRemote) || p.needMarker || p.unparkR) && (refusedBefore(cache, r) || cache.forbidden.get(l.guid) === invalidKey);
     if (refused) {
-      const fs = withhold();
-      for (const f of fs) delete toRemote[f];
-      history = history.filter((e) => !fs.includes(e.field)); // their losers stay unwritten
+      // The fields a project shared read-only refuses keep their base: they are not synced (thymer-todo-sj8). Their
+      // conflict rows stay, picks included, until the value is written (thymer-todo-gco); their losers stay unwritten.
+      const fs = Object.keys(toRemote);
+      for (const f of fs) put(nb, f, p.base?.[/** @type {keyof Task} */ (f)]);
+      for (const row of drop.filter((x) => fs.includes(x.entry.field) && m.conflicts.includes(x.entry.field))) drop.splice(drop.indexOf(row), 1);
+      for (const f of fs) delete toRemote[/** @type {keyof Task} */ (f)];
+      history = history.filter((e) => !fs.includes(e.field));
       counts.skipped++;
       // A refused unpark leaves the task parked: the pair is skipped whole, with no link (thymer-todo-9zu), no conflict
       // and no write, until the task changes or a new load (thymer-todo-sixf).
@@ -1377,35 +1374,72 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
     steps.push({
       stage: 50,
       writes,
-      async run() {
-        // log before the overwrite, so a failed log cannot lose the loser's value (bj6.91); a return that leaves the loser
-        // unwritten drops the entries, so the retry logs them once (bj6.55). A throw between log and write may duplicate one.
+      async run(renew) {
+        // Log before the overwrite, so a failed log cannot lose the loser's value (bj6.91).
         /** @type {string[]} */ const hist = [];
         for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
-        /** Drops the rows of the losers left unwritten: of all fields, or of `fs`; never of those `written` (thymer-todo-3e9m). @param {string[]} [fs] @param {string[]} [written] */
-        const unlog = async (fs, written = []) => {
-          const ids = hist.filter((_, i) => { const f = /** @type {string} */ (history[i]?.field); return (!fs || fs.includes(f)) && !written.includes(f); });
-          if (ids.length) await store.dropLog(pair, "history", ids);
+        /** Vikunja's value now of each field a request of this step overwrote. @type {Partial<Task>} */ let landed = {};
+        let local = false; // Thymer's write landed
+        let readOnly = false; // Vikunja refused the write: the line stays linked, the refused fields wait
+        let rich = false; // Vikunja refused to rewrite a rich description: it waits for a pick, with no base
+        /**
+         * The one owner of the step's records, at each end of the step (design: Early exits). A loser's history row stays
+         * when its side's write landed, or may have; the base of each field is what both sides hold, so a write that
+         * landed moves it and one that did not leaves it; a link this step makes stands only once the step is done.
+         * @param {"done" | "short" | "gone" | "throw"} end "short": a write found its side changed, or the unpark was
+         *   refused; "gone": the task is gone; "throw": a request failed and whether it landed is not known
+         */
+        const settle = async (end) => {
+          /** @param {string} f */
+          const over = (f) => end === "throw" || (f in toRemote ? f in landed : local);
+          const unsent = hist.filter((_, i) => !over(/** @type {string} */ (history[i]?.field)));
+          if (unsent.length) await store.dropLog(pair, "history", unsent); // the retry logs them once (bj6.55)
+          const base = /** @type {Task} */ ({ ...nb });
+          for (const f of /** @type {Array<keyof Task>} */ (Object.keys(toRemote))) put(base, f, f in landed ? landed[f] : p.base?.[f]);
+          if (!local) for (const f of /** @type {Array<keyof Task>} */ (Object.keys(toLocal))) put(base, f, p.base?.[f]);
+          if (rich) put(base, "description", undefined);
+          const link = end === "done" || (p.mode !== "match" && end !== "gone" && (local || has(landed)));
+          if (link && (!l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(base, p.base))) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base });
+          if (end !== "done") return;
+          if (p.mode === "match") counts.linked++;
+          else if (p.mode !== "linked") counts.adopted++;
+          // a conflict row whose picked value Vikunja refused stays until the value is written (thymer-todo-gco)
+          const gone = drop.filter((row) => !(readOnly && row.entry.field in toRemote && !(row.entry.field in landed) && m.conflicts.includes(row.entry.field)));
+          if (gone.length) await store.dropLog(pair, "conflict", gone.map((row) => row.id));
+          for (const e of fresh) await store.log(pair, "conflict", e);
         };
-        let readOnly = false;
+        // Thymer first: its stale check is the one that can end the step, so no Vikunja write lands before it.
+        if (has(toLocal)) {
+          const parentArg = toLocalParent ? (toLocal.parent == null ? null : (idToGuid.get(toLocal.parent) ?? null)) : undefined;
+          if ((await store.update(l.guid, toLocal, l.task, parentArg, pair)) === "stale") {
+            counts.stale++;
+            c.retry = true;
+            return settle("short");
+          }
+          local = true;
+          counts.updated++;
+        }
         if (has(toRemote) || needMarker) {
           let res;
           try {
             res = await remote.update(r.id, toRemote, r.task, needMarker ? l.guid : undefined, pair.projectId, force);
           } catch (e) {
-            if (isTyped(e) && e.class === "missing") {
+            if (!isTyped(e)) throw e; // a halt: no Thymer write may follow it
+            landed = /** @type {RemoteError} */ (e).written ?? {};
+            if (e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
               c.retry = true;
-              await unlog(undefined, /** @type {RemoteError} */ (e).written);
-              return;
+              return settle("gone");
             }
             const why = refusal(e);
-            if (!why) throw e;
+            if (!why) {
+              await renew().then(() => settle("throw")).catch(() => {}); // the run's error matters more than the base
+              throw e;
+            }
             // A project shared read-only refused the write (thymer-todo-sj8), or the server rejected it as invalid
             // (thymer-todo-7jt6): Thymer's side, a line's unpark and the meta are still written, so the line stays linked,
-            // unless the task needs an unpark (below). The refused fields' losers stay unwritten.
+            // unless the task needs an unpark (below).
             readOnly = true;
-            await unlog(withhold(), why.written);
             // an invalid write waits for a change on either side, such as a shortened tag
             if (why.class === "invalid") cache.forbidden.set(l.guid, invalidKey);
             skipRefused(pair, deps, rep, why, title, why.class === "forbidden" ? r : undefined);
@@ -1413,42 +1447,26 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
           if (res === "stale") {
             counts.stale++;
             c.retry = true;
-            await unlog();
-            return;
+            return settle("short");
           }
+          if (res) landed = { ...toRemote };
           if (res === "refused") {
             // Vikunja's description holds what Thymer's text cannot (a link, an image, a checklist): it waits for a pick,
             // and its base states none, so no later run reads either side as unchanged. The other fields are written.
             const e = /** @type {ConflictEntry} */ ({ guid: l.guid, vikunjaId: r.id, field: "description", local: Lv.description, remote: Rv.description, rich: true });
-            const lost = hist.filter((_, i) => history[i]?.field === "description"); // its loser stays unwritten
-            if (lost.length) await store.dropLog(pair, "history", lost);
             await store.log(pair, "conflict", e);
             open.push(e);
             counts.conflicts++;
-            put(nb, "description", undefined);
+            delete landed.description;
+            rich = true;
           }
           if (has(toRemote) && !readOnly) counts.updated++;
-        }
-        if (has(toLocal)) {
-          const parentArg = toLocalParent ? (toLocal.parent == null ? null : (idToGuid.get(toLocal.parent) ?? null)) : undefined;
-          const res = await store.update(l.guid, toLocal, l.task, parentArg, pair);
-          if (res === "stale") {
-            counts.stale++;
-            c.retry = true;
-            if (pair.prefer === "vikunja") await unlog(); // prefer thymer: the Vikunja loser is overwritten already, keep its entry
-            return;
-          }
-          counts.updated++;
         }
         if (p.unparkL) await store.park(l.guid, null, pair);
         // A refused update or unpark writes no link: the line stays new, and a later run pairs it again by its marker or
         // key (thymer-todo-9zu).
-        if (p.unparkR && (readOnly || !(await unpark(r)))) return;
-        if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
-        if (p.mode === "match") counts.linked++;
-        else if (p.mode !== "linked") counts.adopted++;
-        if (drop.length) await store.dropLog(pair, "conflict", drop.map((row) => row.id));
-        for (const e of fresh) await store.log(pair, "conflict", e);
+        if (p.unparkR && (readOnly || !(await unpark(r)))) return settle("short");
+        await settle("done");
       },
     });
   }
@@ -1821,7 +1839,7 @@ async function run(pair, deps, opts, rep) {
           res = await (del ? remove() : park("deleted"));
         } catch (e) {
           // nothing was removed: as on stale; a park refused after its label landed parked the task (thymer-todo-61xi)
-          if (refusal(e) && !(/** @type {RemoteError} */ (e).written?.length)) await store.dropLog(pair, "tombstone", [tomb]);
+          if (refusal(e) && !(/** @type {RemoteError} */ (e).written)) await store.dropLog(pair, "tombstone", [tomb]);
           throw e;
         }
         if (res === "stale") {
