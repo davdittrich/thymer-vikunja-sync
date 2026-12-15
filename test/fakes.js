@@ -200,10 +200,9 @@ export function fakeStore() {
   /** A file line as the adapter reads it: a stamp of another blob is none, and names what was replaced. @param {any} f */
   const localFile = ({ guid, name, size, id, blob, stamped }) => ({ guid, name, size, id: stamped === blob ? id : null, blob, ...(id !== null && stamped !== blob ? { was: id } : {}) });
 
-  const api = /** @satisfies {TaskStore} */ ({
-    async list(pair) {
-      await hooks.enter("list", false);
-      return [...lines.values()]
+  /** The pair's task lines as the adapter lists them. @param {Pair} pair */
+  const listed = (pair) =>
+    [...lines.values()]
         .filter((l) => l.isTask && inScope(l, pair))
         .map((l) => ({
           guid: l.guid, recordGuid: l.recordGuid, parentGuid: l.parentGuid, task: seen(l), // the normal form, as the adapter reads it (bj6.283)
@@ -212,6 +211,11 @@ export function fakeStore() {
           ...(l.files?.length ? { files: l.files.map(localFile) } : {}),
           ...(l.known ? { known: /** @type {{ vid: number, ids: number[] }} */ (clone(l.known)) } : {}),
         }));
+
+  const api = /** @satisfies {TaskStore} */ ({
+    async list(pair) {
+      await hooks.enter("list", false);
+      return listed(pair);
     },
     async files(pair, taskGuid) {
       await hooks.enter("files", false);
@@ -399,9 +403,12 @@ export function fakeStore() {
       await hooks.enter("roles", false);
       return roles(pair);
     },
-    /** As the adapter: `roles`, then `list`; `this`, so a test's override of either still counts. @param {Pair} pair */
+    /** As the adapter: one read of its own, so the engine must watch `read` as it watches `list` (thymer-todo-df7). @param {Pair} pair */
     async read(pair) {
-      return { roles: await this.roles(pair), lines: await this.list(pair) };
+      await hooks.enter("roles", false);
+      const r = roles(pair);
+      await hooks.enter("list", false);
+      return { roles: r, lines: listed(pair) };
     },
     async ensureRecords(pair, opts = {}) {
       await hooks.enter("ensureRecords", true);

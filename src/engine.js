@@ -803,30 +803,36 @@ function matchNew(j, cache, isComplete, allowInitialMatch) {
 }
 
 /**
+ * Every `TaskStore` method that lists or locates lines, with the line GUIDs an answer shows present. `watched` wraps
+ * each one; a test fails on a store method that is neither here nor on its list of the others (thymer-todo-df7).
+ * @type {{ [K in "list" | "read" | "locate" | "files"]: (out: Awaited<ReturnType<TaskStore[K]>>, ...args: Parameters<TaskStore[K]>) => string[] }}
+ */
+export const SHOWS_LINES = {
+  list: (lines) => lines.map((l) => l.guid),
+  read: (r) => r.lines.map((l) => l.guid),
+  locate: (loc, _pair, guid) => (loc === "gone" ? [] : [guid]),
+  files: (f, _pair, guid) => (f ? [guid] : []),
+};
+
+/**
  * `deps` whose every read that shows a line ends that line's wait (thymer-todo-d9e). An Audit or a run that stops
  * early counts as much as a full one.
  * @param {Deps} deps @returns {Deps}
  */
 function watched(deps) {
   const { store, cache } = deps;
-  return {
-    ...deps,
-    // inherits the rest: a spread would drop methods a store has from its prototype
-    store: Object.assign(Object.create(store), {
-      /** @type {TaskStore["list"]} */
-      list: async (pair) => {
-        const lines = await store.list(pair);
-        for (const l of lines) cache.missing.delete(l.guid);
-        return lines;
-      },
-      /** @type {TaskStore["locate"]} */
-      locate: async (pair, guid) => {
-        const loc = await store.locate(pair, guid);
-        if (loc !== "gone") cache.missing.delete(guid);
-        return loc;
-      },
-    }),
-  };
+  /** @type {any} */
+  const s = store;
+  const wraps = Object.entries(SHOWS_LINES).map(([k, shows]) => [
+    k,
+    async (/** @type {any[]} */ ...args) => {
+      const out = await s[k](...args);
+      for (const g of /** @type {(o: unknown, ...a: any[]) => string[]} */ (shows)(out, ...args)) cache.missing.delete(g);
+      return out;
+    },
+  ]);
+  // inherits the rest: a spread would drop methods a store has from its prototype
+  return { ...deps, store: Object.assign(Object.create(store), Object.fromEntries(wraps)) };
 }
 
 /** @param {Pair} pair @param {Deps} unwatched @returns {Promise<AuditReport>} */

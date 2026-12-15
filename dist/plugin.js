@@ -591,26 +591,28 @@ var plugins = (() => {
     return { parkedRemote, newLocal, newRemote, parkLocal, parkRemote };
   }
   __name(matchNew, "matchNew");
+  var SHOWS_LINES = {
+    list: /* @__PURE__ */ __name((lines) => lines.map((l) => l.guid), "list"),
+    read: /* @__PURE__ */ __name((r) => r.lines.map((l) => l.guid), "read"),
+    locate: /* @__PURE__ */ __name((loc, _pair, guid) => loc === "gone" ? [] : [guid], "locate"),
+    files: /* @__PURE__ */ __name((f, _pair, guid) => f ? [guid] : [], "files")
+  };
   function watched(deps) {
     const { store, cache } = deps;
-    return {
-      ...deps,
-      // inherits the rest: a spread would drop methods a store has from its prototype
-      store: Object.assign(Object.create(store), {
-        /** @type {TaskStore["list"]} */
-        list: /* @__PURE__ */ __name(async (pair) => {
-          const lines = await store.list(pair);
-          for (const l of lines) cache.missing.delete(l.guid);
-          return lines;
-        }, "list"),
-        /** @type {TaskStore["locate"]} */
-        locate: /* @__PURE__ */ __name(async (pair, guid) => {
-          const loc = await store.locate(pair, guid);
-          if (loc !== "gone") cache.missing.delete(guid);
-          return loc;
-        }, "locate")
-      })
-    };
+    const s = store;
+    const wraps = Object.entries(SHOWS_LINES).map(([k, shows]) => [
+      k,
+      async (...args) => {
+        const out = await s[k](...args);
+        for (
+          const g of
+          /** @type {(o: unknown, ...a: any[]) => string[]} */
+          shows(out, ...args)
+        ) cache.missing.delete(g);
+        return out;
+      }
+    ]);
+    return { ...deps, store: Object.assign(Object.create(store), Object.fromEntries(wraps)) };
   }
   __name(watched, "watched");
   async function audit(pair, unwatched) {

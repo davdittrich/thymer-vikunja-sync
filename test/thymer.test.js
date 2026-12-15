@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createTaskStore, recordCollection } from "../src/thymer.js";
 import { storeContract } from "./contract.js";
-import { audit, FORGOTTEN, newCache, ORPHAN_GRACE_MS, releaseLease, sync, takeLease } from "../src/engine.js";
+import { audit, FORGOTTEN, newCache, ORPHAN_GRACE_MS, releaseLease, SHOWS_LINES, sync, takeLease } from "../src/engine.js";
 import { fakeRemote, task } from "./fakes.js";
 
 /**
@@ -2028,9 +2028,14 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
   it("thymer-todo-d9e: a line seen again starts a new wait, also when that run fails", async () => {
     const { w, e, b } = await old(false);
     w.pair.deleteMode = "delete";
-    const { list, locate } = w.store;
+    const { list, read, locate } = w.store;
     let hidden = true;
-    w.store.list = async (p) => (await list(p)).filter((l) => !hidden || l.guid !== b);
+    const shown = (/** @type {import("../src/engine.js").LocalTask[]} */ lines) => lines.filter((l) => !hidden || l.guid !== b);
+    w.store.list = async (p) => shown(await list(p));
+    w.store.read = async (p) => {
+      const r = await read(p);
+      return { ...r, lines: shown(r.lines) };
+    };
     w.store.locate = async (p, g) => (hidden && g === b ? "gone" : locate(p, g));
     assert.equal((await e.go()).counts.deleted, 0);
     hidden = false;
@@ -2058,9 +2063,14 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
   it("thymer-todo-d9e: a line an Audit sees starts a new wait", async () => {
     const { w, e, b } = await old(false);
     w.pair.deleteMode = "delete";
-    const { list, locate } = w.store;
+    const { list, read, locate } = w.store;
     let hidden = true;
-    w.store.list = async (p) => (await list(p)).filter((l) => !hidden || l.guid !== b);
+    const shown = (/** @type {import("../src/engine.js").LocalTask[]} */ lines) => lines.filter((l) => !hidden || l.guid !== b);
+    w.store.list = async (p) => shown(await list(p));
+    w.store.read = async (p) => {
+      const r = await read(p);
+      return { ...r, lines: shown(r.lines) };
+    };
     w.store.locate = async (p, g) => (hidden && g === b ? "gone" : locate(p, g));
     assert.equal((await e.go()).counts.deleted, 0);
     hidden = false;
@@ -2069,6 +2079,11 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     hidden = true;
     e.box.t += 2;
     assert.equal((await e.go()).counts.deleted, 0, "the first wait does not count");
+  });
+
+  it("thymer-todo-df7: the engine watches every store method that lists or locates lines", () => {
+    const others = ["create", "update", "setMeta", "park", "remove", "lease", "setLease", "log", "readLog", "dropLog", "pick", "roles", "ensureRecords", "migrate", "clearRebuild", "server", "setServer", "forgetLinks", "readFile", "addFile", "stampFile", "removeFile", "setKnown"];
+    assert.deepEqual(Object.keys(legacy().store).sort(), [...Object.keys(SHOWS_LINES), ...others].sort());
   });
 
   it("thymer-todo-d9e: an Audit does not restart the wait", async () => {
