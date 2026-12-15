@@ -190,6 +190,9 @@ const skipForbidden = (pair, deps, rep, task) => {
   deps.cache.told.add("forbidden");
   (rep.warnings ??= []).push(forbiddenText(pair));
 };
+/** A write to `t` was refused in this load and `t` is unchanged since: none is planned again (thymer-todo-cn8).
+ * @param {Cache} cache @param {RemoteTask} t */
+const refusedBefore = (cache, t) => cache.forbidden.get(t.id) === t.updated;
 const TRIM_CHUNK = 50; // one log read per chunk; a chunk must end within LEASE_MS - LEASE_RENEW_MS (90 s)
 const LEASE_MS = 120_000;
 // Renewed at most this long ago before each request: the longest gap between two checks, one request with a 60 s
@@ -911,10 +914,11 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
   };
   /** @param {string} name */
   const tooBig = (name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`);
-  /** One attachment call: a refused token, a file or task that is gone and a body the server finds too large skip
-   * it; any other failure ends the run like every remote error. @template T @param {() => Promise<T>} call */
-  const transfer = async (call) => {
-    if (refused) return SKIPPED;
+  /** One attachment call: a refused token, a file or task that is gone, a body the server finds too large and a write a
+   * read-only project refuses skip it; any other failure ends the run like every remote error.
+   * @template T @param {() => Promise<T>} call @param {RemoteTask} [task] the task the call writes to */
+  const transfer = async (call, task) => {
+    if (refused || (task && refusedBefore(cache, task))) return SKIPPED;
     try {
       return await call();
     } catch (e) {
@@ -923,7 +927,7 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
         refused = true;
         warn("attachments", "Attachments are not synced: the server refused the token. It needs tasks_attachments: read one, create, delete. Tasks sync as before.");
       } else if (/** @type {RemoteError} */ (e).status === 413) warn("413", "Attachments: the server or a proxy refused a file as too large.");
-      else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
+      else if (e.class === "forbidden") skipForbidden(pair, deps, rep, task);
       else if (e.class !== "missing") throw e;
       return SKIPPED;
     }
@@ -931,8 +935,9 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
   /**
    * @param {string} title @param {LocalTask | undefined} l the line as listed @param {number | undefined} listed its task's ID, undefined for a new one
    * @param {Attachment[]} attachments @param {() => { guid: string | undefined, vid: number | undefined }} at the line and task when the step runs
+   * @param {RemoteTask} [task] the listed task
    */
-  const files = async (title, l, listed, attachments, at) => {
+  const files = async (title, l, listed, attachments, at, task) => {
     const known = knownOf(l, listed);
     /** Each file and attachment is read once for the task, whatever the number of same-named candidates (thymer-todo-hrm). @type {Map<string, Promise<string | null>>} */
     const sums = new Map();
@@ -962,6 +967,12 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
     const theirs = attachments.map((a) => (over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a));
     const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
     p.big.forEach(tooBig);
+    // a read-only project refused a write to the task: no upload or detach is planned until it changes (thymer-todo-ve6)
+    if (task && refusedBefore(cache, task) && (p.upload.length || p.detach.length)) {
+      counts.skipped++;
+      p.upload.length = 0;
+      p.detach.length = 0;
+    }
     /** @param {PlannedWrite["op"]} op @param {PlannedWrite["side"]} side @param {string | number} ref @param {string | null} name @returns {PlannedWrite} */
     const write = (op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` });
     const writes = [
@@ -1054,7 +1065,7 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
             cache.oversize.add(`t:${data.blob}`);
             continue;
           }
-          const id = await transfer(() => remote.attach(vid, data, pair.projectId));
+          const id = await transfer(() => remote.attach(vid, data, pair.projectId), task);
           if (id === "stale") counts.stale++;
           if (id === SKIPPED || id === "stale") continue;
           if (id === null) {
@@ -1083,7 +1094,7 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
         }
         for (const a of p.detach) {
           if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
-          const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
+          const res = await transfer(() => remote.detach(vid, a.id, pair.projectId), task);
           if (res === SKIPPED || !done(res)) continue;
           next.delete(a.id);
           counts.detached++;
@@ -1101,9 +1112,9 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
       },
     });
   };
-  for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+  for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }), r);
   for (const { l } of newLocal) if (l.files) await files(l.task.title, l, undefined, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
-  for (const r of newRemote) await files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+  for (const r of newRemote) await files(r.task.title, undefined, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }), r);
   return steps;
 }
 
@@ -1256,8 +1267,19 @@ async function run(pair, deps, opts, rep) {
 
   /** @type {Step[]} */ let steps = [];
   /** @type {ConflictEntry[]} */ const open = [];
-  /** A write to `t` was refused in this load and `t` is unchanged since: none is planned again (thymer-todo-cn8). @param {RemoteTask} t */
-  const refusedBefore = (t) => cache.forbidden.get(t.id) === t.updated;
+  /** Unparks `t`; one a read-only project refuses, now or before, skips its task and the step goes on (thymer-todo-ve6). @param {RemoteTask} t */
+  const unpark = async (t) => {
+    if (refusedBefore(cache, t)) {
+      counts.skipped++;
+      return;
+    }
+    try {
+      await remote.park(t.id, null, pair.projectId);
+    } catch (e) {
+      if (!(isTyped(e) && e.class === "forbidden")) throw e;
+      skipForbidden(pair, deps, rep, t);
+    }
+  };
 
   /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
    * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
@@ -1310,7 +1332,7 @@ async function run(pair, deps, opts, rep) {
       return fs;
     };
     // No Vikunja write is planned, but Thymer's side still syncs.
-    const refused = (has(toRemote) || p.needMarker) && refusedBefore(r);
+    const refused = (has(toRemote) || p.needMarker || p.unparkR) && refusedBefore(cache, r);
     if (refused) {
       const fs = withhold();
       for (const f of fs) delete toRemote[f];
@@ -1318,6 +1340,7 @@ async function run(pair, deps, opts, rep) {
       counts.skipped++;
     }
     const needMarker = p.needMarker && !refused;
+    const unparkR = p.unparkR && !refused;
     const toLocalParent = "parent" in toLocal;
     const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
     const writes = /** @type {PlannedWrite[]} */ ([]);
@@ -1325,7 +1348,7 @@ async function run(pair, deps, opts, rep) {
     const title = l.task.title;
     if (has(toRemote)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote, expect, title });
     if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
-    if (!writes.length && (needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+    if (!writes.length && (needMarker || needMeta || p.unparkL || unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
     for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
     for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
     if (!writes.length) continue;
@@ -1338,9 +1361,9 @@ async function run(pair, deps, opts, rep) {
         /** @type {string[]} */ const hist = [];
         for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
         const unlog = async () => { if (hist.length) await store.dropLog(pair, "history", hist); };
+        let readOnly = false;
         if (has(toRemote) || needMarker) {
           let res;
-          let readOnly = false;
           try {
             res = await remote.update(r.id, toRemote, r.task, needMarker ? l.guid : undefined, pair.projectId, force);
           } catch (e) {
@@ -1392,7 +1415,7 @@ async function run(pair, deps, opts, rep) {
           counts.updated++;
         }
         if (p.unparkL) await store.park(l.guid, null, pair);
-        if (p.unparkR) await remote.park(r.id, null, pair.projectId);
+        if (unparkR && !readOnly) await unpark(r); // a refused update skipped the task already
         if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
         if (p.mode === "match") counts.linked++;
         else if (p.mode !== "linked") counts.adopted++;
@@ -1583,7 +1606,8 @@ async function run(pair, deps, opts, rep) {
     } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
       op = "resolve"; // a restore that stopped after its line: the join adopts it (bj6.141)
       body = async () => {
-        if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null, pair.projectId); // the unpark may be what failed (bj6.188)
+        const parked = parkedRemote.get(e.vikunjaId);
+        if (parked?.reserved.length) await unpark(parked); // the unpark may be what failed (bj6.188)
         await drop();
       };
     } else if (e.side === "thymer") {
@@ -1605,7 +1629,7 @@ async function run(pair, deps, opts, rep) {
           const { pg, t } = nest(c.task);
           const guid = await createLine(c.id, t, pg, e.recordGuid);
           if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
-          if (c.reserved.length) await remote.park(c.id, null, pair.projectId);
+          if (c.reserved.length) await unpark(c);
           if (await markLine(guid, c.id, t, c.task)) counts.restored++;
           await drop();
         };
@@ -1734,7 +1758,7 @@ async function run(pair, deps, opts, rep) {
   steps.push(...(await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid })));
 
   steps = steps.filter((s) => {
-    const skip = s.task !== undefined && refusedBefore(s.task);
+    const skip = s.task !== undefined && refusedBefore(cache, s.task);
     if (skip) counts.skipped++;
     return !skip;
   });

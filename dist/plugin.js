@@ -38,6 +38,7 @@ var plugins = (() => {
     deps.cache.told.add("forbidden");
     (rep.warnings ??= []).push(forbiddenText(pair));
   }, "skipForbidden");
+  var refusedBefore = /* @__PURE__ */ __name((cache, t) => cache.forbidden.get(t.id) === t.updated, "refusedBefore");
   var TRIM_CHUNK = 50;
   var LEASE_MS = 12e4;
   var LEASE_RENEW_MS = 3e4;
@@ -669,8 +670,8 @@ var plugins = (() => {
       (rep.warnings ??= []).push(text);
     }, "warn");
     const tooBig = /* @__PURE__ */ __name((name) => warn(`big:${name}`, `Not synced, over ${MAX_FILE_BYTES / 1024 / 1024} MB: ${name}`), "tooBig");
-    const transfer = /* @__PURE__ */ __name(async (call) => {
-      if (refused) return SKIPPED;
+    const transfer = /* @__PURE__ */ __name(async (call, task) => {
+      if (refused || task && refusedBefore(cache, task)) return SKIPPED;
       try {
         return await call();
       } catch (e) {
@@ -682,12 +683,12 @@ var plugins = (() => {
           /** @type {RemoteError} */
           e.status === 413
         ) warn("413", "Attachments: the server or a proxy refused a file as too large.");
-        else if (e.class === "forbidden") warn("forbidden", forbiddenText(pair));
+        else if (e.class === "forbidden") skipForbidden(pair, deps, rep, task);
         else if (e.class !== "missing") throw e;
         return SKIPPED;
       }
     }, "transfer");
-    const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at) => {
+    const files = /* @__PURE__ */ __name(async (title, l, listed, attachments, at, task) => {
       const known = knownOf(l, listed);
       const sums = /* @__PURE__ */ new Map();
       const sum = /* @__PURE__ */ __name((k, read) => sums.get(k) ?? sums.set(k, cache.digests.has(k) ? Promise.resolve(
@@ -721,6 +722,11 @@ var plugins = (() => {
       const theirs = attachments.map((a) => over(`v:${listed}:${a.id}`) ? { ...a, size: Infinity } : a);
       const p = await filePlan(mine, known, theirs, pair.deleteMode, match, sure);
       p.big.forEach(tooBig);
+      if (task && refusedBefore(cache, task) && (p.upload.length || p.detach.length)) {
+        counts.skipped++;
+        p.upload.length = 0;
+        p.detach.length = 0;
+      }
       const write = /* @__PURE__ */ __name((op, side, ref, name) => ({ op, side, ref, title: `${title}: ${name}` }), "write");
       const writes = [
         ...p.claim.map((c) => write("link", "thymer", c.file.guid, c.file.name)),
@@ -808,7 +814,7 @@ var plugins = (() => {
               cache.oversize.add(`t:${data.blob}`);
               continue;
             }
-            const id = await transfer(() => remote.attach(vid, data, pair.projectId));
+            const id = await transfer(() => remote.attach(vid, data, pair.projectId), task);
             if (id === "stale") counts.stale++;
             if (id === SKIPPED || id === "stale") continue;
             if (id === null) {
@@ -837,7 +843,7 @@ var plugins = (() => {
           }
           for (const a of p.detach) {
             if (waits.has(a.id) || !still(!ids.has(a.id))) continue;
-            const res = await transfer(() => remote.detach(vid, a.id, pair.projectId));
+            const res = await transfer(() => remote.detach(vid, a.id, pair.projectId), task);
             if (res === SKIPPED || !done(res)) continue;
             next.delete(a.id);
             counts.detached++;
@@ -864,9 +870,9 @@ var plugins = (() => {
         }
       });
     }, "files");
-    for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }));
+    for (const { l, r } of j.pairs) if (r.attachments) await files(l.task.title, l, r.id, r.attachments, () => ({ guid: l.guid, vid: r.id }), r);
     for (const { l } of newLocal) if (l.files) await files(l.task.title, l, void 0, [], () => ({ guid: l.guid, vid: guidToId.get(l.guid) }));
-    for (const r of newRemote) await files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }));
+    for (const r of newRemote) await files(r.task.title, void 0, r.id, r.attachments ?? [], () => ({ guid: idToGuid.get(r.id), vid: r.id }), r);
     return steps;
   }
   __name(attachmentSteps, "attachmentSteps");
@@ -1006,7 +1012,18 @@ var plugins = (() => {
     }
     let steps = [];
     const open = [];
-    const refusedBefore = /* @__PURE__ */ __name((t) => cache.forbidden.get(t.id) === t.updated, "refusedBefore");
+    const unpark = /* @__PURE__ */ __name(async (t) => {
+      if (refusedBefore(cache, t)) {
+        counts.skipped++;
+        return;
+      }
+      try {
+        await remote.park(t.id, null, pair.projectId);
+      } catch (e) {
+        if (!(isTyped(e) && e.class === "forbidden")) throw e;
+        skipForbidden(pair, deps, rep, t);
+      }
+    }, "unpark");
     const tombOnce = /* @__PURE__ */ __name(async (entry) => {
       const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
       return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
@@ -1058,7 +1075,7 @@ var plugins = (() => {
         for (const f of fs) put(nb, f, p.base?.[f]);
         return fs;
       }, "withhold");
-      const refused = (has(toRemote2) || p.needMarker) && refusedBefore(r);
+      const refused = (has(toRemote2) || p.needMarker || p.unparkR) && refusedBefore(cache, r);
       if (refused) {
         const fs = withhold();
         for (const f of fs) delete toRemote2[f];
@@ -1066,6 +1083,7 @@ var plugins = (() => {
         counts.skipped++;
       }
       const needMarker = p.needMarker && !refused;
+      const unparkR = p.unparkR && !refused;
       const toLocalParent = "parent" in toLocal;
       const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
       const writes = (
@@ -1076,7 +1094,7 @@ var plugins = (() => {
       const title = l.task.title;
       if (has(toRemote2)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote2, expect, title });
       if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
-      if (!writes.length && (needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+      if (!writes.length && (needMarker || needMeta || p.unparkL || unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
       for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
       for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
       if (!writes.length) continue;
@@ -1089,9 +1107,9 @@ var plugins = (() => {
           const unlog = /* @__PURE__ */ __name(async () => {
             if (hist.length) await store.dropLog(pair, "history", hist);
           }, "unlog");
+          let readOnly = false;
           if (has(toRemote2) || needMarker) {
             let res;
-            let readOnly = false;
             try {
               res = await remote.update(r.id, toRemote2, r.task, needMarker ? l.guid : void 0, pair.projectId, force);
             } catch (e) {
@@ -1142,7 +1160,7 @@ var plugins = (() => {
             counts.updated++;
           }
           if (p.unparkL) await store.park(l.guid, null, pair);
-          if (p.unparkR) await remote.park(r.id, null, pair.projectId);
+          if (unparkR && !readOnly) await unpark(r);
           if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
@@ -1324,7 +1342,8 @@ var plugins = (() => {
       } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
         op = "resolve";
         body = /* @__PURE__ */ __name(async () => {
-          if (parkedRemote.get(e.vikunjaId)?.reserved.length) await remote.park(e.vikunjaId, null, pair.projectId);
+          const parked = parkedRemote.get(e.vikunjaId);
+          if (parked?.reserved.length) await unpark(parked);
           await drop();
         }, "body");
       } else if (e.side === "thymer") {
@@ -1346,7 +1365,7 @@ var plugins = (() => {
             const { pg, t } = nest(c.task);
             const guid = await createLine(c.id, t, pg, e.recordGuid);
             if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
-            if (c.reserved.length) await remote.park(c.id, null, pair.projectId);
+            if (c.reserved.length) await unpark(c);
             if (await markLine(guid, c.id, t, c.task)) counts.restored++;
             await drop();
           }, "body");
@@ -1463,7 +1482,7 @@ var plugins = (() => {
     }
     steps.push(...await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid }));
     steps = steps.filter((s) => {
-      const skip = s.task !== void 0 && refusedBefore(s.task);
+      const skip = s.task !== void 0 && refusedBefore(cache, s.task);
       if (skip) counts.skipped++;
       return !skip;
     });

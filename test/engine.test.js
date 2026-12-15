@@ -2335,6 +2335,41 @@ describe("engine", () => {
     }
   });
 
+  it("thymer-todo-ve6: a refused unpark or attachment write is not tried again until its task changes", async () => {
+    for (const path of ["match", "restore", "attachment"]) {
+      const w = await world();
+      let first;
+      if (path === "match") { // a new line pairs a parked task: the marker and the unpark are refused
+        const t = task({ title: "Same", due: "2026-03-01" });
+        const l = w.store.seed(w.target, t);
+        w.remote.seed(1, t, { reserved: ["unmatched"] });
+        w.remote.fault({ op: "write", error: "forbidden" });
+        first = await run(w);
+        assert.ok(w.store.line(l)?.meta, "match: the line is linked");
+      } else if (path === "restore") { // a restore from a parked survivor: its unpark and marker are refused
+        const s = link(w, { title: "S" });
+        await run(w);
+        w.store.deleteLine(s.guid);
+        await run(w); // flag mode: the survivor is parked deleted
+        w.store.tick(w.pair, "tombstone", true);
+        w.remote.fault({ op: "write", error: "forbidden" });
+        first = await run(w);
+        await run(w); // the join adopts the restored line; its tombstone resolves
+      } else {
+        const a = link(w);
+        await run(w);
+        w.store.addFileLine(a.guid, "t.txt", "from thymer");
+        w.remote.fault({ op: "write", error: "forbidden" });
+        first = await run(w);
+        eq(first.counts.skipped, 1, path);
+      }
+      deep([first.halted, first.errors, first.warnings?.filter((t) => /may only read project 1/.test(t)).length], [undefined, [], 1], path);
+      reset(w);
+      const r = await run(w);
+      deep([r.counts.skipped, w.remote.writes, w.store.writes, w.remote.calls.filter((c) => /update|park|remove|attach|detach/.test(c))], [1, 0, 0, []], `${path}: no write planned`);
+    }
+  });
+
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
     w.store.seed(w.target, task({ title: "A" }));
