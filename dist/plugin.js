@@ -2549,10 +2549,10 @@ var plugins = (() => {
         },
         /** The roles and the lines from one scan: a run reads the pair once (thymer-todo-6oa). */
         async read(pair) {
-          const all = await rescanPair(pair);
-          const roles = remember(pair, all);
-          const lines = await linesOf(all);
-          return { roles: roles.target.length ? roles : remember(pair, await scanPair(pair)), lines };
+          let all = await rescanPair(pair);
+          let roles = remember(pair, all);
+          if (!roles.target.length) roles = remember(pair, all = await rescanPair(pair));
+          return { roles, lines: await linesOf(all) };
         },
         async locate(pair, guid) {
           const line = await located(guid);

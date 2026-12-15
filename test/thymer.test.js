@@ -2383,6 +2383,27 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     });
   }
 
+  it("thymer-todo-jep: read takes the roles and the lines from the scan after a torn one", async () => {
+    const { w, a, b, sub } = await old();
+    let calls = 0;
+    // Another device migrates after this one listed the records and before it read their lines. The first call looks
+    // for the data collection's claim; the second lists the records.
+    const stale = {
+      ...w.t.data,
+      getAllCollections: async () => (await w.t.data.getAllCollections()).map((c) => (c.getGuid() !== "C1" ? c : {
+        ...c,
+        getAllRecords: async () => {
+          const records = [...(await c.getAllRecords())]; // the list as it was, without the notes the migration makes
+          if (++calls === 2) await w.store.migrate(w.pair);
+          return records;
+        },
+      })),
+    };
+    const { roles, lines } = await createTaskStore(/** @type {any} */ ({ ...w.t.sdk, data: stale })).read(w.pair);
+    assert.equal(roles.target.length, 1);
+    assert.deepEqual(lines.map((l) => l.guid).sort(), [a, b, sub].sort());
+  });
+
   it("thymer-todo-s41: a task that is back by the time the lease is held is not parked", async () => {
     for (const how of /** @type {const} */ (["elsewhere", "gone"])) {
       const { w, e, b, claim } = await old(false); // b has no sub-task

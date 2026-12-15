@@ -1006,12 +1006,12 @@ export function createTaskStore(sdk) {
 
     /** The roles and the lines from one scan: a run reads the pair once (thymer-todo-6oa). */
     async read(pair) {
-      const all = await rescanPair(pair);
-      const roles = remember(pair, all);
-      const lines = await linesOf(all);
-      // A scan another device's migration tore can miss the target's claim: its roles are read again, and a missing
-      // target is never reported from a torn scan (thymer-todo-s41).
-      return { roles: roles.target.length ? roles : remember(pair, await scanPair(pair)), lines };
+      let all = await rescanPair(pair);
+      let roles = remember(pair, all);
+      // A scan another device's migration tore can miss the target's claim: the pair is scanned again, and neither a
+      // missing target nor the lines of a torn scan are reported (thymer-todo-s41, thymer-todo-jep).
+      if (!roles.target.length) roles = remember(pair, (all = await rescanPair(pair)));
+      return { roles, lines: await linesOf(all) };
     },
 
     async locate(pair, guid) {
