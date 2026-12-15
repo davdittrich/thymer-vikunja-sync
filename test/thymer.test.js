@@ -1028,6 +1028,22 @@ describe("Thymer adapter: remove", () => {
 });
 
 describe("Thymer adapter: records, locate, lease", () => {
+  it("hk8: a line in a log record inside the pair's collection is out of scope to every write and to locate", async () => {
+    const w = await world();
+    const rec = w.t.addRecord("C1");
+    w.t.claim(rec, "conflicts");
+    const g = w.t.addLine(rec, { segments: [tx("A")] });
+    const mine = w.t.addLine(w.target);
+    await w.store.list(w.pair);
+    assert.equal(await w.store.park(g, "deleted", w.pair), "stale");
+    assert.equal(await w.store.locate(w.pair, g), "elsewhere");
+    await assert.rejects(w.store.create(w.pair, task(), null, g), (/** @type {any} */ e) => isStore(e) && e.op === "create");
+    const made = await w.store.create(w.pair, task(), null, null, rec);
+    assert.notEqual(w.t.raw(made).rec, rec, "a restore never goes back into a log record");
+    assert.equal(await w.store.update(mine, {}, await cur(w, mine), g, w.pair), "stale");
+    assert.equal(await w.store.remove(g, w.pair), "stale");
+  });
+
   it("ensureRecords creates the missing log records, the state record only on activate, and nothing twice", async () => {
     const w = await world({ noTarget: true });
     assert.deepEqual((await w.store.roles(w.pair)).target, []);
