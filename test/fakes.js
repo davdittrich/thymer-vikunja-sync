@@ -390,10 +390,8 @@ export function fakeStore() {
         hooks.hit("forgetLine", true); // a fault here stops the call midway, as thymer.js can stop between two lines
         unlink(l);
       }
-      const tombs = records.get(roles(pair).tombstones[0] ?? "");
-      for (const e of tombs?.entries ?? []) if (e.kind === "tombstone") e.entry.vikunjaId = 0;
-      const confs = records.get(roles(pair).conflicts[0] ?? "");
-      if (confs) confs.entries = confs.entries.filter((e) => e.kind !== "conflict");
+      for (const e of logRecs(pair, "tombstone").flatMap((r) => r.entries)) if (e.kind === "tombstone") e.entry.vikunjaId = 0;
+      for (const r of logRecs(pair, "conflict")) r.entries = r.entries.filter((e) => e.kind !== "conflict");
       if (target) target.server = FORGOTTEN;
       hooks.wrote();
     },
@@ -441,8 +439,7 @@ export function fakeStore() {
     },
     async pick(pair, kind, id, side) {
       await hooks.enter("pick", true);
-      const rec = records.get(roles(pair)[kind === "tombstone" ? "tombstones" : "conflicts"][0] ?? "");
-      const e = rec?.entries.find((x) => x.id === id && x.kind === kind);
+      const e = logRecs(pair, kind).flatMap((r) => r.entries).find((x) => x.id === id && x.kind === kind);
       if (!e) throw storeError("pick", "the entry is gone");
       e.picked = side ?? true;
       hooks.wrote();
@@ -470,6 +467,12 @@ export function fakeStore() {
     /** @param {string} collectionGuid @param {string | null} [role] @param {string} [title] */
     addRecord(collectionGuid, role = null, title = "") {
       return newRecord(collectionGuid, role, title);
+    },
+    /** An entry in a log record that `log` does not write to. @param {string} recordGuid @param {"conflict" | "tombstone"} kind @param {any} entry */
+    seedEntry(recordGuid, kind, entry) {
+      const id = nextGuid("e");
+      /** @type {Rec} */ (records.get(recordGuid)).entries.push({ id, kind, entry: clone(entry), picked: kind === "tombstone" ? false : null });
+      return id;
     },
     /** @param {string} guid */ deleteRecord(guid) {
       records.delete(guid);

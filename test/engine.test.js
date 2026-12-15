@@ -3348,6 +3348,17 @@ describe("thymer-todo-jb2: the fakes answer as the adapters do", () => {
     eq((await w.store.roles({ ...w.pair, collectionGuid: "C2" })).rebuild, false);
   });
 
+  it("thymer-todo-ljr: an entry in a second log record is read, picked and forgotten", async () => {
+    const w = await world();
+    const conflicts = w.store.seedEntry(w.store.addRecord("C1", "conflicts"), "conflict", { guid: "g", vikunjaId: 1 });
+    const tombstones = w.store.seedEntry(w.store.addRecord("C1", "tombstones"), "tombstone", { guid: "g", vikunjaId: 1 });
+    await w.store.pick(w.pair, "conflict", conflicts);
+    deep((await w.store.readLog(w.pair, "conflict")).map((e) => e.id), [conflicts]);
+    await w.store.forgetLinks(w.pair);
+    deep(await w.store.readLog(w.pair, "conflict"), []);
+    deep((await w.store.readLog(w.pair, "tombstone")).map((e) => [e.id, e.entry.vikunjaId]), [[tombstones, 0]]);
+  });
+
   it("an incremental listing of exactly one full page is one page", async () => {
     const remote = fakeRemote({ pageSize: 2 });
     remote.seed(1, task());
