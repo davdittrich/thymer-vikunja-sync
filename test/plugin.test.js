@@ -315,6 +315,27 @@ describe("status text (bj6.28)", () => {
   });
 });
 
+describe("status bar with two pairs (thymer-todo-b2s)", () => {
+  test("a failed pair stays in the bar, by its collection name, until it syncs or is switched off", async () => {
+    const [a, b] = [pair("a"), pair("b")];
+    const p = make([a, b]);
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Work" }], getPluginByGuid: () => ({ getConfiguration: () => ({}), saveConfiguration: async () => true }) };
+    p.getGuid = () => "plugin";
+    /** @type {string[]} */ const shown = [];
+    p.bar = { setLabel: (/** @type {string} */ s) => shown.push(s), setTooltip() {} };
+    const ok = async () => ({ kind: "full", mode: "apply", errors: [] });
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [{ class: "server", message: "HTTP 500" }] }), false);
+    await p.exec(b, "full", ok, false);
+    assert.match(String(shown.at(-1)), /^Vikunja: Work: Sync failed \(server\): HTTP 500$/);
+    await p.exec(a, "full", ok, false);
+    assert.match(String(shown.at(-1)), /^Vikunja: Synced/);
+    await p.exec(a, "full", async () => { throw new Error("boom"); }, false);
+    assert.match(String(shown.at(-1)), /^Vikunja: Work: .*boom/);
+    await p.saveConfig({ ...p.cfg, pairs: [{ ...a, active: false }, b] });
+    assert.equal(shown.at(-1), "Vikunja: boom", "the latest text, no longer the switched-off pair's");
+  });
+});
+
 describe("device storage (bj6.30)", () => {
   test("a good run stores lastFull and no unread watermark", async () => {
     const a = pair("a");

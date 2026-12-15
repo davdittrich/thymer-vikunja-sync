@@ -446,6 +446,10 @@ made in Vikunja arrive when the window is visible again. Incremental runs read
 only the Vikunja tasks that changed. A full run reads all of them. Requests
 go one after another, at about three per second, so a small server keeps up.
 
+The status bar item shows the result of the latest run. If a pair's run
+fails, the item shows that failure, after the name of the pair's collection,
+until the pair syncs again or you switch it off.
+
 A **Sync now**, or the apply step of **Activate**, covers a run that was still
 waiting. A dry run or an audit does not. A last full run that lies in the
 future (the clock went back) counts as due.

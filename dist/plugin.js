@@ -3951,6 +3951,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     /** The settings actions that run, each with every button drawn for it: a redraw draws them disabled (bj6.332). @type {Map<string, HTMLButtonElement[]>} */
     busy = /* @__PURE__ */ new Map();
     lastText = "not synced yet";
+    /** Each failed pair's status text, by pair ID, until it syncs (thymer-todo-b2s). @type {Map<string, string>} */
+    failed = /* @__PURE__ */ new Map();
     warning = "";
     onLoad() {
       this.cfg = readConfig(this.getConfiguration());
@@ -4050,7 +4052,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
           report = s.authHalt && !loud || this.unloaded ? null : await this.locked(pair, loud, async () => {
             const made = this.makeRemote();
             if ("error" in made) {
-              this.setStatus(made.error);
+              await this.setStatus(made.error, { pair, bad: true });
               if (loud) this.show(made.error);
               return null;
             }
@@ -4058,13 +4060,13 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
             return body({ store: this.store, remote: made.remote, cache: this.cacheOf(pair.id), instance: this.instance, now: Date.now, sleep: this.sleep, config: this.cfg, authBaseUrl: made.auth.baseUrl, cancelled: /* @__PURE__ */ __name(() => this.unloaded, "cancelled") });
           });
         } catch (e) {
-          this.setStatus(describe(e));
+          await this.setStatus(describe(e), { pair, bad: true });
           if (loud) this.show(describe(e));
         } finally {
           s.running = null;
         }
         if (report) {
-          this.setStatus(describeReport(report));
+          await this.setStatus(describeReport(report), { pair, bad: report.errors.length > 0 || report.halted !== void 0 && report.halted !== "inactive" });
           for (const w of report.warnings ?? []) this.show(w);
           const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");
           const d = this.dispatch(pair, stale ? { type: "token" } : { type: "finished", report });
@@ -4240,7 +4242,7 @@ ${planLines(plan)}`, "Confirm")) return;
     noteCheck(c, token) {
       this.warning = c.warning ?? "";
       if (c.result === "auth" && token === readAuth()?.token) this.haltAuth();
-      else this.setStatus(this.lastText);
+      else this.drawStatus();
     }
     // ---- settings ----------------------------------------------------------------------
     async openSettings() {
@@ -4599,15 +4601,36 @@ ${planLines(plan)}`, "Confirm")) return;
         /** @type {PluginGlobalPluginAPI} */
         this.data.getPluginByGuid(this.getGuid())
       );
-      if (await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration") !== false) return true;
+      if (await withTimeout(me.saveConfiguration({ ...me.getConfiguration(), custom: next }), "saveConfiguration") !== false) {
+        for (const id of [...this.failed.keys()]) if (!next.pairs.some((p) => p.id === id && p.active)) this.failed.delete(id);
+        this.drawStatus();
+        return true;
+      }
       this.show("Thymer did not save the configuration.");
       return false;
     }
     // ---- messages ----------------------------------------------------------------------
-    /** @param {string} text */
-    setStatus(text) {
-      this.lastText = redactText(text);
-      const label = this.warning ? `${this.lastText} (${this.warning})` : this.lastText;
+    /** The bar shows the first failed pair, by its collection name, until that pair syncs; else the latest text (thymer-todo-b2s).
+     * @param {string} text @param {{ pair: Pair, bad: boolean }} [of] the pair the text is about */
+    async setStatus(text, of) {
+      const clean = redactText(text);
+      this.lastText = clean;
+      if (of?.bad) this.failed.set(of.pair.id, `${await this.pairName(of.pair)}: ${clean}`);
+      else if (of) this.failed.delete(of.pair.id);
+      this.drawStatus();
+    }
+    /** A pair's collection name, as the settings show it; its GUID when Thymer does not answer. @param {Pair} pair */
+    async pairName(pair) {
+      try {
+        const cols = await withTimeout(this.data.getAllCollections(), "getAllCollections");
+        return cols.find((c) => c.getGuid() === pair.collectionGuid)?.getName() ?? pair.collectionGuid;
+      } catch {
+        return pair.collectionGuid;
+      }
+    }
+    drawStatus() {
+      const shown2 = this.cfg.pairs.map((p) => this.failed.get(p.id)).find((t) => t !== void 0) ?? this.lastText;
+      const label = this.warning ? `${shown2} (${this.warning})` : shown2;
       this.bar?.setLabel(`Vikunja: ${label}`);
       this.bar?.setTooltip(label);
     }
