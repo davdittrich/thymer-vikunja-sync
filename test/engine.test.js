@@ -316,6 +316,39 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("G2: an incremental run skips lines that name one task with zero writes; the next full run repairs", async () => {
+    const w = await world();
+    const o = link(w, { title: "Orig" });
+    await run(w); // the watermark: the next run may be incremental
+    const copy = w.store.seed(w.target, task({ title: "Orig" }), { meta: w.store.line(o.guid)?.meta ?? null });
+    reset(w);
+    const r = await run(w, { kind: "incremental" });
+    eq(r.halted, undefined);
+    eq(r.counts.skipped, 1);
+    eq(w.store.writes + w.remote.writes, 0, `writes: ${[...w.store.calls, ...w.remote.calls].join(",")}`);
+    eq((await run(w)).halted, undefined);
+    eq(w.store.line(o.guid)?.meta?.vikunjaId, o.id);
+    assert.ok(w.store.line(copy)?.meta?.vikunjaId !== o.id);
+    await settle(w);
+  });
+
+  it("G2: an incremental run skips Vikunja tasks that name one line with zero writes; the next full run repairs", async () => {
+    const w = await world();
+    const o = link(w, { title: "X" });
+    await run(w);
+    const b = w.remote.seed(1, task({ title: "X" }), { markerGuid: o.guid }); // listed: seeded after the watermark
+    w.remote.edit(o.id, { title: "X2" }); // listed too
+    reset(w);
+    const r = await run(w, { kind: "incremental" });
+    eq(r.halted, undefined);
+    eq(r.counts.skipped, 1);
+    eq(w.store.writes + w.remote.writes, 0, `writes: ${[...w.store.calls, ...w.remote.calls].join(",")}`);
+    eq((await run(w)).halted, undefined);
+    deep(w.remote.row(b)?.reserved, ["duplicate"]);
+    eq(w.remote.row(o.id)?.markerGuid, o.guid);
+    await settle(w);
+  });
+
   for (const side of /** @type {const} */ (["thymer", "vikunja"])) {
     it(`G3: if the tombstone cannot be written, nothing is removed (${side} side deleted)`, async () => {
       const w = await world({ pair: { deleteMode: "delete" } });
