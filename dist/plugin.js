@@ -1098,8 +1098,15 @@ var plugins = (() => {
         async run() {
           const hist = [];
           for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
-          const unlog = /* @__PURE__ */ __name(async () => {
-            if (hist.length) await store.dropLog(pair, "history", hist);
+          const unlog = /* @__PURE__ */ __name(async (fs, written = []) => {
+            const ids = hist.filter((_, i) => {
+              const f = (
+                /** @type {string} */
+                history[i]?.field
+              );
+              return (!fs || fs.includes(f)) && !written.includes(f);
+            });
+            if (ids.length) await store.dropLog(pair, "history", ids);
           }, "unlog");
           let readOnly = false;
           if (has(toRemote2) || needMarker) {
@@ -1110,15 +1117,17 @@ var plugins = (() => {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
                 c.retry = true;
-                await unlog();
+                await unlog(
+                  void 0,
+                  /** @type {RemoteError} */
+                  e.written
+                );
                 return;
               }
               const why = refusal(e);
               if (!why) throw e;
               readOnly = true;
-              const fs = withhold();
-              const lost = hist.filter((_, i) => fs.some((f) => f === history[i]?.field));
-              if (lost.length) await store.dropLog(pair, "history", lost);
+              await unlog(withhold(), why.written);
               if (why.class === "invalid") cache.forbidden.set(l.guid, invalidKey);
               skipRefused(pair, deps, rep, why, title, why.class === "forbidden" ? r : void 0);
             }
@@ -1496,7 +1505,8 @@ var plugins = (() => {
           try {
             res = await (del ? remove() : park("deleted"));
           } catch (e) {
-            if (refusal(e)) await store.dropLog(pair, "tombstone", [tomb]);
+            if (refusal(e) && !/** @type {RemoteError} */
+            e.written?.length) await store.dropLog(pair, "tombstone", [tomb]);
             throw e;
           }
           if (res === "stale") {
@@ -3867,6 +3877,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
     const setLabels2 = /* @__PURE__ */ __name((id, ids) => request("POST", `/tasks/${id}/labels/bulk`, { body: { labels: ids.map((x) => ({ id: x })) } }), "setLabels");
     const addParent = /* @__PURE__ */ __name((id, parent) => request("PUT", `/tasks/${id}/relations`, { body: { other_task_id: parent, relation_kind: "parenttask" }, rateOnly: true }), "addParent");
     const outside = /* @__PURE__ */ __name((raw, projectId) => projectId !== void 0 && raw.project_id !== projectId, "outside");
+    const landed = /* @__PURE__ */ __name((e, written) => written.length && isTyped(e) ? { .../** @type {RemoteError} */
+    e, written } : e, "landed");
     const remote = {
       /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
       async projects() {
@@ -3972,12 +3984,13 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         const cur = toRemote(raw);
         if (Object.keys(changed).length === 0 ? cur.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(cur.task, expect), expect)) return "stale";
         const body = { ...raw };
-        const put2 = /* @__PURE__ */ __name((key, value) => void (body[key] = value), "put");
-        if (changed.title !== void 0 && changed.title !== cur.task.title) put2("title", changed.title);
-        if (changed.done !== void 0 && changed.done !== cur.task.done) put2("done", changed.done);
-        if (changed.due !== void 0 && changed.due !== cur.task.due) put2("due_date", dateOut(changed.due));
-        if (changed.start !== void 0 && changed.start !== cur.task.start) put2("start_date", dateOut(changed.start));
-        if (changed.priority !== void 0 && changed.priority !== cur.task.priority) put2("priority", changed.priority);
+        const sent = [];
+        const put2 = /* @__PURE__ */ __name((key, value, field2) => void (body[key] = value, field2 && sent.push(field2)), "put");
+        if (changed.title !== void 0 && changed.title !== cur.task.title) put2("title", changed.title, "title");
+        if (changed.done !== void 0 && changed.done !== cur.task.done) put2("done", changed.done, "done");
+        if (changed.due !== void 0 && changed.due !== cur.task.due) put2("due_date", dateOut(changed.due), "due");
+        if (changed.start !== void 0 && changed.start !== cur.task.start) put2("start_date", dateOut(changed.start), "start");
+        if (changed.priority !== void 0 && changed.priority !== cur.task.priority) put2("priority", changed.priority, "priority");
         const rawLabels = (
           /** @type {Array<{ id: number, title: string }>} */
           raw.labels ?? []
@@ -4000,24 +4013,36 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
             changed.description
           ) : null;
         }
-        if (html !== null) put2("description", html + tail2);
+        if (html !== null) put2("description", html + tail2, "description");
         else if (marker !== cur.markerGuid || dropMarkerLabel) put2("description", withMarker(String(raw.description ?? ""), marker));
-        if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
-        const relabel = changed.labels !== void 0 && !same(changed.labels, cur.task.labels);
-        if (relabel || dropMarkerLabel) {
-          const keep = rawLabels.filter((l) => !(markerGuid !== void 0 && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
-          const ids = keep.map((l) => l.id);
-          if (relabel) for (
-            const l of
-            /** @type {string[]} */
-            changed.labels
-          ) ids.push(await labelId(l));
-          await setLabels2(id, ids);
-        }
-        if (changed.parent !== void 0 && changed.parent !== cur.task.parent) {
-          const have = pairParents(raw);
-          for (const p of have) if (p !== changed.parent) await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
-          if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
+        const written = [];
+        try {
+          if (!same(body, raw)) {
+            await request("POST", `/tasks/${id}`, { body });
+            written.push(...sent);
+          }
+          const relabel = changed.labels !== void 0 && !same(changed.labels, cur.task.labels);
+          if (relabel || dropMarkerLabel) {
+            const keep = rawLabels.filter((l) => !(markerGuid !== void 0 && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
+            const ids = keep.map((l) => l.id);
+            if (relabel) for (
+              const l of
+              /** @type {string[]} */
+              changed.labels
+            ) ids.push(await labelId(l));
+            await setLabels2(id, ids);
+            if (relabel) written.push("labels");
+          }
+          if (changed.parent !== void 0 && changed.parent !== cur.task.parent) {
+            const have = pairParents(raw);
+            for (const p of have) if (p !== changed.parent) {
+              await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
+              written.push("parent");
+            }
+            if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
+          }
+        } catch (e) {
+          throw landed(e, written);
         }
         return describe2 && html === null ? "refused" : "done";
       },
@@ -4039,10 +4064,15 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         const keep = rawLabels.filter((l) => kind === null ? !RESERVED_LABEL.has(l.title.toLowerCase()) : !MARKER_LABEL.test(l.title));
         const ids = keep.map((l) => l.id);
         if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
-        if (!same(ids, rawLabels.map((l) => l.id))) await setLabels2(id, ids);
+        const relabel = !same(ids, rawLabels.map((l) => l.id));
+        if (relabel) await setLabels2(id, ids);
         if (kind !== null) {
           const description = withMarker(String(raw.description ?? ""), null);
-          if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
+          try {
+            if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
+          } catch (e) {
+            throw landed(e, relabel ? ["labels"] : []);
+          }
         }
         return "done";
       },

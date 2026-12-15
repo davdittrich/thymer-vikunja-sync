@@ -50,10 +50,12 @@
  *   `told`: the warnings given in this load, each once; never pruned, as it is meant to last the load and is bounded
  *   by the distinct file names (thymer-todo-7ux).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden" | "invalid", status?: number,
- *   message: string }} RemoteError
+ *   message: string, written?: string[] }} RemoteError
  *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
  *   skipped with one warning, and the run goes on. `invalid` (an addition, thymer-todo-7jt6): a write the server
- *   rejects as invalid for its task (HTTP 400, 412, 413 or 422); skipped the same way.
+ *   rejects as invalid for its task (HTTP 400, 412, 413 or 422); skipped the same way. `written` (an addition,
+ *   thymer-todo-3e9m): a write of several requests failed after some landed; it names what they overwrote: the task
+ *   fields of an update, "labels" of a park. A create overwrites nothing: the next run finds its task by the marker.
  * @typedef {{ class: "store", op: string, message: string }} StoreError
  * @typedef {{ op: "create" | "update" | "park" | "delete" | "link" | "restore" | "resolve",
  *   side: "thymer" | "vikunja", ref: string | number, changed?: Partial<Task>,
@@ -1370,7 +1372,11 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
         // unwritten drops the entries, so the retry logs them once (bj6.55). A throw between log and write may duplicate one.
         /** @type {string[]} */ const hist = [];
         for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
-        const unlog = async () => { if (hist.length) await store.dropLog(pair, "history", hist); };
+        /** Drops the rows of the losers left unwritten: of all fields, or of `fs`; never of those `written` (thymer-todo-3e9m). @param {string[]} [fs] @param {string[]} [written] */
+        const unlog = async (fs, written = []) => {
+          const ids = hist.filter((_, i) => { const f = /** @type {string} */ (history[i]?.field); return (!fs || fs.includes(f)) && !written.includes(f); });
+          if (ids.length) await store.dropLog(pair, "history", ids);
+        };
         let readOnly = false;
         if (has(toRemote) || needMarker) {
           let res;
@@ -1380,7 +1386,7 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
             if (isTyped(e) && e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
               c.retry = true;
-              await unlog();
+              await unlog(undefined, /** @type {RemoteError} */ (e).written);
               return;
             }
             const why = refusal(e);
@@ -1389,9 +1395,7 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
             // (thymer-todo-7jt6): Thymer's side, a line's unpark and the meta are still written, so the line stays linked,
             // unless the task needs an unpark (below). The refused fields' losers stay unwritten.
             readOnly = true;
-            const fs = withhold();
-            const lost = hist.filter((_, i) => fs.some((f) => f === history[i]?.field));
-            if (lost.length) await store.dropLog(pair, "history", lost);
+            await unlog(withhold(), why.written);
             // an invalid write waits for a change on either side, such as a shortened tag
             if (why.class === "invalid") cache.forbidden.set(l.guid, invalidKey);
             skipRefused(pair, deps, rep, why, title, why.class === "forbidden" ? r : undefined);
@@ -1801,7 +1805,8 @@ async function run(pair, deps, opts, rep) {
         try {
           res = await (del ? remove() : park("deleted"));
         } catch (e) {
-          if (refusal(e)) await store.dropLog(pair, "tombstone", [tomb]); // nothing was removed: as on stale
+          // nothing was removed: as on stale; a park refused after its label landed parked the task (thymer-todo-61xi)
+          if (refusal(e) && !(/** @type {RemoteError} */ (e).written?.length)) await store.dropLog(pair, "tombstone", [tomb]);
           throw e;
         }
         if (res === "stale") {

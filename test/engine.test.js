@@ -8,7 +8,7 @@ import { audit, BREAKER, configProblem, newCache, normalize, ORPHAN_GRACE_MS, sy
 import * as engine from "../src/engine.js";
 import { createRemote } from "../src/vikunja.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
-import { fakeServer } from "./vikunja-server.js";
+import { fakeServer, json } from "./vikunja-server.js";
 import { remoteContract, storeContract } from "./contract.js";
 
 /**
@@ -83,6 +83,34 @@ function miniVikunja() {
   };
   const fetchImpl = server.fetch;
   v.remote = createRemote({ baseUrl: "http://localhost:3456", token: "test-token", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
+  return v;
+}
+
+/**
+ * The real adapter over the in-memory Vikunja, whose `arm(k, status)` makes it answer the k-th write request after it
+ * with `status` (thymer-todo-3e9m); `arm(0, 0)` fails none. `hit` says the fault fired; `user` is a second remote: the user's Vikunja edits.
+ */
+function faultyVikunja() {
+  /** @type {{ k: number, status: number } | null} */ let plan = null;
+  let n = 0;
+  const v = {
+    hit: false,
+    server: fakeServer({ onRequest: (e) => {
+      if (!plan || e.method === "GET" || ++n !== plan.k) return undefined;
+      v.hit = true;
+      return json({ message: "rejected" }, plan.status);
+    } }),
+    /** @param {number} k @param {number} status */ arm(k, status) {
+      plan = { k, status };
+      n = 0;
+      v.hit = false;
+    },
+    remote: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)),
+    user: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)),
+  };
+  const make = () => createRemote({ baseUrl: "http://localhost:3456", token: "tk", origin: "https://app.example", fetch: v.server.fetch, sleep: async () => {}, random: () => 1 });
+  v.remote = make();
+  v.user = make();
   return v;
 }
 
@@ -2504,6 +2532,108 @@ describe("engine", () => {
     reset(w);
     await run(w);
     deep(w.remote.calls.filter((x) => x === "update"), ["update"]);
+  });
+
+  it("thymer-todo-3e9m: an update that fails at any write request leaves every overwritten Vikunja value in the history", async () => {
+    for (const status of [400, 403, 404, 500]) {
+      for (let k = 1; ; k++) {
+        const w = await world({ pair: { prefer: "thymer" } });
+        const v = faultyVikunja();
+        const deps = { ...w.deps, remote: v.remote };
+        const go = () => sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+        const [p1, p2, p3] = ["P1", "P2", "P3"].map((title) => w.store.seed(w.target, task({ title })));
+        const a = w.store.seed(w.target, task({ title: "T", labels: ["a"] }), { parentGuid: p1 });
+        await go(); // creates the four tasks
+        eq((await go()).halted, undefined);
+        const id = /** @type {number} */ (w.store.line(a)?.meta?.vikunjaId);
+        const p3id = /** @type {number} */ (w.store.line(/** @type {string} */ (p3))?.meta?.vikunjaId);
+        // A conflict on each field the update writes in its own request: the task, its labels and its parent.
+        w.store.edit(a, { title: "L", labels: ["b"] });
+        w.store.reparent(a, /** @type {string} */ (p2));
+        const cur = (await v.user.get(id)).task;
+        eq(await v.user.update(id, { title: "R", labels: ["c"], parent: p3id }, cur, undefined, 1), "done");
+        const before = (await v.user.get(id)).task;
+        v.arm(k, status);
+        await go();
+        if (!v.hit) {
+          assert.ok(k > 3, `${status}: the update sent ${k - 1} write requests`);
+          break;
+        }
+        const after = (await v.user.get(id)).task;
+        const hist = w.store.entries(w.pair, "history").map((e) => e.entry);
+        for (const f of /** @type {const} */ (["title", "labels", "parent"])) {
+          if (JSON.stringify(after[f]) === JSON.stringify(before[f])) continue;
+          assert.ok(hist.some((e) => e.field === f && JSON.stringify(e.remote) === JSON.stringify(before[f])), `${status}, write ${k}: Vikunja's ${f} ${JSON.stringify(before[f])} is overwritten with no history row`);
+        }
+        // A later load writes the rest: Thymer's values win on both sides.
+        v.arm(0, 0);
+        deps.cache = newCache();
+        await go();
+        const p2id = w.store.line(/** @type {string} */ (p2))?.meta?.vikunjaId;
+        const end = (await v.user.get(id)).task;
+        deep([end.title, end.labels, end.parent, lt(w, a).title, lt(w, a).labels], ["L", ["b"], p2id, "L", ["b"]], `${status}, write ${k}`);
+      }
+    }
+  });
+
+  it("thymer-todo-61xi: a park that fails at any write request keeps the tombstone of a task it parked", async () => {
+    for (const status of [400, 403, 404, 500]) {
+      for (let k = 1; ; k++) {
+        const w = await world();
+        const v = faultyVikunja();
+        const deps = { ...w.deps, remote: v.remote };
+        const go = () => sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+        const a = w.store.seed(w.target, task({ title: "T" }));
+        await go();
+        const id = /** @type {number} */ (w.store.line(a)?.meta?.vikunjaId);
+        w.store.deleteLine(a);
+        v.arm(k, status);
+        await go();
+        if (!v.hit) {
+          assert.ok(k > 2, `${status}: the park sent ${k - 1} write requests`);
+          break;
+        }
+        const tombs = () => w.store.entries(w.pair, "tombstone").filter((e) => e.entry.guid === a).length;
+        const t = await v.user.get(id);
+        if (t.reserved.length || t.markerGuid === null) eq(tombs(), 1, `${status}, write ${k}: the task is parked with no tombstone`);
+        v.arm(0, 0);
+        deps.cache = newCache();
+        w.box.t += ORPHAN_GRACE_MS; // a new load waits for a line it never linked
+        await go();
+        const end = await v.user.get(id);
+        deep([end.reserved, tombs()], [["deleted"], 1], `${status}, write ${k}`);
+      }
+    }
+  });
+
+  it("thymer-todo-3e9m: a create that fails at any write request overwrites nothing and makes no second task", async () => {
+    for (const status of [400, 403, 404, 500]) {
+      for (let k = 1; ; k++) {
+        const w = await world();
+        const v = faultyVikunja();
+        const deps = { ...w.deps, remote: v.remote };
+        const go = () => sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
+        const p = w.store.seed(w.target, task({ title: "P" }));
+        await go();
+        const a = w.store.seed(w.target, task({ title: "T", labels: ["a"] }), { parentGuid: p });
+        v.arm(k, status);
+        await go();
+        if (!v.hit) {
+          assert.ok(k > 3, `${status}: the create sent ${k - 1} write requests`);
+          break;
+        }
+        deep(lt(w, a), task({ title: "T", labels: ["a"] }), `${status}, write ${k}: the line changed`);
+        v.arm(0, 0);
+        deps.cache = newCache();
+        w.box.t += ORPHAN_GRACE_MS;
+        await go();
+        await go();
+        const ts = (await v.user.list(1)).tasks.filter((t) => t.task.title === "T");
+        eq(ts.length, 1, `${status}, write ${k}: tasks titled T`);
+        const pid = w.store.line(p)?.meta?.vikunjaId;
+        deep([ts[0]?.task.labels, ts[0]?.task.parent, ts[0]?.markerGuid, lt(w, a).labels], [["a"], pid, a, ["a"]], `${status}, write ${k}`);
+      }
+    }
   });
 
   it("thymer-todo-ve6: a refused unpark or attachment write is not tried again until its task changes", async () => {

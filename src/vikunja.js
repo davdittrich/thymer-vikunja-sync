@@ -542,6 +542,10 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
   /** The caller named the pair's project and the task lies in another one: not the pair's to write. @param {any} raw @param {number} [projectId] */
   const outside = (raw, projectId) => projectId !== undefined && raw.project_id !== projectId;
 
+  /** An error after some requests of a write landed names what they overwrote, so the engine keeps its record
+   * (thymer-todo-3e9m). @param {unknown} e @param {string[]} written @returns {unknown} */
+  const landed = (e, written) => (written.length && isTyped(e) ? { .../** @type {RemoteError} */ (e), written } : e);
+
   /** @type {VikunjaRemote} */
   const remote = {
     /** Open projects the token can read, by title, for the settings picker. Vikunja adds pseudo projects with a negative id. */
@@ -646,13 +650,14 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       if (Object.keys(changed).length === 0 ? cur.reserved.some((k) => k !== "unmatched") : !sameTask(comparable(cur.task, expect), expect)) return "stale";
       // The full task goes back (Q5): everything the API returned, with only the changed fields replaced.
       const body = { ...raw };
-      /** @param {string} key @param {unknown} value */
-      const put = (key, value) => void (body[key] = value);
-      if (changed.title !== undefined && changed.title !== cur.task.title) put("title", changed.title);
-      if (changed.done !== undefined && changed.done !== cur.task.done) put("done", changed.done);
-      if (changed.due !== undefined && changed.due !== cur.task.due) put("due_date", dateOut(changed.due));
-      if (changed.start !== undefined && changed.start !== cur.task.start) put("start_date", dateOut(changed.start));
-      if (changed.priority !== undefined && changed.priority !== cur.task.priority) put("priority", changed.priority);
+      /** The task fields the POST overwrites. @type {string[]} */ const sent = [];
+      /** @param {string} key @param {unknown} value @param {string} [field] */
+      const put = (key, value, field) => void ((body[key] = value), field && sent.push(field));
+      if (changed.title !== undefined && changed.title !== cur.task.title) put("title", changed.title, "title");
+      if (changed.done !== undefined && changed.done !== cur.task.done) put("done", changed.done, "done");
+      if (changed.due !== undefined && changed.due !== cur.task.due) put("due_date", dateOut(changed.due), "due");
+      if (changed.start !== undefined && changed.start !== cur.task.start) put("start_date", dateOut(changed.start), "start");
+      if (changed.priority !== undefined && changed.priority !== cur.task.priority) put("priority", changed.priority, "priority");
       const rawLabels = /** @type {Array<{ id: number, title: string }>} */ (raw.labels ?? []);
       const dropMarkerLabel = markerGuid !== undefined && rawLabels.some((l) => MARKER_LABEL.test(l.title));
       const marker = markerGuid === undefined ? cur.markerGuid : markerGuid;
@@ -668,24 +673,36 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
         // drops nothing rich (thymer-todo-i6v).
         if (html !== null && toRemote({ ...raw, description: html + tail }).task.description !== changed.description) html = force || allPlain(stored) ? textToHtml(/** @type {string} */ (changed.description)) : null;
       }
-      if (html !== null) put("description", html + tail);
+      if (html !== null) put("description", html + tail, "description");
       // A dropped marker label may be the only place the marker is: write it to the description first (bj6.276).
       else if (marker !== cur.markerGuid || dropMarkerLabel) put("description", withMarker(String(raw.description ?? ""), marker));
-      if (!same(body, raw)) await request("POST", `/tasks/${id}`, { body });
+      /** @type {string[]} */ const written = [];
+      try {
+        if (!same(body, raw)) {
+          await request("POST", `/tasks/${id}`, { body });
+          written.push(...sent);
+        }
 
-      const relabel = changed.labels !== undefined && !same(changed.labels, cur.task.labels);
-      if (relabel || dropMarkerLabel) {
-        // Labels that are no hashtags, and reserved ones of either side, stay as they are; hashtag labels are replaced.
-        const keep = rawLabels.filter((l) => !(markerGuid !== undefined && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
-        const ids = keep.map((l) => l.id);
-        if (relabel) for (const l of /** @type {string[]} */ (changed.labels)) ids.push(await labelId(l));
-        await setLabels(id, ids);
-      }
+        const relabel = changed.labels !== undefined && !same(changed.labels, cur.task.labels);
+        if (relabel || dropMarkerLabel) {
+          // Labels that are no hashtags, and reserved ones of either side, stay as they are; hashtag labels are replaced.
+          const keep = rawLabels.filter((l) => !(markerGuid !== undefined && MARKER_LABEL.test(l.title)) && !(relabel && isLabel(l.title)));
+          const ids = keep.map((l) => l.id);
+          if (relabel) for (const l of /** @type {string[]} */ (changed.labels)) ids.push(await labelId(l));
+          await setLabels(id, ids);
+          if (relabel) written.push("labels");
+        }
 
-      if (changed.parent !== undefined && changed.parent !== cur.task.parent) {
-        const have = pairParents(raw);
-        for (const p of have) if (p !== changed.parent) await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
-        if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
+        if (changed.parent !== undefined && changed.parent !== cur.task.parent) {
+          const have = pairParents(raw);
+          for (const p of have) if (p !== changed.parent) {
+            await request("DELETE", `/tasks/${id}/relations/parenttask/${p}`);
+            written.push("parent");
+          }
+          if (changed.parent !== null && !have.includes(changed.parent)) await addParent(id, changed.parent);
+        }
+      } catch (e) {
+        throw landed(e, written);
       }
       return describe && html === null ? "refused" : "done"; // every other field is written
     },
@@ -706,10 +723,15 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const ids = keep.map((l) => l.id);
       if (name !== null && !rawLabels.some((l) => l.title.toLowerCase() === name)) ids.push(await labelId(name));
       // Labels first: a failure after this leaves the reserved label, or (before it) the marker; never neither (a missing marker with no label recreates the deleted task).
-      if (!same(ids, rawLabels.map((l) => l.id))) await setLabels(id, ids);
+      const relabel = !same(ids, rawLabels.map((l) => l.id));
+      if (relabel) await setLabels(id, ids);
       if (kind !== null) {
         const description = withMarker(String(raw.description ?? ""), null);
-        if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
+        try {
+          if (description !== String(raw.description ?? "")) await request("POST", `/tasks/${id}`, { body: { ...raw, description } });
+        } catch (e) {
+          throw landed(e, relabel ? ["labels"] : []); // the task is parked: its tombstone stays (thymer-todo-61xi)
+        }
       }
       return "done";
     },

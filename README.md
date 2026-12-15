@@ -191,7 +191,11 @@ project.
 * A refused field keeps its last synced value as the base, so your Thymer edit
   stays and no history line is written for it. A conflict you resolved for
   that field stays resolved and is applied once Vikunja accepts the write.
-* A refused delete or park removes nothing and writes no tombstone.
+* Vikunja can refuse a write after part of it landed, such as the tags after
+  the title. The history then keeps each Vikunja value that part overwrote.
+* A refused delete or park that removed nothing writes no tombstone. A park
+  refused after its label landed has parked the task, so its tombstone stays
+  and you can restore the task.
 * After a refused unpark, a new line that matches the parked task stays
   unlinked, and a restore keeps its tombstone. Once Vikunja accepts the unpark,
   the plugin links the line or ends the restore.
