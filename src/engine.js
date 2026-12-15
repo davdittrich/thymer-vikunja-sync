@@ -1191,7 +1191,7 @@ function writers({ pair, deps, rep, link }) {
     try {
       id = await remote.create(pair.projectId, sent, guid);
     } catch (e) {
-      if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes (thymer-todo-djr)
+      if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes: createRefused
       throw e;
     }
     link(guid, id);
@@ -1219,7 +1219,10 @@ function writers({ pair, deps, rep, link }) {
     await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
     return true;
   };
-  return { unparked, unpark, createTask, createLine, markLine };
+  /** A create of `t` for line `guid` was refused in this load: none is planned again until the line changes
+   * (thymer-todo-djr, thymer-todo-jbgq). @param {string} guid @param {Task} t */
+  const createRefused = (guid, t) => cache.forbidden.get(guid) === JSON.stringify(t);
+  return { unparked, unpark, createTask, createRefused, createLine, markLine };
 }
 
 /** The merge of each linked pair against its base, and the retirement of conflicts whose task is gone. A parent
@@ -1474,7 +1477,7 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
  * `restoredIn`: each restored line's record, by line GUID.
  * @param {RunContext} c @param {ReturnType<typeof writers>} w
  * @param {{ tombRows: LogRow[], parkedRemote: Cache["parkedRemote"], waiting: Set<string> }} o */
-async function restoreSteps(c, { unpark, createTask, createLine, markLine }, { tombRows, parkedRemote, waiting }) {
+async function restoreSteps(c, { unpark, createTask, createRefused, createLine, markLine }, { tombRows, parkedRemote, waiting }) {
   const { pair, deps, rep, j, guidToId, idToGuid, lpar } = c;
   const { store, remote, cache } = deps;
   const counts = rep.counts;
@@ -1598,10 +1601,14 @@ async function restoreSteps(c, { unpark, createTask, createLine, markLine }, { t
           await drop();
         };
       } else if (l) {
+        const pg = lpar(l);
+        const sent = () => ({ ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
+        if (createRefused(l.guid, sent())) { // refused in this load, unchanged since (thymer-todo-jbgq)
+          counts.skipped++;
+          continue;
+        }
         body = async () => {
-          const pg = lpar(l);
-          const t = { ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) };
-          await createTask(l.guid, t);
+          await createTask(l.guid, sent());
           if (l.reserved.length) await store.park(l.guid, null, pair);
           counts.restored++;
           await drop();
@@ -1697,7 +1704,7 @@ async function run(pair, deps, opts, rep) {
   for (const p of j.pairs) link(p.l.guid, p.r.id);
   /** @type {RunContext} */ const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
   const w = writers(c);
-  const { unparked, createTask, createLine, markLine } = w;
+  const { unparked, createTask, createRefused, createLine, markLine } = w;
   const newRemoteIds = new Set(newRemote.map((r) => r.id));
   const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
 
@@ -1727,7 +1734,7 @@ async function run(pair, deps, opts, rep) {
   for (const { l, copy } of newLocal) {
     const pg = lpar(l);
     const sent = () => ({ ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
-    if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) { // refused in this load, unchanged since (thymer-todo-djr)
+    if (createRefused(l.guid, sent())) { // refused in this load, unchanged since (thymer-todo-djr)
       counts.skipped++;
       continue;
     }

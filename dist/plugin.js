@@ -947,7 +947,8 @@ var plugins = (() => {
       await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
       return true;
     }, "markLine");
-    return { unparked, unpark, createTask, createLine: createLine2, markLine };
+    const createRefused = /* @__PURE__ */ __name((guid, t) => cache.forbidden.get(guid) === JSON.stringify(t), "createRefused");
+    return { unparked, unpark, createTask, createRefused, createLine: createLine2, markLine };
   }
   __name(writers, "writers");
   function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete }) {
@@ -1200,7 +1201,7 @@ var plugins = (() => {
     return { steps, open };
   }
   __name(mergeSteps, "mergeSteps");
-  async function restoreSteps(c, { unpark, createTask, createLine: createLine2, markLine }, { tombRows, parkedRemote, waiting }) {
+  async function restoreSteps(c, { unpark, createTask, createRefused, createLine: createLine2, markLine }, { tombRows, parkedRemote, waiting }) {
     const { pair, deps, rep, j, guidToId, idToGuid, lpar } = c;
     const { store, remote, cache } = deps;
     const counts = rep.counts;
@@ -1330,10 +1331,14 @@ var plugins = (() => {
             await drop();
           }, "body");
         } else if (l) {
+          const pg = lpar(l);
+          const sent = /* @__PURE__ */ __name(() => ({ ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null }), "sent");
+          if (createRefused(l.guid, sent())) {
+            counts.skipped++;
+            continue;
+          }
           body = /* @__PURE__ */ __name(async () => {
-            const pg = lpar(l);
-            const t = { ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null };
-            await createTask(l.guid, t);
+            await createTask(l.guid, sent());
             if (l.reserved.length) await store.park(l.guid, null, pair);
             counts.restored++;
             await drop();
@@ -1424,7 +1429,7 @@ var plugins = (() => {
     for (const p of j.pairs) link(p.l.guid, p.r.id);
     const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
     const w = writers(c);
-    const { unparked, createTask, createLine: createLine2, markLine } = w;
+    const { unparked, createTask, createRefused, createLine: createLine2, markLine } = w;
     const newRemoteIds = new Set(newRemote.map((r) => r.id));
     const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
     let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
@@ -1442,7 +1447,7 @@ var plugins = (() => {
     for (const { l, copy } of newLocal) {
       const pg = lpar(l);
       const sent = /* @__PURE__ */ __name(() => ({ ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null }), "sent");
-      if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) {
+      if (createRefused(l.guid, sent())) {
         counts.skipped++;
         continue;
       }

@@ -2734,6 +2734,24 @@ describe("engine", () => {
     deep([w.remote.row(id)?.reserved, w.store.entries(w.pair, "conflict").map((e) => e.entry.field)], [[], ["description"]]);
   });
 
+  it("thymer-todo-jbgq: a restore's create the server refuses is not sent again until the line changes", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    await run(w);
+    w.remote.deleteTask(a.id);
+    await run(w); // flag mode: the line is parked deleted, with its tombstone
+    w.store.tick(w.pair, "tombstone", true);
+    w.remote.fault({ op: "create", error: "invalid" });
+    await run(w);
+    reset(w);
+    const r = await run(w);
+    deep([r.counts.skipped, w.remote.calls.filter((x) => x === "create"), w.remote.writes, w.store.writes], [1, [], 0, 0], [...w.store.calls, ...w.remote.calls].join(","));
+    w.remote.fault(null);
+    w.store.edit(a.guid, { title: "A2" });
+    await run(w);
+    deep(w.remote.tasks(1).map((t) => t.task.title), ["A2"]);
+  });
+
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
     w.store.seed(w.target, task({ title: "A" }));
