@@ -2298,6 +2298,184 @@ var plugins = (() => {
   }
   __name(createFields, "createFields");
 
+  // src/thymer-migrate.js
+  function migrate({ sdk, tails, mains, logTails, members, collection, dataCollection: dataCollection2, scanPair, inCollection, newRecord, isSpare, trashIfEmpty, dropEntries, titleOf, addViews, mirror }) {
+    const data = sdk.data;
+    async function moveOut(line, col, name) {
+      let spare;
+      for (const r of await col.getAllRecords()) {
+        if (r.getName() !== name || !await isSpare(r)) continue;
+        spare = r;
+        break;
+      }
+      const rec = spare ?? newRecord("migrate", col, name);
+      try {
+        ok("migrate", [await line.move(rec, null)]);
+      } catch (e) {
+        if (!spare) await trashIfEmpty(rec);
+        throw e;
+      }
+    }
+    __name(moveOut, "moveOut");
+    async function asText(rec, kids, line, parent, after, props, flip) {
+      const made = await createLine(
+        rec,
+        parent,
+        after,
+        "text",
+        /** @type {Seg[]} */
+        line.segments,
+        props
+      );
+      ok("migrate", [made]);
+      const copy = (
+        /** @type {PluginLineItem} */
+        made
+      );
+      let prev = null;
+      for (const k of kids.get(line.guid) ?? []) prev = await asText(rec, kids, k, copy, prev, k.props);
+      await flip?.(copy);
+      return copy;
+    }
+    __name(asText, "asText");
+    const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
+      const m = readMeta(l.props?.[META_KEY]);
+      if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
+      const { start, due } = readLine(sdk, l, []).task;
+      return due === null ? m.moving !== void 0 : start === null && due === m.base.start;
+    }), "oldStarts");
+    const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {
+      const line = mainOf(s.lines);
+      if (!line) return false;
+      const mark = markOf(line, s.rec);
+      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !LINELESS.has(k) && !(k in mark));
+    }), "unfilled");
+    return async (pair, hold = async () => {
+    }, now = Date.now) => {
+      tails.clear();
+      mains.clear();
+      logTails.clear();
+      const col = await collection(pair);
+      let all = await scanPair(pair);
+      const left = /* @__PURE__ */ __name((from) => claims(from, pair, "target").map((s) => (
+        /** @type {Claim} */
+        s.claim.line
+      )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
+      const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
+      const conf = (
+        /** @type {any} */
+        col.getConfiguration()
+      );
+      const bare = !(conf.fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
+      const older = !bare && conf.custom?.[NEWER_KEY] !== 2;
+      if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+      await hold();
+      all = await scanPair(pair);
+      if (bare || older) await addViews("migrate", pair, older);
+      const leave = /* @__PURE__ */ __name(async (line, rec) => {
+        if (rec) await trashIfEmpty(rec);
+        ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
+      }, "leave");
+      for (const line of left(all)) {
+        const from = json(line.props?.[FROM_KEY]);
+        await leave(line, typeof from === "string" && await inCollection(pair, from, true) ? data.getRecord(from) : null);
+      }
+      const repoint = /* @__PURE__ */ __name(async (from, to) => {
+        for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
+          const mark = json(l.props?.[META_KEY]);
+          if (mark?.restores === from) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: to }))]);
+        }
+      }, "repoint");
+      for (const s of logRecords(all)) {
+        const kids = groupBy(s.lines, (l) => l.parent_guid);
+        const gone = /* @__PURE__ */ new Set();
+        for (const [old, copy] of twins(s.lines)) {
+          await hold();
+          await repoint(old.guid, copy.guid);
+          await dropEntries(s.lines, [old.guid], "migrate");
+          gone.add(old.guid);
+        }
+        for (const old of taskEntries(s.lines).filter((l) => !gone.has(l.guid))) {
+          const e = entryOf(old);
+          const picked = logRows(s.lines, e.kind).find((r) => r.id === old.guid)?.picked;
+          const { [ENTRY_KEY]: entry, ...props } = old.props ?? {};
+          if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
+          props[WAS_KEY] = JSON.stringify(old.guid);
+          await hold();
+          await dropEntries(s.lines, s.lines.filter((l) => !entryOf(l) && json(l.props?.[WAS_KEY]) === old.guid).map((l) => l.guid), "migrate");
+          await asText(s.rec, kids, old, null, old, props, async (copy) => {
+            ok("migrate", [await copy.setMetaProperty(
+              ENTRY_KEY,
+              /** @type {string} */
+              entry
+            )]);
+            await repoint(old.guid, copy.guid);
+            ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
+          });
+          await dropEntries(s.lines, [old.guid], "migrate");
+        }
+      }
+      for (const role of ROLES) {
+        let todo = claims(all, pair, role);
+        const [winner] = todo;
+        todo = role === "target" && todo.some((x) => x.inPair) ? todo.reverse() : todo.filter((x) => x.inPair);
+        for (const s of todo) {
+          const claim = (
+            /** @type {Claim} */
+            s.claim
+          );
+          if (role === "target" && s.inPair) {
+            let after = claim.line;
+            for (const k of s.lines.filter((l) => l.parent_guid === claim.line.guid)) {
+              await hold();
+              after = await k.move(s.rec, after);
+              ok("migrate", [after]);
+            }
+            ok("migrate", [await /** @type {Claim} */
+            winner.claim.line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
+            for (const l of await s.rec.getLineItems(false)) {
+              if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
+              const title = titleOf(l);
+              if (title === null) continue;
+              await hold();
+              await moveOut(l, col, title);
+            }
+          }
+          await hold();
+          if (role === "target" && s !== winner) {
+            ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, null)]);
+            continue;
+          }
+          if (!s.inPair) continue;
+          const home = await dataCollection2(data, "migrate");
+          ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
+          if (role === "target") {
+            ok("migrate", [await claim.line.setMetaProperty(FROM_KEY, JSON.stringify(s.rec.guid))]);
+            await moveOut(claim.line, home, "Vikunja sync: state");
+            await leave(claim.line, s.rec);
+          } else ok("migrate", [await s.rec.moveToCollection(home)]);
+        }
+      }
+      for (const l of oldStarts(await scanPair(pair))) {
+        await hold();
+        const stored = json(l.props?.[META_KEY]);
+        if (await undate(
+          sdk,
+          "migrate",
+          l,
+          /** @type {Meta} */
+          readMeta(l.props?.[META_KEY]).base.start
+        )) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, moving: void 0, v: META_VERSION }))]);
+      }
+      for (const s of unfilled(await scanPair(pair))) {
+        await hold();
+        await mirror(s.rec);
+      }
+      members.clear();
+    };
+  }
+  __name(migrate, "migrate");
+
   // src/thymer.js
   var guarded = /* @__PURE__ */ __name((op, fn) => async (...a) => {
     try {
@@ -2444,55 +2622,6 @@ var plugins = (() => {
       return false;
     }
     __name(trashIfEmpty, "trashIfEmpty");
-    async function moveOut(line, col, name) {
-      let spare;
-      for (const r of await col.getAllRecords()) {
-        if (r.getName() !== name || !await isSpare(r)) continue;
-        spare = r;
-        break;
-      }
-      const rec = spare ?? newRecord("migrate", col, name);
-      try {
-        ok("migrate", [await line.move(rec, null)]);
-      } catch (e) {
-        if (!spare) await trashIfEmpty(rec);
-        throw e;
-      }
-    }
-    __name(moveOut, "moveOut");
-    async function asText(rec, kids, line, parent, after, props, flip) {
-      const made = await createLine(
-        rec,
-        parent,
-        after,
-        "text",
-        /** @type {Seg[]} */
-        line.segments,
-        props
-      );
-      ok("migrate", [made]);
-      const copy = (
-        /** @type {PluginLineItem} */
-        made
-      );
-      let prev = null;
-      for (const k of kids.get(line.guid) ?? []) prev = await asText(rec, kids, k, copy, prev, k.props);
-      await flip?.(copy);
-      return copy;
-    }
-    __name(asText, "asText");
-    const oldStarts = /* @__PURE__ */ __name((all) => all.filter(inScope).flatMap((s) => s.lines).filter((l) => {
-      const m = readMeta(l.props?.[META_KEY]);
-      if (m?.v !== 1 || !startOnly(m) || l.getTaskStatus() === null) return false;
-      const { start, due } = readLine(sdk, l, []).task;
-      return due === null ? m.moving !== void 0 : start === null && due === m.base.start;
-    }), "oldStarts");
-    const unfilled = /* @__PURE__ */ __name((all) => all.filter(inScope).filter((s) => {
-      const line = mainOf(s.lines);
-      if (!line) return false;
-      const mark = markOf(line, s.rec);
-      return Object.keys(readFields(s.rec, sdk.DateTime)).some((k) => !mark || !LINELESS.has(k) && !(k in mark));
-    }), "unfilled");
     async function fresh(op, guid) {
       const line = await lineOf(data, guid);
       if (!line) throw storeError(op, `no line ${guid}`);
@@ -3010,134 +3139,7 @@ ${logRole(kind)}`;
           if (opts.activate) await addViews("ensureRecords", pair);
           return remember(pair, await scanPair(pair));
         },
-        /**
-         * What an older build left in the pair's collection. Each top-level task line of the old target record moves into a
-         * record of its own; the claim line, with lease and server, into a record of the data collection; the log records
-         * move there whole. One move per claim, so there are never zero or two of them.
-         */
-        async migrate(pair, hold = async () => {
-        }, now = Date.now) {
-          tails.clear();
-          mains.clear();
-          logTails.clear();
-          const col = await collection(pair);
-          let all = await scanPair(pair);
-          const left = /* @__PURE__ */ __name((from) => claims(from, pair, "target").map((s) => (
-            /** @type {Claim} */
-            s.claim.line
-          )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
-          const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
-          const conf = (
-            /** @type {any} */
-            col.getConfiguration()
-          );
-          const bare = !(conf.fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
-          const older = !bare && conf.custom?.[NEWER_KEY] !== 2;
-          if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
-          await hold();
-          all = await scanPair(pair);
-          if (bare || older) await addViews("migrate", pair, older);
-          const leave = /* @__PURE__ */ __name(async (line, rec) => {
-            if (rec) await trashIfEmpty(rec);
-            ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
-          }, "leave");
-          for (const line of left(all)) {
-            const from = json(line.props?.[FROM_KEY]);
-            await leave(line, typeof from === "string" && await inCollection(pair, from, true) ? data.getRecord(from) : null);
-          }
-          const repoint = /* @__PURE__ */ __name(async (from, to) => {
-            for (const l of all.filter(inScope).flatMap((x) => x.lines)) {
-              const mark = json(l.props?.[META_KEY]);
-              if (mark?.restores === from) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...mark, restores: to }))]);
-            }
-          }, "repoint");
-          for (const s of logRecords(all)) {
-            const kids = groupBy(s.lines, (l) => l.parent_guid);
-            const gone = /* @__PURE__ */ new Set();
-            for (const [old, copy] of twins(s.lines)) {
-              await hold();
-              await repoint(old.guid, copy.guid);
-              await dropEntries(s.lines, [old.guid], "migrate");
-              gone.add(old.guid);
-            }
-            for (const old of taskEntries(s.lines).filter((l) => !gone.has(l.guid))) {
-              const e = entryOf(old);
-              const picked = logRows(s.lines, e.kind).find((r) => r.id === old.guid)?.picked;
-              const { [ENTRY_KEY]: entry, ...props } = old.props ?? {};
-              if (picked === true || picked === "local" || picked === "remote") props[PICK_KEY] = JSON.stringify(picked);
-              props[WAS_KEY] = JSON.stringify(old.guid);
-              await hold();
-              await dropEntries(s.lines, s.lines.filter((l) => !entryOf(l) && json(l.props?.[WAS_KEY]) === old.guid).map((l) => l.guid), "migrate");
-              await asText(s.rec, kids, old, null, old, props, async (copy) => {
-                ok("migrate", [await copy.setMetaProperty(
-                  ENTRY_KEY,
-                  /** @type {string} */
-                  entry
-                )]);
-                await repoint(old.guid, copy.guid);
-                ok("migrate", [await old.setMetaProperty(ENTRY_KEY, null)]);
-              });
-              await dropEntries(s.lines, [old.guid], "migrate");
-            }
-          }
-          for (const role of ROLES) {
-            let todo = claims(all, pair, role);
-            const [winner] = todo;
-            todo = role === "target" && todo.some((x) => x.inPair) ? todo.reverse() : todo.filter((x) => x.inPair);
-            for (const s of todo) {
-              const claim = (
-                /** @type {Claim} */
-                s.claim
-              );
-              if (role === "target" && s.inPair) {
-                let after = claim.line;
-                for (const k of s.lines.filter((l) => l.parent_guid === claim.line.guid)) {
-                  await hold();
-                  after = await k.move(s.rec, after);
-                  ok("migrate", [after]);
-                }
-                ok("migrate", [await /** @type {Claim} */
-                winner.claim.line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
-                for (const l of await s.rec.getLineItems(false)) {
-                  if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
-                  const title = titleOf(l);
-                  if (title === null) continue;
-                  await hold();
-                  await moveOut(l, col, title);
-                }
-              }
-              await hold();
-              if (role === "target" && s !== winner) {
-                ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, null)]);
-                continue;
-              }
-              if (!s.inPair) continue;
-              const home = await dataCollection(data, "migrate");
-              ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
-              if (role === "target") {
-                ok("migrate", [await claim.line.setMetaProperty(FROM_KEY, JSON.stringify(s.rec.guid))]);
-                await moveOut(claim.line, home, "Vikunja sync: state");
-                await leave(claim.line, s.rec);
-              } else ok("migrate", [await s.rec.moveToCollection(home)]);
-            }
-          }
-          for (const l of oldStarts(await scanPair(pair))) {
-            await hold();
-            const stored = json(l.props?.[META_KEY]);
-            if (await undate(
-              sdk,
-              "migrate",
-              l,
-              /** @type {Meta} */
-              readMeta(l.props?.[META_KEY]).base.start
-            )) ok("migrate", [await l.setMetaProperty(META_KEY, JSON.stringify({ ...stored, moving: void 0, v: META_VERSION }))]);
-          }
-          for (const s of unfilled(await scanPair(pair))) {
-            await hold();
-            await mirror(s.rec);
-          }
-          members.clear();
-        },
+        migrate: migrate({ sdk, tails, mains, logTails, members, collection, dataCollection, scanPair, inCollection, newRecord, isSpare, trashIfEmpty, dropEntries, titleOf, addViews, mirror }),
         async files(pair, taskGuid) {
           const task = await lineOf(data, taskGuid);
           if (!task || task.getTaskStatus() === null || await outside(pair, task.getRecord().guid)) return null;
