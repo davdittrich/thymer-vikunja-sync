@@ -681,8 +681,8 @@ The build uses the Thymer plugin SDK files from commit
   tasks. If the server rejects it (400), the plugin reads all tasks instead
   when the ties fill more than a page.
 * **Rejected writes.** Vikunja rejects some writes as invalid, such as a tag
-  over 250 characters. The plugin skips that task, warns once per load, and
-  syncs the other tasks. It sends the write again only after the write or the
+  over 250 characters. The plugin skips that task, warns once per load for
+  each such task, and syncs the other tasks. It sends the write again only after the write or the
   task changes.
 * **Speed.** One `getLineItems` call on a record with 1,000 lines took 3.5 ms
   cold, after a restart, and 2 to 3 ms warm, on one Linux desktop. This is not

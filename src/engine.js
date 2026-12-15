@@ -48,7 +48,7 @@
  *   line of, so it may delete one whose line is gone at once (thymer-todo-mmu). `oversize` ("v:vid:id", "t:blob"): the
  *   files found over MAX_FILE_BYTES only when moved, though their stated size is less; not read again (thymer-todo-dow).
  *   `told`: the warnings given in this load, each once; never pruned, as it is meant to last the load and is bounded
- *   by the distinct file names (thymer-todo-7ux).
+ *   by the distinct file names (thymer-todo-7ux) and rejected tasks (thymer-todo-4ddv).
  * @typedef {{ class: "network" | "auth" | "rate" | "server" | "missing" | "forbidden" | "invalid", status?: number,
  *   message: string, written?: string[] }} RemoteError
  *   `forbidden` (an addition, thymer-todo-dr1): a write the task's project refuses (shared read-only); that step is
@@ -191,16 +191,18 @@ const forbiddenText = (pair) => `Vikunja refused a write: the token's user may o
 /** A write Vikunja refuses for its task alone: a read-only project's (thymer-todo-dr1) or an invalid one (thymer-todo-7jt6).
  * @param {unknown} e @returns {RemoteError | null} */
 const refusal = (e) => (isTyped(e) && (e.class === "forbidden" || e.class === "invalid") ? /** @type {RemoteError} */ (e) : null);
-/** A refused write (`refusal`): the task is skipped, with one warning of each class per load (thymer-todo-dr1), and
- * no write to `task` is planned again until it changes (thymer-todo-cn8). `title` names the task in the invalid warning.
+/** A refused write (`refusal`): the task is skipped, with one warning per load for each read-only project
+ * (thymer-todo-dr1) and each rejected task (thymer-todo-4ddv), and no write to `task` is planned again until it
+ * changes (thymer-todo-cn8). `title` names the task in the invalid warning.
  * @param {Pair} pair @param {Deps} deps @param {Report} rep @param {RemoteError} e @param {string} title @param {RemoteTask} [task] */
 const skipRefused = (pair, deps, rep, e, title, task) => {
   rep.counts.skipped++;
   if (task) deps.cache.forbidden.set(task.id, task.updated);
-  if (deps.cache.told.has(e.class)) return;
-  deps.cache.told.add(e.class);
-  (rep.warnings ??= []).push(e.class === "forbidden" ? forbiddenText(pair)
-    : `Vikunja rejected a write for "${title}" (${e.message}). Tasks it rejects are not synced to Vikunja until they change.`);
+  const text = e.class === "forbidden" ? forbiddenText(pair)
+    : `Vikunja rejected a write for "${title}" (${e.message}). Tasks it rejects are not synced to Vikunja until they change.`;
+  if (deps.cache.told.has(text)) return;
+  deps.cache.told.add(text);
+  (rep.warnings ??= []).push(text);
 };
 /** A write to `t` was refused in this load and `t` is unchanged since: none is planned again (thymer-todo-cn8).
  * @param {Cache} cache @param {RemoteTask} t */

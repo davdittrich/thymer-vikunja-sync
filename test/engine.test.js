@@ -2534,6 +2534,20 @@ describe("engine", () => {
     deep(w.remote.calls.filter((x) => x === "update"), ["update"]);
   });
 
+  it("thymer-todo-4ddv: each task the server rejects is warned of once per load, not only the first", async () => {
+    const w = await world();
+    const a = link(w, { title: "A" });
+    const b = link(w, { title: "B" });
+    await run(w);
+    w.store.edit(a.guid, { due: "2030-01-01" });
+    w.store.edit(b.guid, { due: "2030-01-01" });
+    w.remote.fault({ op: "update", error: "invalid" });
+    const r = await run(w);
+    deep((r.warnings ?? []).map((t) => /"(\w)"/.exec(t)?.[1]).sort(), ["A", "B"]);
+    w.store.edit(a.guid, { due: "2030-01-02" }); // sent again and rejected again: told already
+    deep((await run(w)).warnings, undefined);
+  });
+
   it("thymer-todo-3e9m: an update that fails at any write request leaves every overwritten Vikunja value in the history", async () => {
     for (const status of [400, 403, 404, 500]) {
       for (let k = 1; ; k++) {

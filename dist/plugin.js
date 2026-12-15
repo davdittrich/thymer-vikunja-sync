@@ -38,9 +38,10 @@ var plugins = (() => {
   var skipRefused = /* @__PURE__ */ __name((pair, deps, rep, e, title, task) => {
     rep.counts.skipped++;
     if (task) deps.cache.forbidden.set(task.id, task.updated);
-    if (deps.cache.told.has(e.class)) return;
-    deps.cache.told.add(e.class);
-    (rep.warnings ??= []).push(e.class === "forbidden" ? forbiddenText(pair) : `Vikunja rejected a write for "${title}" (${e.message}). Tasks it rejects are not synced to Vikunja until they change.`);
+    const text = e.class === "forbidden" ? forbiddenText(pair) : `Vikunja rejected a write for "${title}" (${e.message}). Tasks it rejects are not synced to Vikunja until they change.`;
+    if (deps.cache.told.has(text)) return;
+    deps.cache.told.add(text);
+    (rep.warnings ??= []).push(text);
   }, "skipRefused");
   var refusedBefore = /* @__PURE__ */ __name((cache, t) => cache.forbidden.get(t.id) === t.updated, "refusedBefore");
   var TRIM_CHUNK = 50;
