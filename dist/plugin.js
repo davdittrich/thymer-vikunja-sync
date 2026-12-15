@@ -291,6 +291,13 @@ var plugins = (() => {
     return { claim, upload, add, detach, drop, big, keep };
   }
   __name(filePlan, "filePlan");
+  var CREATED = (
+    /** @type {Task} */
+    { labels: (
+      /** @type {string[]} */
+      []
+    ), parent: null }
+  );
   var SKIPPED = /* @__PURE__ */ Symbol("skipped");
   var digest = /* @__PURE__ */ __name(async (a) => new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", a)).join(), "digest");
   async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids = /* @__PURE__ */ new Set(), rebuild = false, settling = false) {
@@ -410,7 +417,7 @@ var plugins = (() => {
             rs[0]
           );
           handledR.add(r2.id);
-          j.pairs.push({ l, r: r2, base: null, needMarker: false, mode: "adopt-local" });
+          j.pairs.push({ l, r: r2, base: CREATED, needMarker: false, mode: "adopt-local" });
         } else if (rs) j.skipped++;
         else j.newLocal.push({ l, copy: false });
         continue;

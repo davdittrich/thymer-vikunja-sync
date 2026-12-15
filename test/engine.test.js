@@ -216,6 +216,24 @@ describe("engine", () => {
       await settle(w);
     });
 
+    it("0gc: a create whose label or parent call fails is adopted without a conflict", async () => {
+      for (const op of ["label", "parent"]) {
+        const w = await world();
+        const p = link(w, { title: "P" });
+        const guid = w.store.seed(w.target, task({ title: "X", labels: ["a"] }), { parentGuid: p.guid });
+        w.remote.fault({ op, from: 1, error: "network" });
+        eq((await run(w)).halted, "error", op);
+        w.remote.fault(null);
+        const r = await run(w);
+        eq(r.counts.adopted, 1, op);
+        eq(r.counts.conflicts, 0, op);
+        const id = /** @type {number} */ (w.store.line(guid)?.meta?.vikunjaId);
+        deep(rt(w, id).labels, ["a"], op);
+        eq(rt(w, id).parent, p.id, op);
+        await settle(w);
+      }
+    });
+
     it("Vikunja task to Thymer line: a crash before the marker", async () => {
       const w = await world();
       w.remote.seed(1, task({ title: "Y", description: "note" }));

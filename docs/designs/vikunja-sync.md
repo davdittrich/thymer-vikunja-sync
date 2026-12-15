@@ -395,6 +395,13 @@ run finish an interrupted create instead of repeating it:
 | Vikunja task from a Thymer line | the task, with the marker | the line's meta, with the full base | a marked task; its line has no meta | adopts it |
 | Thymer line from a Vikunja task | the line with its meta in one call (Q4); the base's `done` false and description empty | the done status, the note lines, the marker, then the full base | a line whose meta names an unmarked task; the done status may be missing, and at most part of the description | adopts it; a missing done status takes the Vikunja value; any written note text counts as a Thymer change |
 
+A create sends labels and the parent after the task. The adoption of a line
+with no meta therefore uses the base `{ labels: [], parent: null }`, so an
+interrupted create sends them and opens no conflict. The plugin cannot tell
+such a line from one whose link was forgotten or that was moved back. There
+too, a side with no labels or no parent takes the other side's value instead
+of a conflict. Nothing is lost.
+
 Writing the full base last means a crash can never make an empty local
 description look like a deliberate deletion of the Vikunja description.
 

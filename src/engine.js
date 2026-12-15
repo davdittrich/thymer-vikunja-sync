@@ -504,6 +504,10 @@ async function filePlan(files, known, attachments, mode, match, sure) {
   return { claim, upload, add, detach, drop, big, keep };
 }
 
+/** The base of an adopted create: what it holds before its label and parent calls, so an interrupted one is no conflict
+ * (thymer-todo-0gc). No other field has a base. */
+const CREATED = /** @type {Task} */ ({ labels: /** @type {string[]} */ ([]), parent: null });
+
 /** An attachment call that was not made or did nothing. */
 const SKIPPED = Symbol("skipped");
 
@@ -617,7 +621,7 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
       if (rs && rs.length === 1 && !handledR.has(/** @type {RemoteTask} */ (rs[0]).id)) {
         const r = /** @type {RemoteTask} */ (rs[0]);
         handledR.add(r.id);
-        j.pairs.push({ l, r, base: null, needMarker: false, mode: "adopt-local" });
+        j.pairs.push({ l, r, base: CREATED, needMarker: false, mode: "adopt-local" });
       } else if (rs) j.skipped++;
       else j.newLocal.push({ l, copy: false });
       continue;
