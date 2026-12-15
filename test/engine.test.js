@@ -429,6 +429,46 @@ async function createStep(out, prefer, exit, k, reedit) {
 }
 
 /**
+ * A new Vikunja task's line, then its marker, under `prefer`, ends early at `exit` (write request `k`); `reedit` changes
+ * the description between runs, then a new load runs without faults. At the end one line links the task, and both hold
+ * the user's last description with no conflict: the base held what the line's create wrote.
+ * @param {{ fired: boolean }} out @param {Pair["prefer"]} prefer @param {Exit} exit @param {number} k
+ * @param {"none" | "thymer" | "vikunja"} reedit
+ */
+async function lineStep(out, prefer, exit, k, reedit) {
+  const at = `line create under prefer ${prefer}, ${exit} at write ${k}, re-edit ${reedit}`;
+  const w = await world({ pair: { prefer } });
+  const v = exitWorld(w);
+  const id = v.server.seed(1, { title: "N", description: "<p>d</p>", done: true });
+  v.arm(k, exit);
+  await v.go();
+  out.fired = v.hit;
+  const gone = v.gone;
+  v.disarm();
+  const lines = () => w.store.tasks(w.pair).filter((l) => !l.reserved.length);
+  const [l] = lines();
+  let [mine, theirs] = ["d", "d"];
+  if (reedit === "thymer" && l) {
+    w.store.edit(l.guid, { description: "d2" });
+    mine = "d2";
+  } else if (reedit === "vikunja" && !gone) {
+    await v.user.update(id, { description: "d3" }, (await v.user.get(id)).task, undefined, 1);
+    theirs = "d3";
+  }
+  v.deps.cache = newCache(); // a new load: what this one skipped is tried again
+  w.box.t += ORPHAN_GRACE_MS;
+  await v.go();
+  w.box.t += ORPHAN_GRACE_MS;
+  await v.go();
+  if (gone) return;
+  const ls = lines();
+  const t = (await v.user.get(id));
+  const conflicts = w.store.entries(w.pair, "conflict").map((e) => e.entry.field);
+  const want = mine === "d" ? theirs : mine;
+  deep([ls.length, ls[0]?.meta?.vikunjaId, t.markerGuid, ls[0]?.task.description, t.task.description, ls[0]?.task.done, conflicts], [1, id, ls[0]?.guid, want, want, true, []], at);
+}
+
+/**
  * A loss and its restore: `side` deletes the task (Thymer its line, Vikunja its task) under `mode`; `half`: the park
  * ended after its label landed (400 at its description write). The exit fires in `phase`: the park or delete of the
  * loss, or the restore after the user ticks its tombstone; `reedit` changes the title between that run and a new load
@@ -3097,6 +3137,7 @@ describe("engine", () => {
       await every((out, exit, k, reedit) => pairStep(out, prefer, exit, k, reedit));
       await every((out, exit, k, reedit) => unparkStep(out, prefer, exit, k, reedit));
       await every((out, exit, k, reedit) => createStep(out, prefer, exit, k, reedit));
+      await every((out, exit, k, reedit) => lineStep(out, prefer, exit, k, reedit));
     }
     /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
     const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }, { side: "thymer", mode: "delete" }, { side: "vikunja", mode: "flag" }, { side: "vikunja", mode: "delete" }];

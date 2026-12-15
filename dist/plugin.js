@@ -945,17 +945,13 @@ var plugins = (() => {
     const createLine2 = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
       const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
       link(guid, id);
-      if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
       return guid;
     }, "createLine");
-    const markLine = /* @__PURE__ */ __name(async (guid, id, t, expect) => {
-      const res = await remote.update(id, {}, expect, guid, pair.projectId);
-      if (res === "stale") {
-        counts.stale++;
-        return false;
-      }
-      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-      return true;
+    const markLine = /* @__PURE__ */ __name(async (guid, id, expect) => {
+      if (await remote.update(id, {}, expect, guid, pair.projectId) === "done") return true;
+      counts.stale++;
+      return false;
     }, "markLine");
     const createRefused = /* @__PURE__ */ __name((guid, t) => cache.forbidden.get(guid) === JSON.stringify(t), "createRefused");
     return { unparked, unpark, createTask, createRefused, createLine: createLine2, markLine };
@@ -1343,7 +1339,7 @@ var plugins = (() => {
             const guid = await createLine2(c2.id, t, pg, e.recordGuid);
             if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
             const free = !c2.reserved.length || await unpark(c2);
-            if (await markLine(guid, c2.id, t, c2.task)) counts.restored++;
+            if (await markLine(guid, c2.id, c2.task)) counts.restored++;
             if (free) await drop();
           }, "body");
         }
@@ -1507,7 +1503,7 @@ var plugins = (() => {
           const pg = pp === null ? null : idToGuid.get(pp) ?? null;
           const t = { ...r.task, parent: pg === null ? null : pp };
           const guid = await createLine2(r.id, t, pg, null);
-          if (await markLine(guid, r.id, t, r.task)) counts.created++;
+          if (await markLine(guid, r.id, r.task)) counts.created++;
         }
       });
     }

@@ -1209,26 +1209,23 @@ function writers({ pair, deps, rep, link }) {
     }
     await linkTo(id);
   };
-  /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
-   * base holds only what the meta write itself leaves on the line: store.create writes the done status and the
-   * description after it (bj6.140). Once it returns, the line is done, and the base must say so: a stale marker write
-   * would else read a later Vikunja uncheck as unchanged (bj6.187).
+  /** A new line for a Vikunja task gets its meta at once; the marker follows in `markLine`. The first base holds only
+   * what the meta write itself leaves on the line: store.create writes the done status and the description after it
+   * (bj6.140). Once it returns, the line holds the whole task, and the base says so, whatever the marker write does: a
+   * stale or refused one would else read a later Vikunja uncheck or a note edit as no change (bj6.187, thymer-todo-rw32).
+   * The full meta also fills the record's fields of a main task.
    * @param {number} id @param {Task} t @param {string | null} pg @param {string | null} recordGuid @returns {Promise<string>} */
   const createLine = async (id, t, pg, recordGuid) => {
     const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
     link(guid, id);
-    if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
     return guid;
   };
-  /** A stale task keeps the first base: the next run adopts the line. @param {string} guid @param {number} id @param {Task} t @param {Task} expect @returns {Promise<boolean>} */
-  const markLine = async (guid, id, t, expect) => {
-    const res = await remote.update(id, {}, expect, guid, pair.projectId);
-    if (res === "stale") {
-      counts.stale++;
-      return false;
-    }
-    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-    return true;
+  /** The marker of a line's task; a stale task stays unmarked: the next run adopts the line. @param {string} guid @param {number} id @param {Task} expect @returns {Promise<boolean>} */
+  const markLine = async (guid, id, expect) => {
+    if ((await remote.update(id, {}, expect, guid, pair.projectId)) === "done") return true;
+    counts.stale++;
+    return false;
   };
   /** A create of `t` for line `guid` was refused in this load: none is planned again until the line changes
    * (thymer-todo-djr, thymer-todo-jbgq). @param {string} guid @param {Task} t */
@@ -1622,7 +1619,7 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
           const guid = await createLine(c.id, t, pg, e.recordGuid);
           if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
           const free = !c.reserved.length || (await unpark(c));
-          if (await markLine(guid, c.id, t, c.task)) counts.restored++;
+          if (await markLine(guid, c.id, c.task)) counts.restored++;
           if (free) await drop(); // else the kept tombstone unparks the task at a later run, above (thymer-todo-9zu)
         };
       }
@@ -1806,7 +1803,7 @@ async function run(pair, deps, opts, rep) {
         const pg = pp === null ? null : (idToGuid.get(pp) ?? null);
         const t = { ...r.task, parent: pg === null ? null : pp };
         const guid = await createLine(r.id, t, pg, null);
-        if (await markLine(guid, r.id, t, r.task)) counts.created++;
+        if (await markLine(guid, r.id, r.task)) counts.created++;
       },
     });
   }

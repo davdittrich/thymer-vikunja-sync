@@ -403,7 +403,7 @@ run finish an interrupted create instead of repeating it:
 | Creating | First write | Then | A crash in between leaves | The next run |
 | --- | --- | --- | --- | --- |
 | Vikunja task from a Thymer line | the task, with the marker | the line's meta, with the full base | a marked task; its line has no meta | adopts it |
-| Thymer line from a Vikunja task | the line with its meta in one call (Q4); the base's `done` false and description empty | the done status, the note lines, the marker, then the full base | a line whose meta names an unmarked task; the done status may be missing, and at most part of the description | adopts it; a missing done status takes the Vikunja value; any written note text counts as a Thymer change |
+| Thymer line from a Vikunja task | the line with its meta in one call (Q4); the base's `done` false and description empty | the done status, the note lines, the full base, then the marker (thymer-todo-rw32) | a line whose meta names an unmarked task; the done status may be missing, and at most part of the description | adopts it; a missing done status takes the Vikunja value; any written note text counts as a Thymer change |
 
 A create sends labels and the parent after the task. The adoption of a line
 with no meta therefore uses the base `{ labels: [], parent: null }`, so an
@@ -660,7 +660,9 @@ or delete logs its tombstone first and drops it only when nothing was removed:
 the write was stale, or refused before any request landed. A create that fails
 after its task landed links the line at once, with the base of what landed: the
 task's fields, and its labels only if they landed (thymer-todo-chus). A task
-that is gone again gets no link, and the next run creates it anew.
+that is gone again gets no link, and the next run creates it anew. A line made
+for a new Vikunja task takes the base of the whole task once its create
+returns, before the marker write (thymer-todo-rw32).
 
 **Limit.** A halt writes no base, and links no task a create made. The next run reads a field that landed as
 agreed, but an edit of it on either side before then reads as a conflict, or
