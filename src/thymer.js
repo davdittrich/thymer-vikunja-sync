@@ -1218,7 +1218,7 @@ export function createTaskStore(sdk) {
       ok("setMeta", [await line.setMetaProperty(META_KEY, stored)]);
     },
 
-    /** @param {Pair} [pair] known: a line outside the pair's collection or in a log record is not written (bj6.280) */
+    /** @param {Pair} pair a line outside the pair's collection or in a log record is not written (bj6.280) */
     async park(guid, kind, pair) {
       const home = (await fresh("park", guid)).getRecord().guid;
       if (await outside(pair, home)) return "stale";
@@ -1235,8 +1235,8 @@ export function createTaskStore(sdk) {
       return "done";
     },
 
-    /** @param {Pair} [pair] known: a line moved out of the pair's collection or into a log record is not deleted (bj6.241)
-     * @param {Task} [expect] the line as listed: one edited since is not deleted (thymer-todo-n19) */
+    /** @param {Pair} pair a line moved out of the pair's collection or into a log record is not deleted (bj6.241)
+     * @param {Task} expect the line as listed: one edited since is not deleted (thymer-todo-n19) */
     async remove(guid, pair, expect) {
       tails.clear();
       mains.clear();

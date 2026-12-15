@@ -85,8 +85,8 @@
  *   create(pair: Pair, task: Task, meta: Meta | RestoreMark | null, parentGuid: string | null, recordGuid?: string | null): Promise<string>,
  *   update(guid: string, changed: Partial<Task>, expect: Task, parentGuid: string | null | undefined, pair: Pair): Promise<"done" | "stale">,
  *   setMeta(guid: string, meta: Meta | null): Promise<void>,
- *   park(guid: string, kind: ReservedKind | null, pair?: Pair): Promise<"done" | "stale">,
- *   remove(guid: string, pair?: Pair, expect?: Task): Promise<"done" | "stale">,
+ *   park(guid: string, kind: ReservedKind | null, pair: Pair): Promise<"done" | "stale">,
+ *   remove(guid: string, pair: Pair, expect: Task): Promise<"done" | "stale">,
  *   lease(pair: Pair): Promise<(Lease & { server: string | null }) | null>,
  *   setLease(pair: Pair, lease: Lease | null): Promise<void>,
  *   log(pair: Pair, kind: LogKind, entry: ConflictEntry | TombstoneEntry): Promise<string>,
@@ -134,9 +134,9 @@
  *   list(projectId: number, opts?: { since?: string }): Promise<{ tasks: RemoteTask[], maxUpdated: string | null, onePage: boolean, needsFull: boolean }>,
  *   get(id: number): Promise<RemoteTask>,
  *   create(projectId: number, task: Task, markerGuid: string | null): Promise<number>,
- *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number, force?: boolean): Promise<"done" | "stale" | "refused">,
- *   park(id: number, kind: ReservedKind | null, projectId?: number): Promise<"done" | "stale">,
- *   remove(id: number, projectId?: number, expect?: Task): Promise<"done" | "stale">,
+ *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid: string | null | undefined, projectId: number, force?: boolean): Promise<"done" | "stale" | "refused">,
+ *   park(id: number, kind: ReservedKind | null, projectId: number): Promise<"done" | "stale">,
+ *   remove(id: number, projectId: number, expect: Task): Promise<"done" | "stale">,
  *   onRequest(hook: (() => Promise<void>) | null): void,
  *   download(taskId: number, fileId: number, projectId?: number): Promise<ArrayBuffer | null | "stale">,
  *   attach(taskId: number, file: FileData, projectId: number): Promise<number | null | "stale">,
@@ -151,8 +151,9 @@
  *   the run inside a slow step (bj6.150); its throw ends the request unsent. It runs once more after the answer, whose
  *   Thymer write must not outlast the lease either; that throw drops the answer (thymer-todo-hlx). `null` removes it.
  *   `projectId` of `update`, `park` and `remove` (an addition, bj6.201, bj6.239): a task in another project is not the
- *   pair's; update, park and remove return "stale" with no write (bj6.281). With `projectId`, park and remove answer
- *   "done" for a task that is gone: nothing is left to park or delete (bj6.256, bj6.323).
+ *   pair's; update, park and remove return "stale" with no write (bj6.281). park and remove answer "done" for a task
+ *   that is gone: nothing is left to park or delete (bj6.256, bj6.323). The scope and edit arguments of `update`, `park`
+ *   and `remove`, here and in the store, are required: a caller cannot drop a check by leaving one out (thymer-todo-567a).
  *   `update` answers "refused" (an addition, thymer-todo-7gj) where the new description would rewrite a block that
  *   holds more than plain text: every other field is written, the description is not. `force` (the user picked
  *   Thymer's text) writes it anyway.

@@ -15,6 +15,10 @@ import { fakeRemote, task } from "./fakes.js";
  * @typedef {import("../src/engine.js").Task} Task
  * @typedef {import("../src/engine.js").Pair} Pair
  * @typedef {Awaited<ReturnType<typeof world>>} World
+ * @typedef {ReturnType<typeof createTaskStore> & {
+ *   park(guid: string, kind: any, pair?: Pair): Promise<"done" | "stale">,
+ *   remove(guid: string, pair?: Pair, expect?: Task): Promise<"done" | "stale">,
+ * }} LooseStore the adapter's own cases also call it without the arguments the port requires (thymer-todo-567a)
  */
 
 const META = "davdittrich.vikunja-sync";
@@ -332,7 +336,7 @@ async function world(o = {}) {
   const t = fakeSdk();
   t.addCollection("C1");
   t.addCollection("C2");
-  const store = createTaskStore(/** @type {any} */ (t.sdk));
+  const store = /** @type {LooseStore} */ (createTaskStore(/** @type {any} */ (t.sdk)));
   /** @type {Pair} */
   const pair = { id: "p", collectionGuid: "C1", projectId: 1, deleteMode: "flag", prefer: "none", active: true };
   await store.ensureRecords(pair, o.noTarget ? {} : { activate: true });

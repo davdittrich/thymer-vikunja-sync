@@ -16,6 +16,21 @@ import { task } from "./fakes.js";
  * @typedef {import("../src/engine.js").Task} Task
  */
 
+/** Never run: `npm run check` fails here once a safety argument is optional again (thymer-todo-567a).
+ * @param {TaskStore} store @param {TaskRemote} remote @param {Pair} pair */
+export function safetyArgumentsAreRequired(store, remote, pair) {
+  // @ts-expect-error safety argument required
+  store.park("g", "deleted");
+  // @ts-expect-error safety argument required
+  store.remove("g", pair);
+  // @ts-expect-error safety argument required
+  remote.update(1, {}, task(), null);
+  // @ts-expect-error safety argument required
+  remote.park(1, "deleted");
+  // @ts-expect-error safety argument required
+  remote.remove(1, 1);
+}
+
 /**
  * @param {string} label
  * @param {(opts?: { noTarget?: boolean }) => Promise<{ store: TaskStore, pair: Pair, away(guid: string, where: "collection" | "log"): Promise<void> }>} make
@@ -67,11 +82,11 @@ export function storeContract(label, make) {
       const { store, pair } = await make();
       const t = task();
       const guid = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
-      await store.park(guid, "deleted");
+      await store.park(guid, "deleted", pair);
       let l = (await store.list(pair)).find((x) => x.guid === guid);
       assert.deepEqual(l?.reserved, ["deleted"]);
       assert.equal(l?.meta, null);
-      await store.park(guid, null);
+      await store.park(guid, null, pair);
       await store.setMeta(guid, { v: 1, vikunjaId: 2, base: t });
       l = (await store.list(pair)).find((x) => x.guid === guid);
       assert.deepEqual(l?.reserved, []);
@@ -94,7 +109,7 @@ export function storeContract(label, make) {
       const parent = await store.create(pair, t, { v: 1, vikunjaId: 1, base: t }, null);
       const child = await store.create(pair, t, { v: 1, vikunjaId: 2, base: t }, parent);
       assert.equal((await store.list(pair)).find((x) => x.guid === child)?.parentGuid, parent);
-      assert.equal(await store.remove(parent, pair), "done");
+      assert.equal(await store.remove(parent, pair, t), "done");
       const rest = await store.list(pair);
       assert.equal(rest.find((x) => x.guid === parent), undefined);
       assert.equal(rest.find((x) => x.guid === child)?.parentGuid, null);
@@ -182,7 +197,7 @@ export function storeContract(label, make) {
         assert.equal(await store.update(guid, { title: "B" }, t, undefined, pair), "stale", where);
         assert.equal(await store.update(home, { title: "B" }, t, guid, pair), "stale", `${where}: a new parent out of scope`);
         assert.equal(await store.park(guid, "deleted", pair), "stale", where);
-        assert.equal(await store.remove(guid, pair), "stale", where);
+        assert.equal(await store.remove(guid, pair, t), "stale", where);
         await assert.rejects(store.create(pair, t, null, guid), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "store", where);
         assert.equal(await store.locate(pair, guid), "elsewhere", where);
         assert.equal((await store.list(pair)).find((x) => x.guid === home)?.task.title, "A", `${where}: the line in scope is unchanged`);
@@ -290,12 +305,12 @@ export function remoteContract(label, make) {
       const { remote, projectId } = await make();
       const t = task({ title: "A" });
       const id = await remote.create(projectId, t, null);
-      assert.equal(await remote.update(id, { title: "B" }, t, "G2"), "done");
-      assert.equal(await remote.update(id, { title: "C" }, t), "stale");
+      assert.equal(await remote.update(id, { title: "B" }, t, "G2", projectId), "done");
+      assert.equal(await remote.update(id, { title: "C" }, t, undefined, projectId), "stale");
       const got = await remote.get(id);
       assert.equal(got.task.title, "B");
       assert.equal(got.markerGuid, "G2");
-      assert.equal(await remote.update(id, {}, got.task, null), "done");
+      assert.equal(await remote.update(id, {}, got.task, null, projectId), "done");
       assert.equal((await remote.get(id)).markerGuid, null);
     });
 
@@ -303,18 +318,18 @@ export function remoteContract(label, make) {
       const { remote, projectId } = await make();
       const id = await remote.create(projectId, task({ title: "A" }), "G2");
       const before = await remote.get(id);
-      assert.equal(await remote.update(id, { title: "A" }, before.task, "G2"), "done");
+      assert.equal(await remote.update(id, { title: "A" }, before.task, "G2", projectId), "done");
       assert.equal((await remote.get(id)).updated, before.updated);
     });
 
     it("park removes the marker, null un-parks", async () => {
       const { remote, projectId } = await make();
       const id = await remote.create(projectId, task(), "G3");
-      assert.equal(await remote.park(id, "deleted"), "done");
+      assert.equal(await remote.park(id, "deleted", projectId), "done");
       let got = await remote.get(id);
       assert.deepEqual(got.reserved, ["deleted"]);
       assert.equal(got.markerGuid, null);
-      await remote.park(id, null);
+      await remote.park(id, null, projectId);
       got = await remote.get(id);
       assert.deepEqual(got.reserved, []);
     });
@@ -325,14 +340,14 @@ export function remoteContract(label, make) {
       const away = await remote.create(projectId + 1, t, "G4");
       assert.equal(await remote.update(away, { title: "B" }, t, undefined, projectId), "stale");
       assert.equal(await remote.park(away, "deleted", projectId), "stale");
-      assert.equal(await remote.remove(away, projectId), "stale"); // bj6.239
+      assert.equal(await remote.remove(away, projectId, t), "stale"); // bj6.239
       const got = await remote.get(away);
       assert.deepEqual([got.task.title, got.reserved, got.markerGuid], ["A", [], "G4"]);
       const home = await remote.create(projectId, t, "G5");
       assert.equal(await remote.update(home, { title: "B" }, t, undefined, projectId), "done");
       assert.equal(await remote.park(home, "deleted", projectId), "done");
       assert.deepEqual((await remote.get(home)).reserved, ["deleted"]);
-      assert.equal(await remote.remove(home, projectId), "done");
+      assert.equal(await remote.remove(home, projectId, (await remote.get(home)).task), "done");
     });
 
     it("n19: remove with the listed task as expect deletes it; a task edited since is stale and stays", async () => {
@@ -347,12 +362,11 @@ export function remoteContract(label, make) {
       assert.equal(await remote.remove(a, projectId, (await remote.get(a)).task), "done");
     });
 
-    it("bj6.323: with the pair's project named, park of a task that is gone is done; without it, park rejects missing", async () => {
+    it("bj6.323: park of a task that is gone is done", async () => {
       const { remote, projectId } = await make();
       const id = await remote.create(projectId, task(), null);
-      assert.equal(await remote.remove(id, projectId), "done");
+      assert.equal(await remote.remove(id, projectId, (await remote.get(id)).task), "done");
       assert.equal(await remote.park(id, "deleted", projectId), "done");
-      await assert.rejects(remote.park(id, "deleted"), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "missing");
     });
 
     it("attachments: a task row lists them; attach, download and detach", async () => {
@@ -372,15 +386,16 @@ export function remoteContract(label, make) {
     it("remove, then get rejects missing", async () => {
       const { remote, projectId } = await make();
       const id = await remote.create(projectId, task(), null);
-      await remote.remove(id);
+      await remote.remove(id, projectId, (await remote.get(id)).task);
       await assert.rejects(remote.get(id), (/** @type {unknown} */ e) => isTyped(e) && /** @type {any} */ (e).class === "missing");
     });
 
     it("bj6.256: with the pair's project named, remove of a task that is gone already is done (a retry after a lost answer, bj6.149)", async () => {
       const { remote, projectId } = await make();
       const id = await remote.create(projectId, task(), null);
-      assert.equal(await remote.remove(id, projectId), "done");
-      assert.equal(await remote.remove(id, projectId), "done");
+      const listed = (await remote.get(id)).task;
+      assert.equal(await remote.remove(id, projectId, listed), "done");
+      assert.equal(await remote.remove(id, projectId, listed), "done");
     });
   });
 }

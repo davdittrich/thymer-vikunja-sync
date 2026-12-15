@@ -695,7 +695,7 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       try {
         raw = await getRaw(id);
       } catch (e) {
-        if (projectId !== undefined && isTyped(e) && /** @type {RemoteError} */ (e).class === "missing") return "done"; // gone: nothing left to park, as remove answers (bj6.323)
+        if (isTyped(e) && /** @type {RemoteError} */ (e).class === "missing") return "done"; // gone: nothing left to park, as remove answers (bj6.323)
         throw e;
       }
       if (!raw || outside(raw, projectId)) return "stale"; // not visible or moved: nothing of the pair's here to park

@@ -17,6 +17,11 @@ import { ZERO, fakeServer, fmt, json } from "./vikunja-server.js";
  * @typedef {import("../src/engine.js").Task} Task
  * @typedef {import("./vikunja-server.js").Entry} Entry
  * @typedef {import("./vikunja-server.js").ServerOpts} ServerOpts
+ * @typedef {ReturnType<typeof createRemote> & {
+ *   update(id: number, changed: Partial<Task>, expect: Task, markerGuid?: string | null, projectId?: number): Promise<"done" | "stale" | "refused">,
+ *   park(id: number, kind: any, projectId?: number): Promise<"done" | "stale">,
+ *   remove(id: number, projectId?: number): Promise<"done" | "stale">,
+ * }} LooseRemote the adapter's own cases also call it without the arguments the port requires (thymer-todo-567a)
  */
 
 /** @type {typeof assert.strictEqual} */
@@ -30,7 +35,7 @@ const ORIGIN = "https://app.thymer.example";
 /** @param {ReturnType<typeof fakeServer>} server @param {{ baseUrl?: string, extra?: any, fetch?: typeof fetch }} [o] */
 function make(server, o = {}) {
   const clock = { t: 0, sleeps: /** @type {number[]} */ ([]), at: /** @type {number[]} */ ([]) };
-  const remote = createRemote({
+  const remote = /** @type {LooseRemote} */ (createRemote({
     baseUrl: o.baseUrl ?? BASE,
     token: TOKEN,
     origin: ORIGIN,
@@ -45,7 +50,7 @@ function make(server, o = {}) {
     now: () => clock.t,
     random: () => 1,
     ...o.extra,
-  });
+  }));
   return { remote, clock };
 }
 
@@ -843,7 +848,7 @@ describe("Vikunja adapter: marker, reserved labels", () => {
     deep(r.reserved, []);
     deep(s.labelTitles(id), ["a b", "x"]);
     eq(s.raw(id).description, "<p>d</p>");
-    await assert.rejects(remote.park(999, "deleted"), (/** @type {any} */ e) => e.class === "missing");
+    eq(await remote.park(999, "deleted", 1), "done"); // gone: nothing left to park (bj6.323)
   });
 
   it("bj6.92: a disconnect during park's bulk-label request leaves the marker or the reserved label, never neither", async () => {
