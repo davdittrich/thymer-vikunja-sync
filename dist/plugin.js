@@ -899,6 +899,57 @@ var plugins = (() => {
     return steps;
   }
   __name(attachmentSteps, "attachmentSteps");
+  function writers({ pair, deps, rep, link }) {
+    const { store, remote, cache } = deps;
+    const counts = rep.counts;
+    const unparked = /* @__PURE__ */ new Set();
+    const unpark = /* @__PURE__ */ __name(async (t) => {
+      if (refusedBefore(cache, t)) {
+        counts.skipped++;
+        return false;
+      }
+      try {
+        await remote.park(t.id, null, pair.projectId);
+      } catch (e) {
+        const why = refusal(e);
+        if (!why) throw e;
+        skipRefused(pair, deps, rep, why, t.task.title, t);
+        return false;
+      }
+      unparked.add(t.id);
+      return true;
+    }, "unpark");
+    const createTask = /* @__PURE__ */ __name(async (guid, t) => {
+      const { assignees, ...rest } = t;
+      const sent = { ...rest, priority: rest.priority ?? 0 };
+      let id;
+      try {
+        id = await remote.create(pair.projectId, sent, guid);
+      } catch (e) {
+        if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t));
+        throw e;
+      }
+      link(guid, id);
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
+    }, "createTask");
+    const createLine = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
+      const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
+      link(guid, id);
+      if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
+      return guid;
+    }, "createLine");
+    const markLine = /* @__PURE__ */ __name(async (guid, id, t, expect) => {
+      const res = await remote.update(id, {}, expect, guid, pair.projectId);
+      if (res === "stale") {
+        counts.stale++;
+        return false;
+      }
+      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+      return true;
+    }, "markLine");
+    return { unparked, unpark, createTask, createLine, markLine };
+  }
+  __name(writers, "writers");
   async function run(pair, deps, opts, rep) {
     const { store, remote, cache } = deps;
     const counts = rep.counts;
@@ -962,7 +1013,6 @@ var plugins = (() => {
     );
     counts.skipped += j.skipped;
     const { localByGuid, remoteById } = j;
-    let retry = false;
     const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
     const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
     const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
@@ -976,6 +1026,8 @@ var plugins = (() => {
       idToGuid.set(id, guid);
     }, "link");
     for (const p of j.pairs) link(p.l.guid, p.r.id);
+    const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
+    const { unparked, unpark, createTask, createLine, markLine } = writers(c);
     const newRemoteIds = new Set(newRemote.map((r) => r.id));
     const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
     const mergeOf = /* @__PURE__ */ __name((p) => {
@@ -1036,23 +1088,6 @@ var plugins = (() => {
     }
     let steps = [];
     const open = [];
-    const unparked = /* @__PURE__ */ new Set();
-    const unpark = /* @__PURE__ */ __name(async (t) => {
-      if (refusedBefore(cache, t)) {
-        counts.skipped++;
-        return false;
-      }
-      try {
-        await remote.park(t.id, null, pair.projectId);
-      } catch (e) {
-        const why = refusal(e);
-        if (!why) throw e;
-        skipRefused(pair, deps, rep, why, t.task.title, t);
-        return false;
-      }
-      unparked.add(t.id);
-      return true;
-    }, "unpark");
     const tombOnce = /* @__PURE__ */ __name(async (entry) => {
       const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
       return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
@@ -1153,7 +1188,7 @@ var plugins = (() => {
             } catch (e) {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
-                retry = true;
+                c.retry = true;
                 await unlog();
                 return;
               }
@@ -1168,7 +1203,7 @@ var plugins = (() => {
             }
             if (res === "stale") {
               counts.stale++;
-              retry = true;
+              c.retry = true;
               await unlog();
               return;
             }
@@ -1191,7 +1226,7 @@ var plugins = (() => {
             const res = await store.update(l.guid, toLocal, l.task, parentArg, pair);
             if (res === "stale") {
               counts.stale++;
-              retry = true;
+              c.retry = true;
               if (pair.prefer === "vikunja") await unlog();
               return;
             }
@@ -1228,34 +1263,6 @@ var plugins = (() => {
     }
     counts.conflicts = open.length;
     rep.conflicts = open;
-    const createTask = /* @__PURE__ */ __name(async (guid, t) => {
-      const { assignees, ...rest } = t;
-      const sent = { ...rest, priority: rest.priority ?? 0 };
-      let id;
-      try {
-        id = await remote.create(pair.projectId, sent, guid);
-      } catch (e) {
-        if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t));
-        throw e;
-      }
-      link(guid, id);
-      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
-    }, "createTask");
-    const createLine = /* @__PURE__ */ __name(async (id, t, pg, recordGuid) => {
-      const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
-      link(guid, id);
-      if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
-      return guid;
-    }, "createLine");
-    const markLine = /* @__PURE__ */ __name(async (guid, id, t, expect) => {
-      const res = await remote.update(id, {}, expect, guid, pair.projectId);
-      if (res === "stale") {
-        counts.stale++;
-        return false;
-      }
-      await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-      return true;
-    }, "markLine");
     const waiting = /* @__PURE__ */ new Set();
     const depthL = /* @__PURE__ */ new Map();
     const newLineAbove = /* @__PURE__ */ __name((guid) => {
@@ -1372,7 +1379,7 @@ var plugins = (() => {
           if (has(fix)) {
             if (await store.update(marked.guid, fix, marked.task, void 0, pair) === "stale") {
               counts.stale++;
-              retry = true;
+              c.retry = true;
               waiting.add(marked.guid);
               return;
             }
@@ -1405,13 +1412,13 @@ var plugins = (() => {
           op = "resolve";
           body = drop;
         } else if (cur) {
-          const c = cur;
+          const c2 = cur;
           body = /* @__PURE__ */ __name(async () => {
-            const { pg, t } = nest(c.task);
-            const guid = await createLine(c.id, t, pg, e.recordGuid);
+            const { pg, t } = nest(c2.task);
+            const guid = await createLine(c2.id, t, pg, e.recordGuid);
             if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
-            const free = !c.reserved.length || await unpark(c);
-            if (await markLine(guid, c.id, t, c.task)) counts.restored++;
+            const free = !c2.reserved.length || await unpark(c2);
+            if (await markLine(guid, c2.id, t, c2.task)) counts.restored++;
             if (free) await drop();
           }, "body");
         }
@@ -1454,7 +1461,7 @@ var plugins = (() => {
           const now = await look?.();
           if (now === "in-scope") {
             stale();
-            retry = true;
+            c.retry = true;
             return;
           }
           if (kind === "moved" || now === "elsewhere") {
@@ -1538,10 +1545,10 @@ var plugins = (() => {
     const clear = roles.rebuild === true && isComplete;
     const finish = server === FORGOTTEN || clear ? async () => {
       if (clear) await store.clearRebuild(pair);
-      if (server === FORGOTTEN && !retry) await store.setServer(pair, deps.config.baseUrl);
+      if (server === FORGOTTEN && !c.retry) await store.setServer(pair, deps.config.baseUrl);
     } : null;
     if (!await execute(pair, deps, opts, rep, steps, setup, finish)) return;
-    if (opts.allowInitialMatch && retry) {
+    if (opts.allowInitialMatch && c.retry) {
       rep.halted = "incomplete";
       rep.reason = "a task changed during the apply; run Activate pair again";
     }
@@ -1569,7 +1576,7 @@ var plugins = (() => {
     const wrote = new Set(steps.flatMap((s) => s.writes.filter((x) => x.side === "vikunja").map((x) => x.ref)));
     for (const id of cache.lastRemote.keys()) if (!stillOpen.has(id) || wrote.has(id)) cache.lastRemote.delete(id);
     cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !unparked.has(id)));
-    if (listing.maxUpdated !== null && !retry) {
+    if (listing.maxUpdated !== null && !c.retry) {
       cache.watermark = listing.maxUpdated;
       rep.watermark = listing.maxUpdated;
     }

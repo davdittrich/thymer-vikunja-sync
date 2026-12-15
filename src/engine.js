@@ -1144,6 +1144,82 @@ async function attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidTo
   return steps;
 }
 
+/**
+ * What the step builders of one run share (moved out of run, thymer-todo-k91e). `retry`: a task was left for the next
+ * run, which must list it again, so the watermark stays.
+ * @typedef {{ pair: Pair, deps: Deps, rep: Report, j: Join, guidToId: Map<string, number>, idToGuid: Map<number, string>,
+ *   link: (guid: string, id: number) => void, lpar: (l: LocalTask) => string | null, rpar: (r: RemoteTask) => number | null,
+ *   retry: boolean }} RunContext
+ */
+
+/** The unpark and create writes of the merge, create and restore steps. `unparked`: the tasks this run unparked.
+ * @param {RunContext} c */
+function writers({ pair, deps, rep, link }) {
+  const { store, remote, cache } = deps;
+  const counts = rep.counts;
+  /** Tasks this run unparked: the cache forgets them as parked. A refused unpark keeps its task there (thymer-todo-9zu). @type {Set<number>} */
+  const unparked = new Set();
+  /** Unparks `t`; one a read-only project refuses, now or before, skips its task and the step goes on (thymer-todo-ve6).
+   * A link needs an unparked task: the caller writes the link only on true (thymer-todo-9zu). @param {RemoteTask} t @returns {Promise<boolean>} */
+  const unpark = async (t) => {
+    if (refusedBefore(cache, t)) {
+      counts.skipped++;
+      return false;
+    }
+    try {
+      await remote.park(t.id, null, pair.projectId);
+    } catch (e) {
+      const why = refusal(e);
+      if (!why) throw e;
+      skipRefused(pair, deps, rep, why, t.task.title, t);
+      return false;
+    }
+    unparked.add(t.id);
+    return true;
+  };
+
+  // The two create shapes (bj6.172). A new Vikunja task for a line carries the line's marker from the start.
+  /** @param {string} guid @param {Task} t */
+  const createTask = async (guid, t) => {
+    const { assignees, ...rest } = t; // never sent: the new task has none, so its base states none yet
+    // The priority always goes: Vikunja gives a task made without one its 0, and a base that does not state it reads a
+    // later edit against that 0 as a conflict (thymer-todo-hnh).
+    const sent = { ...rest, priority: rest.priority ?? 0 };
+    let id;
+    try {
+      id = await remote.create(pair.projectId, sent, guid);
+    } catch (e) {
+      if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes (thymer-todo-djr)
+      throw e;
+    }
+    link(guid, id);
+    // The base states the empty assignees: Vikunja answers null for them, read as "" (thymer-todo-m8c).
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
+  };
+  /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
+   * base holds only what the meta write itself leaves on the line: store.create writes the done status and the
+   * description after it (bj6.140). Once it returns, the line is done, and the base must say so: a stale marker write
+   * would else read a later Vikunja uncheck as unchanged (bj6.187).
+   * @param {number} id @param {Task} t @param {string | null} pg @param {string | null} recordGuid @returns {Promise<string>} */
+  const createLine = async (id, t, pg, recordGuid) => {
+    const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
+    link(guid, id);
+    if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
+    return guid;
+  };
+  /** A stale task keeps the first base: the next run adopts the line. @param {string} guid @param {number} id @param {Task} t @param {Task} expect @returns {Promise<boolean>} */
+  const markLine = async (guid, id, t, expect) => {
+    const res = await remote.update(id, {}, expect, guid, pair.projectId);
+    if (res === "stale") {
+      counts.stale++;
+      return false;
+    }
+    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
+    return true;
+  };
+  return { unparked, unpark, createTask, createLine, markLine };
+}
+
 /** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
 async function run(pair, deps, opts, rep) {
   const { store, remote, cache } = deps;
@@ -1204,8 +1280,6 @@ async function run(pair, deps, opts, rep) {
     roles.older === true || (roles.migrated !== undefined && deps.now() - roles.migrated < MIGRATE_SETTLE_MS));
   counts.skipped += j.skipped;
   const { localByGuid, remoteById } = j;
-  /** a task left for the next run must be listed again: the watermark stays */
-  let retry = false;
 
   const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
 
@@ -1226,6 +1300,8 @@ async function run(pair, deps, opts, rep) {
     idToGuid.set(id, guid);
   };
   for (const p of j.pairs) link(p.l.guid, p.r.id);
+  /** @type {RunContext} */ const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
+  const { unparked, unpark, createTask, createLine, markLine } = writers(c);
   const newRemoteIds = new Set(newRemote.map((r) => r.id));
   const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
 
@@ -1295,27 +1371,6 @@ async function run(pair, deps, opts, rep) {
 
   /** @type {Step[]} */ let steps = [];
   /** @type {ConflictEntry[]} */ const open = [];
-  /** Tasks this run unparked: the cache forgets them as parked. A refused unpark keeps its task there (thymer-todo-9zu). @type {Set<number>} */
-  const unparked = new Set();
-  /** Unparks `t`; one a read-only project refuses, now or before, skips its task and the step goes on (thymer-todo-ve6).
-   * A link needs an unparked task: the caller writes the link only on true (thymer-todo-9zu). @param {RemoteTask} t @returns {Promise<boolean>} */
-  const unpark = async (t) => {
-    if (refusedBefore(cache, t)) {
-      counts.skipped++;
-      return false;
-    }
-    try {
-      await remote.park(t.id, null, pair.projectId);
-    } catch (e) {
-      const why = refusal(e);
-      if (!why) throw e;
-      skipRefused(pair, deps, rep, why, t.task.title, t);
-      return false;
-    }
-    unparked.add(t.id);
-    return true;
-  };
-
   /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
    * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
    * @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {Promise<string>} the row's id */
@@ -1409,7 +1464,7 @@ async function run(pair, deps, opts, rep) {
           } catch (e) {
             if (isTyped(e) && e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
-              retry = true;
+              c.retry = true;
               await unlog();
               return;
             }
@@ -1428,7 +1483,7 @@ async function run(pair, deps, opts, rep) {
           }
           if (res === "stale") {
             counts.stale++;
-            retry = true;
+            c.retry = true;
             await unlog();
             return;
           }
@@ -1450,7 +1505,7 @@ async function run(pair, deps, opts, rep) {
           const res = await store.update(l.guid, toLocal, l.task, parentArg, pair);
           if (res === "stale") {
             counts.stale++;
-            retry = true;
+            c.retry = true;
             if (pair.prefer === "vikunja") await unlog(); // prefer thymer: the Vikunja loser is overwritten already, keep its entry
             return;
           }
@@ -1488,46 +1543,6 @@ async function run(pair, deps, opts, rep) {
   }
   counts.conflicts = open.length;
   rep.conflicts = open;
-
-  // The two create shapes (bj6.172). A new Vikunja task for a line carries the line's marker from the start.
-  /** @param {string} guid @param {Task} t */
-  const createTask = async (guid, t) => {
-    const { assignees, ...rest } = t; // never sent: the new task has none, so its base states none yet
-    // The priority always goes: Vikunja gives a task made without one its 0, and a base that does not state it reads a
-    // later edit against that 0 as a conflict (thymer-todo-hnh).
-    const sent = { ...rest, priority: rest.priority ?? 0 };
-    let id;
-    try {
-      id = await remote.create(pair.projectId, sent, guid);
-    } catch (e) {
-      if (refusal(e)) cache.forbidden.set(guid, JSON.stringify(t)); // not sent again until the line changes (thymer-todo-djr)
-      throw e;
-    }
-    link(guid, id);
-    // The base states the empty assignees: Vikunja answers null for them, read as "" (thymer-todo-m8c).
-    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...sent, assignees: "" } });
-  };
-  /** A new line for a Vikunja task gets its meta at once; the marker and the full base follow in `markLine`. The first
-   * base holds only what the meta write itself leaves on the line: store.create writes the done status and the
-   * description after it (bj6.140). Once it returns, the line is done, and the base must say so: a stale marker write
-   * would else read a later Vikunja uncheck as unchanged (bj6.187).
-   * @param {number} id @param {Task} t @param {string | null} pg @param {string | null} recordGuid @returns {Promise<string>} */
-  const createLine = async (id, t, pg, recordGuid) => {
-    const guid = await store.create(pair, t, { v: META_VERSION, vikunjaId: id, base: { ...t, done: false, description: "" } }, pg, recordGuid);
-    link(guid, id);
-    if (t.done) await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: { ...t, description: "" } });
-    return guid;
-  };
-  /** A stale task keeps the first base: the next run adopts the line. @param {string} guid @param {number} id @param {Task} t @param {Task} expect @returns {Promise<boolean>} */
-  const markLine = async (guid, id, t, expect) => {
-    const res = await remote.update(id, {}, expect, guid, pair.projectId);
-    if (res === "stale") {
-      counts.stale++;
-      return false;
-    }
-    await store.setMeta(guid, { v: META_VERSION, vikunjaId: id, base: t });
-    return true;
-  };
 
   // New tasks: creates, parents first.
   /** Restore lines whose repair was stale: no task this run (bj6.186). @type {Set<string>} */ const waiting = new Set();
@@ -1642,7 +1657,7 @@ async function run(pair, deps, opts, rep) {
         if (has(fix)) {
           if ((await store.update(marked.guid, fix, marked.task, undefined, pair)) === "stale") {
             counts.stale++;
-            retry = true;
+            c.retry = true;
             waiting.add(marked.guid); // edited meanwhile: keep the mark and the tombstone, and look again next run
             return;
           }
@@ -1738,7 +1753,7 @@ async function run(pair, deps, opts, rep) {
         const now = await look?.();
         if (now === "in-scope") {
           stale();
-          retry = true;
+          c.retry = true;
           return;
         }
         // a line that has turned up elsewhere since the join is moved, not gone (thymer-todo-7bd)
@@ -1831,10 +1846,10 @@ async function run(pair, deps, opts, rep) {
   const clear = roles.rebuild === true && isComplete;
   const finish = server === FORGOTTEN || clear ? async () => {
     if (clear) await store.clearRebuild(pair);
-    if (server === FORGOTTEN && !retry) await store.setServer(pair, deps.config.baseUrl);
+    if (server === FORGOTTEN && !c.retry) await store.setServer(pair, deps.config.baseUrl);
   } : null;
   if (!(await execute(pair, deps, opts, rep, steps, setup, finish))) return;
-  if (opts.allowInitialMatch && retry) {
+  if (opts.allowInitialMatch && c.retry) {
     rep.halted = "incomplete";
     rep.reason = "a task changed during the apply; run Activate pair again";
   }
@@ -1869,7 +1884,7 @@ async function run(pair, deps, opts, rep) {
   for (const id of cache.lastRemote.keys()) if (!stillOpen.has(id) || wrote.has(id)) cache.lastRemote.delete(id);
   // a task whose unpark was refused or never ran stays parked: a later incremental run still finds it (thymer-todo-9zu)
   cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !unparked.has(id)));
-  if (listing.maxUpdated !== null && !retry) {
+  if (listing.maxUpdated !== null && !c.retry) {
     cache.watermark = listing.maxUpdated;
     rep.watermark = listing.maxUpdated;
   }
