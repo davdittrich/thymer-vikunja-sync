@@ -91,12 +91,25 @@ describe("Schedule: one return to the window (thymer-todo-qv9)", () => {
     assert.deepEqual(decide(after(due(), "visible"), { type: "focus" }), { pending: null });
   });
   it("qv9: a later focus and a due full run are not swallowed", () => {
-    assert.equal(decide({ ...after(st(), "visible"), now: NOW + 2_000 }, { type: "focus" }).pending, "incremental");
+    assert.equal(decide({ ...after(st(), "visible"), now: NOW + 60_000 }, { type: "focus" }).pending, "incremental"); // the gap is a minute (thymer-todo-2gt7)
     assert.equal(decide(after(due(), "focus"), { type: "visible" }).pending, "full");
   });
   it("qv9: a focus that did nothing while hidden does not swallow the visible event", () => {
     const hidden = st({ visible: false });
     assert.equal(decide(after(hidden, "focus"), { type: "visible" }).run, "incremental");
+  });
+});
+
+describe("Schedule: a return to the window syncs at most once a minute (thymer-todo-2gt7)", () => {
+  it("a focus or visible event 30 s after the last accepted one starts nothing; one 60 s after runs", () => {
+    assert.deepEqual(decide(st({ woke: NOW - 30_000 }), { type: "focus" }), { pending: null });
+    assert.deepEqual(decide(st({ visible: false, woke: NOW - 30_000 }), { type: "visible" }), { pending: null });
+    assert.equal(decide(st({ woke: NOW - 60_000 }), { type: "focus" }).run, "incremental");
+    assert.equal(decide(st({ visible: false, woke: NOW - 60_000 }), { type: "visible" }).run, "incremental");
+  });
+  it("a due full run, or a full run kept while hidden, still runs within the minute", () => {
+    assert.equal(decide(due({ visible: false, woke: NOW - 30_000 }), { type: "visible" }).run, "full");
+    assert.equal(decide(st({ visible: false, pending: "full", woke: NOW - 30_000 }), { type: "visible" }).run, "full");
   });
 });
 

@@ -1724,7 +1724,7 @@ var plugins = (() => {
   __name(sameTask, "sameTask");
 
   // src/schedule.js
-  var WAKE_MS = 2e3;
+  var WAKE_GAP_MS = 6e4;
   function decide(state, event) {
     const finished = event.type === "finished" ? event.report : null;
     const command = event.type === "command";
@@ -1752,8 +1752,8 @@ var plugins = (() => {
     const auto = isDue ? "full" : "incremental";
     const asked = command ? event.kind ?? "full" : event.type === "load" || event.type === "token" ? "full" : event.type === "focus" ? "incremental" : event.type === "visible" || event.type === "tick" ? auto : finished && pending ? pending === "full" || isDue ? "full" : "incremental" : null;
     const wake = event.type === "focus" || event.type === "visible";
-    const echo = wake && state.woke !== null && state.now >= state.woke && state.now - state.woke < WAKE_MS;
-    const want = echo && asked === "incremental" ? null : asked;
+    const echo = wake && state.woke !== null && state.now >= state.woke && state.now - state.woke < WAKE_GAP_MS;
+    const want = echo && asked === "incremental" && !pending ? null : asked;
     let woke;
     const merge = /* @__PURE__ */ __name((a, b) => a === "full" || b === "full" ? "full" : a ?? b, "merge");
     const out = /* @__PURE__ */ __name((run3) => ({

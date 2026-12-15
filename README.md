@@ -440,7 +440,8 @@ target record, or has links to another or an unknown server address.
 ## When it syncs
 
 The plugin runs at load (after 3 seconds), when Thymer gets focus, when the
-window becomes visible, and on a timer. The timer runs only while Thymer is
+window becomes visible, and on a timer. A return to the window starts at most
+one sync a minute, unless a full run is due or a run is waiting. The timer runs only while Thymer is
 visible. Nothing runs while Thymer is closed, hidden or minimized. Changes
 made in Vikunja arrive when the window is visible again. Incremental runs read
 only the Vikunja tasks that changed. A full run reads all of them. Requests

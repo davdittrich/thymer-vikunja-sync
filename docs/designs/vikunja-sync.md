@@ -1412,8 +1412,10 @@ Picked log entries are planned in step 4 and executed only in step 6 of an
         timer tick, a command, a finished run, a token change) goes to
         `schedule.decide`, and `plugin.js` carries out its answer: start a
         run of a given kind, keep one pending run, save `lastFull`, or
-        halt. One return to the window fires two events: an incremental run
-        asked within 2 s of the last focus or visible event is dropped.
+        halt. One return to the window fires two events, and window switches
+        can come often: an incremental run asked by a focus or visible
+        event within 60 s of the last accepted one is dropped, unless a run
+        is pending (thymer-todo-2gt7).
         The watermark stays in memory (`cache.watermark`); every load
         starts with a full run. The tick is `setInterval(intervalMinutes ×
         60_000)`.

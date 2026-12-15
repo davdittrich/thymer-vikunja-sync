@@ -17,8 +17,9 @@
  *   save. `halt`: "auth" starts the auth halt, null ends it. `woke`: the state's new `woke`.
  */
 
-/** One return to the window fires visibilitychange and focus this close together. */
-const WAKE_MS = 2_000;
+/** A return to the window (focus or visible) starts an incremental run at most this often: one return fires both
+ * events, and frequent window switches would each start one (the user's decision, thymer-todo-2gt7). */
+const WAKE_GAP_MS = 60_000;
 
 /**
  * @param {ScheduleState} state
@@ -62,9 +63,9 @@ export function decide(state, event) {
     : finished && pending ? (pending === "full" || isDue ? "full" : "incremental")
     : null;
   const wake = event.type === "focus" || event.type === "visible";
-  // The second event of one return adds nothing, unless it asks for the due full run (focus came first).
-  const echo = wake && state.woke !== null && state.now >= state.woke && state.now - state.woke < WAKE_MS;
-  const want = echo && asked === "incremental" ? null : asked;
+  // A wake within the gap adds nothing, unless it asks for the due full run (focus came first) or a full run waits.
+  const echo = wake && state.woke !== null && state.now >= state.woke && state.now - state.woke < WAKE_GAP_MS;
+  const want = echo && asked === "incremental" && !pending ? null : asked;
   /** @type {number | undefined} */ let woke;
 
   /** @param {RunKind | null} a @param {RunKind | null} b @returns {RunKind | null} */
