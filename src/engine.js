@@ -34,7 +34,9 @@
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
  *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
  *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number>, digests: Map<string, string>,
- *   forbidden: Map<number | string, string> }} Cache
+ *   forbidden: Map<number | string, string>, lastRemote: Map<number, RemoteTask> }} Cache
+ *   `lastRemote`: the task of each line with an open conflict, as this load last listed or read it; an incremental run
+ *   that does not list the task takes it from here, not from a read per run (thymer-todo-18s2).
  *   `forbidden` (task ID to its `updated`): the tasks whose write a project shared read-only refused in this load; no
  *   write to one is planned again until it changes (thymer-todo-cn8). A refused create keys its line's GUID to the
  *   task it sent (thymer-todo-djr).
@@ -334,7 +336,7 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map(), digests: new Map(), forbidden: new Map() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map(), digests: new Map(), forbidden: new Map(), lastRemote: new Map() });
 }
 
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
@@ -659,14 +661,20 @@ async function join(pair, deps, kind, local, remoteTasks, isComplete, openGuids 
       if (!isComplete && l.meta && !openGuids.has(l.guid) && !newFiles(l, vid) && (pg === undefined ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
         r = { id: vid, projectId: pair.projectId, updated: "", task: l.meta.base, markerGuid: l.guid, reserved: [] };
       } else {
-        const res = await resolve(vid);
-        if ("lost" in res) {
-          j.lostRemote.push({ l, kind: res.lost });
-          continue;
+        // An open conflict's task as this load last saw it: unchanged since, as it is not listed (thymer-todo-18s2).
+        const seen = !isComplete && openGuids.has(l.guid) && !newFiles(l, vid) ? cache.lastRemote.get(vid) : undefined;
+        if (seen?.projectId === pair.projectId) r = structuredClone(seen); // a copy: a run may change its own
+        else {
+          const res = await resolve(vid);
+          if ("lost" in res) {
+            j.lostRemote.push({ l, kind: res.lost });
+            continue;
+          }
+          r = res.r;
         }
-        r = res.r;
       }
     }
+    if (openGuids.has(l.guid)) cache.lastRemote.set(vid, structuredClone(r));
     if (r.reserved.length) {
       handledR.add(r.id);
       j.skipped++;
@@ -1857,6 +1865,10 @@ async function run(pair, deps, opts, rep) {
   const lineBlobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.guid}:${f.blob}`)));
   for (const k of cache.digests.keys()) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !lineBlobs.has(k)) cache.digests.delete(k);
   if (isComplete) cache.onePage = listing.onePage;
+  // the tasks of open conflicts only, and none this run may have written: the next run reads or lists it (thymer-todo-18s2)
+  const stillOpen = new Set(open.map((e) => e.vikunjaId));
+  const wrote = new Set(steps.flatMap((s) => s.writes.filter((x) => x.side === "vikunja").map((x) => x.ref)));
+  for (const id of cache.lastRemote.keys()) if (!stillOpen.has(id) || wrote.has(id)) cache.lastRemote.delete(id);
   // a task whose unpark was refused or never ran stays parked: a later incremental run still finds it (thymer-todo-9zu)
   cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !unparked.has(id)));
   if (listing.maxUpdated !== null && !retry) {

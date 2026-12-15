@@ -595,6 +595,10 @@ plugin never decides by clock time.
 A parent pick that would make a cycle of subtasks is not applied. It stays in
 the conflict log, and the status bar warns about the parent cycle.
 
+While a conflict waits, the plugin reads its Vikunja task once per load, then
+again only when the task changes. If the task is deleted in Vikunja meanwhile,
+the next full run notices it.
+
 Open the panel with `Vikunja Sync: Open conflict log`.
 
 ## Restore

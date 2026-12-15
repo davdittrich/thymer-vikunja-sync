@@ -147,7 +147,7 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map(), digests: /* @__PURE__ */ new Map(), forbidden: /* @__PURE__ */ new Map() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map(), digests: /* @__PURE__ */ new Map(), forbidden: /* @__PURE__ */ new Map(), lastRemote: /* @__PURE__ */ new Map() }
     );
   }
   __name(newCache, "newCache");
@@ -440,14 +440,19 @@ var plugins = (() => {
         if (!isComplete && l.meta && !openGuids.has(l.guid) && !newFiles(l, vid) && (pg === void 0 ? sameTask(l.task, l.meta.base, false) : sameTask({ ...l.task, parent: pg }, l.meta.base))) {
           r = { id: vid, projectId: pair.projectId, updated: "", task: l.meta.base, markerGuid: l.guid, reserved: [] };
         } else {
-          const res = await resolve(vid);
-          if ("lost" in res) {
-            j.lostRemote.push({ l, kind: res.lost });
-            continue;
+          const seen = !isComplete && openGuids.has(l.guid) && !newFiles(l, vid) ? cache.lastRemote.get(vid) : void 0;
+          if (seen?.projectId === pair.projectId) r = structuredClone(seen);
+          else {
+            const res = await resolve(vid);
+            if ("lost" in res) {
+              j.lostRemote.push({ l, kind: res.lost });
+              continue;
+            }
+            r = res.r;
           }
-          r = res.r;
         }
       }
+      if (openGuids.has(l.guid)) cache.lastRemote.set(vid, structuredClone(r));
       if (r.reserved.length) {
         handledR.add(r.id);
         j.skipped++;
@@ -1573,6 +1578,9 @@ var plugins = (() => {
     const lineBlobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.guid}:${f.blob}`)));
     for (const k of cache.digests.keys()) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !lineBlobs.has(k)) cache.digests.delete(k);
     if (isComplete) cache.onePage = listing.onePage;
+    const stillOpen = new Set(open.map((e) => e.vikunjaId));
+    const wrote = new Set(steps.flatMap((s) => s.writes.filter((x) => x.side === "vikunja").map((x) => x.ref)));
+    for (const id of cache.lastRemote.keys()) if (!stillOpen.has(id) || wrote.has(id)) cache.lastRemote.delete(id);
     cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !unparked.has(id)));
     if (listing.maxUpdated !== null && !retry) {
       cache.watermark = listing.maxUpdated;

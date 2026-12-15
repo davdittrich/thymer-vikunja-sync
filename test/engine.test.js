@@ -2366,6 +2366,27 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("thymer-todo-18s2: an unchanged task with an open conflict is read once per load, not on every incremental run", async () => {
+    const w = await world({ remote: { pageSize: 2 } }); // many pages: an incremental run lists only changed tasks
+    const a = link(w, { title: "A" });
+    link(w, { title: "B" });
+    const c = link(w, { title: "C" });
+    w.store.edit(a.guid, { title: "Mine" });
+    w.remote.edit(a.id, { title: "Theirs" });
+    await run(w); // the conflict opens
+    w.remote.edit(c.id, { title: "C2" }); // the watermark passes A
+    await run(w, { kind: "incremental" });
+    reset(w);
+    for (let i = 0; i < 3; i++) eq((await run(w, { kind: "incremental" })).counts.conflicts, 1);
+    deep([w.remote.calls.filter((x) => x === "get"), w.store.writes, w.remote.writes], [[], 0, 0]);
+    w.remote.edit(a.id, { title: "Theirs2" }); // listed again: the conflict shows the new value
+    await run(w, { kind: "incremental" });
+    eq(w.store.entries(w.pair, "conflict")[0]?.entry.remote, "Theirs2");
+    w.remote.deleteTask(a.id);
+    await run(w); // a full run notices the deletion
+    deep(w.store.line(a.guid)?.reserved, ["deleted"]);
+  });
+
   it("thymer-todo-cn8: a refused write is not tried again until its task changes", async () => {
     for (const op of ["update", "marker", "remove", "park", "create"]) {
       const w = await world({ pair: { deleteMode: op === "remove" ? "delete" : "flag" } });
