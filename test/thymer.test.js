@@ -117,7 +117,12 @@ function fakeSdk() {
       // PluginBlob (types.d.ts): guid, fileName, contentType, fileSize, download()
       getBlob: async () => raw.blob ?? null,
       setBlob: async (/** @type {any} */ b) => write("setBlob", raw.guid, () => { raw.blob = b; return true; }),
-      setTaskStatus: async (/** @type {string} */ s) => write("setTaskStatus", raw.guid, () => { raw.status = s; return true; }),
+      setTaskStatus: async (/** @type {string} */ s) => write("setTaskStatus", raw.guid, () => {
+        // false if not a task or an invalid status (types.d.ts)
+        if (raw.type !== "task" || !["none", "done", "started", "waiting", "billable", "important", "discuss", "alert", "starred", "canceled"].includes(s)) return false;
+        raw.status = s;
+        return true;
+      }),
       setMetaProperty: async (/** @type {string} */ k, /** @type {any} */ v) => write("setMetaProperty", raw.guid, () => { if (v === null) delete raw.props[k]; else raw.props[k] = v; return true; }),
       delete: async () => write("delete", raw.guid, () => {
         if (lines.get(raw.guid) !== raw) return false; // gone already: the deletion failed (types.d.ts)
