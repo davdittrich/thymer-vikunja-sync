@@ -52,4 +52,11 @@ describe("bj6.21: one owner for shared rules", () => {
     const body = new RegExp(['title: "t"', "done: false", "due: null"].join(", ")); // built in parts, so this file does not match itself
     for (const f of tests) assert.ok(!body.test(text(f)), `${f} copies the Task factory: import task from ./fakes.js`);
   });
+
+  it("tw1: thymer-plugin.json and package.json carry one version", () => {
+    const json = (/** @type {string} */ f) => JSON.parse(text(f));
+    const lock = json("package-lock.json");
+    const v = json("package.json").version;
+    assert.deepEqual([json("thymer-plugin.json").version, lock.version, lock.packages[""].version], [v, v, v]);
+  });
 });
