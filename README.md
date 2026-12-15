@@ -308,6 +308,9 @@ project.
 * A refused field keeps its last synced value as the base, so your Thymer edit
   stays and no history line is written for it.
 * A refused delete or park removes nothing and writes no tombstone.
+* After a refused unpark, a new line that matches the parked task stays
+  unlinked, and a restore keeps its tombstone. Once Vikunja accepts the unpark,
+  the plugin links the line or ends the restore.
 * Uploads and deletions of attachments for the task are skipped too.
 * The plugin does not try a refused task again until the task changes in
   Vikunja or the plugin loads again.

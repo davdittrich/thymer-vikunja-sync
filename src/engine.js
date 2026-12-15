@@ -1267,18 +1267,24 @@ async function run(pair, deps, opts, rep) {
 
   /** @type {Step[]} */ let steps = [];
   /** @type {ConflictEntry[]} */ const open = [];
-  /** Unparks `t`; one a read-only project refuses, now or before, skips its task and the step goes on (thymer-todo-ve6). @param {RemoteTask} t */
+  /** Tasks this run unparked: the cache forgets them as parked. A refused unpark keeps its task there (thymer-todo-9zu). @type {Set<number>} */
+  const unparked = new Set();
+  /** Unparks `t`; one a read-only project refuses, now or before, skips its task and the step goes on (thymer-todo-ve6).
+   * A link needs an unparked task: the caller writes the link only on true (thymer-todo-9zu). @param {RemoteTask} t @returns {Promise<boolean>} */
   const unpark = async (t) => {
     if (refusedBefore(cache, t)) {
       counts.skipped++;
-      return;
+      return false;
     }
     try {
       await remote.park(t.id, null, pair.projectId);
     } catch (e) {
       if (!(isTyped(e) && e.class === "forbidden")) throw e;
       skipForbidden(pair, deps, rep, t);
+      return false;
     }
+    unparked.add(t.id);
+    return true;
   };
 
   /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
@@ -1342,7 +1348,8 @@ async function run(pair, deps, opts, rep) {
     const needMarker = p.needMarker && !refused;
     const unparkR = p.unparkR && !refused;
     const toLocalParent = "parent" in toLocal;
-    const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
+    // a refused unpark leaves the task parked: no link to it (thymer-todo-9zu)
+    const needMeta = !(p.unparkR && refused) && (!l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base));
     const writes = /** @type {PlannedWrite[]} */ ([]);
     const expect = { local: l.task, remote: r.task };
     const title = l.task.title;
@@ -1377,8 +1384,9 @@ async function run(pair, deps, opts, rep) {
             readOnly = true;
           }
           if (readOnly) {
-            // A project shared read-only refused the write (thymer-todo-sj8): Thymer's side, the unparks and the meta are
-            // still written, so the line stays linked. The refused fields' losers stay unwritten.
+            // A project shared read-only refused the write (thymer-todo-sj8): Thymer's side, a line's unpark and the meta
+            // are still written, so the line stays linked, unless the task needs an unpark (below). The refused fields'
+            // losers stay unwritten.
             const fs = withhold();
             const lost = hist.filter((_, i) => fs.some((f) => f === history[i]?.field));
             if (lost.length) await store.dropLog(pair, "history", lost);
@@ -1415,7 +1423,9 @@ async function run(pair, deps, opts, rep) {
           counts.updated++;
         }
         if (p.unparkL) await store.park(l.guid, null, pair);
-        if (unparkR && !readOnly) await unpark(r); // a refused update skipped the task already
+        // A refused update skipped the task already. A refused unpark writes no link: the line stays new, and a later
+        // run pairs it again by its marker or key (thymer-todo-9zu).
+        if (p.unparkR && !(unparkR && !readOnly && (await unpark(r)))) return;
         if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
         if (p.mode === "match") counts.linked++;
         else if (p.mode !== "linked") counts.adopted++;
@@ -1604,10 +1614,15 @@ async function run(pair, deps, opts, rep) {
         await drop();
       };
     } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
+      const parked = parkedRemote.get(e.vikunjaId);
+      if (parked?.reserved.length && refusedBefore(cache, parked)) { // the tombstone waits until the task changes (thymer-todo-9zu)
+        counts.skipped++;
+        continue;
+      }
       op = "resolve"; // a restore that stopped after its line: the join adopts it (bj6.141)
       body = async () => {
-        const parked = parkedRemote.get(e.vikunjaId);
-        if (parked?.reserved.length) await unpark(parked); // the unpark may be what failed (bj6.188)
+        // the unpark may be what failed (bj6.188); a refused one keeps the tombstone for a later run (thymer-todo-9zu)
+        if (parked?.reserved.length && !(await unpark(parked))) return;
         await drop();
       };
     } else if (e.side === "thymer") {
@@ -1629,9 +1644,9 @@ async function run(pair, deps, opts, rep) {
           const { pg, t } = nest(c.task);
           const guid = await createLine(c.id, t, pg, e.recordGuid);
           if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
-          if (c.reserved.length) await unpark(c);
+          const free = !c.reserved.length || (await unpark(c));
           if (await markLine(guid, c.id, t, c.task)) counts.restored++;
-          await drop();
+          if (free) await drop(); // else the kept tombstone unparks the task at a later run, above (thymer-todo-9zu)
         };
       }
     } else {
@@ -1819,7 +1834,8 @@ async function run(pair, deps, opts, rep) {
   const lineBlobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.guid}:${f.blob}`)));
   for (const k of cache.digests.keys()) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !lineBlobs.has(k)) cache.digests.delete(k);
   if (isComplete) cache.onePage = listing.onePage;
-  cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
+  // a task whose unpark was refused or never ran stays parked: a later incremental run still finds it (thymer-todo-9zu)
+  cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !unparked.has(id)));
   if (listing.maxUpdated !== null && !retry) {
     cache.watermark = listing.maxUpdated;
     rep.watermark = listing.maxUpdated;

@@ -1012,17 +1012,21 @@ var plugins = (() => {
     }
     let steps = [];
     const open = [];
+    const unparked = /* @__PURE__ */ new Set();
     const unpark = /* @__PURE__ */ __name(async (t) => {
       if (refusedBefore(cache, t)) {
         counts.skipped++;
-        return;
+        return false;
       }
       try {
         await remote.park(t.id, null, pair.projectId);
       } catch (e) {
         if (!(isTyped(e) && e.class === "forbidden")) throw e;
         skipForbidden(pair, deps, rep, t);
+        return false;
       }
+      unparked.add(t.id);
+      return true;
     }, "unpark");
     const tombOnce = /* @__PURE__ */ __name(async (entry) => {
       const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
@@ -1085,7 +1089,7 @@ var plugins = (() => {
       const needMarker = p.needMarker && !refused;
       const unparkR = p.unparkR && !refused;
       const toLocalParent = "parent" in toLocal;
-      const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
+      const needMeta = !(p.unparkR && refused) && (!l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base));
       const writes = (
         /** @type {PlannedWrite[]} */
         []
@@ -1160,7 +1164,7 @@ var plugins = (() => {
             counts.updated++;
           }
           if (p.unparkL) await store.park(l.guid, null, pair);
-          if (unparkR && !readOnly) await unpark(r);
+          if (p.unparkR && !(unparkR && !readOnly && await unpark(r))) return;
           if (needMeta || !same(nb, p.base)) await store.setMeta(l.guid, { v: META_VERSION, vikunjaId: r.id, base: nb });
           if (p.mode === "match") counts.linked++;
           else if (p.mode !== "linked") counts.adopted++;
@@ -1340,10 +1344,14 @@ var plugins = (() => {
           await drop();
         }, "body");
       } else if (e.side === "thymer" && j.liveL.some((l) => l.meta?.vikunjaId === e.vikunjaId)) {
+        const parked = parkedRemote.get(e.vikunjaId);
+        if (parked?.reserved.length && refusedBefore(cache, parked)) {
+          counts.skipped++;
+          continue;
+        }
         op = "resolve";
         body = /* @__PURE__ */ __name(async () => {
-          const parked = parkedRemote.get(e.vikunjaId);
-          if (parked?.reserved.length) await unpark(parked);
+          if (parked?.reserved.length && !await unpark(parked)) return;
           await drop();
         }, "body");
       } else if (e.side === "thymer") {
@@ -1365,9 +1373,9 @@ var plugins = (() => {
             const { pg, t } = nest(c.task);
             const guid = await createLine(c.id, t, pg, e.recordGuid);
             if (e.recordGuid !== null) restoredIn.set(guid, e.recordGuid);
-            if (c.reserved.length) await unpark(c);
+            const free = !c.reserved.length || await unpark(c);
             if (await markLine(guid, c.id, t, c.task)) counts.restored++;
-            await drop();
+            if (free) await drop();
           }, "body");
         }
       } else {
@@ -1532,7 +1540,7 @@ var plugins = (() => {
     const lineBlobs = new Set(local.flatMap((l) => (l.files ?? []).map((f) => `t:${f.guid}:${f.blob}`)));
     for (const k of cache.digests.keys()) if (k.startsWith("v:") ? !linked.has(Number(k.split(":")[1])) : !lineBlobs.has(k)) cache.digests.delete(k);
     if (isComplete) cache.onePage = listing.onePage;
-    cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !idToGuid.has(id)));
+    cache.parkedRemote = new Map([...parkedRemote].filter(([id]) => !unparked.has(id)));
     if (listing.maxUpdated !== null && !retry) {
       cache.watermark = listing.maxUpdated;
       rep.watermark = listing.maxUpdated;

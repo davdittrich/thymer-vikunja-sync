@@ -2378,7 +2378,7 @@ describe("engine", () => {
         w.remote.seed(1, t, { reserved: ["unmatched"] });
         w.remote.fault({ op: "write", error: "forbidden" });
         first = await run(w);
-        assert.ok(w.store.line(l)?.meta, "match: the line is linked");
+        eq(w.store.line(l)?.meta, null, "match: no link to a task that stays parked (thymer-todo-9zu)");
       } else if (path === "restore") { // a restore from a parked survivor: its unpark and marker are refused
         const s = link(w, { title: "S" });
         await run(w);
@@ -2387,7 +2387,7 @@ describe("engine", () => {
         w.store.tick(w.pair, "tombstone", true);
         w.remote.fault({ op: "write", error: "forbidden" });
         first = await run(w);
-        await run(w); // the join adopts the restored line; its tombstone resolves
+        await run(w); // the unpark is refused again: the tombstone stays (thymer-todo-9zu)
       } else {
         const a = link(w);
         await run(w);
@@ -2399,9 +2399,55 @@ describe("engine", () => {
       deep([first.halted, first.errors, first.warnings?.filter((t) => /may only read project 1/.test(t)).length], [undefined, [], 1], path);
       reset(w);
       const r = await run(w);
-      deep([r.counts.skipped, w.remote.writes, w.store.writes, w.remote.calls.filter((c) => /update|park|remove|attach|detach/.test(c))], [1, 0, 0, []], `${path}: no write planned`);
+      // restore: the linked line of the parked task and its tombstone are skipped (thymer-todo-9zu)
+      deep([r.counts.skipped, w.remote.writes, w.store.writes, w.remote.calls.filter((c) => /update|park|remove|attach|detach/.test(c))], [path === "restore" ? 2 : 1, 0, 0, []], `${path}: no write planned`);
     }
   });
+
+  for (const path of ["match", "restore"]) {
+    for (const later of /** @type {const} */ (["full", "incremental"])) {
+      it(`thymer-todo-9zu: a refused unpark links no line to the parked task; a later load unparks it (${path}, ${later} run between)`, async () => {
+        const w = await world({ remote: { pageSize: 1 } }); // many pages: an incremental run lists only changed tasks
+        const other = link(w, { title: "Other" });
+        const lines = (/** @type {string} */ title) => w.store.tasks(w.pair).filter((l) => l.task.title === title);
+        let id;
+        if (path === "match") {
+          await run(w);
+          const t = task({ title: "Same", due: "2026-03-01" });
+          w.store.seed(w.target, t);
+          id = w.remote.seed(1, t, { reserved: ["unmatched"] });
+          w.remote.fault({ op: "write", error: "forbidden" });
+          await run(w);
+          deep(lines("Same").map((l) => l.meta), [null]);
+        } else {
+          const s = link(w, { title: "S" });
+          id = s.id;
+          await run(w);
+          w.store.deleteLine(s.guid);
+          await run(w); // flag mode: the survivor is parked deleted
+          w.store.tick(w.pair, "tombstone", true);
+          w.remote.fault({ op: "write", error: "forbidden" });
+          await run(w);
+        }
+        w.remote.edit(other.id, { title: "Other2" }); // the watermark passes the parked task: only the cache knows it
+        await run(w);
+        reset(w);
+        const r = await run(w, { kind: later }); // the same load: the unpark is not tried again
+        deep([r.halted, w.remote.writes, w.store.writes], [undefined, 0, 0], [...w.store.calls, ...w.remote.calls].join(","));
+        eq(w.remote.tasks(1).length, 2, "no new task");
+        assert.ok(lines(path === "match" ? "Same" : "S").length <= 1);
+        eq(w.store.entries(w.pair, "tombstone").length, path === "match" ? 0 : 1, "the tombstone stays");
+        w.remote.fault(null); // the project becomes writable; a new load
+        w.deps.cache = newCache();
+        await run(w);
+        await run(w);
+        deep(w.remote.row(id)?.reserved, []);
+        const [l] = lines(path === "match" ? "Same" : "S");
+        deep([lines(path === "match" ? "Same" : "S").length, l?.meta?.vikunjaId, w.store.entries(w.pair, "tombstone").length], [1, id, 0]);
+        await settle(w);
+      });
+    }
+  }
 
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
