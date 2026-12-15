@@ -626,9 +626,10 @@ of the pair and writes.
 | Part | File | Main symbols |
 | --- | --- | --- |
 | Plugin | `plugin.js` | `Plugin` |
+| Settings screen | `src/settings.js`, `src/device.js` | `renderSettings` |
 | Scheduler | `src/schedule.js` | `decide` |
 | Sync engine | `src/engine.js` | `sync`, `audit`, `takeLease` |
-| Task store | `src/thymer.js` | `createTaskStore`, `readMeta` |
+| Task store | `src/thymer*.js` | `createTaskStore`, `readMeta` |
 | Vikunja client | `src/vikunja.js` | `createRemote`, `normalizeBaseUrl` |
 
 To work on the code, run `npm test` and `npm run check`.
