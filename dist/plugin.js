@@ -2163,8 +2163,8 @@ var plugins = (() => {
     return { ...task, ...won, ...status === void 0 ? {} : { done: status === "done" }, ...set ? { priority } : {} };
   }
   __name(combine, "combine");
-  var combined = /* @__PURE__ */ __name((task, line, rec, DT) => {
-    const fields = readFields(rec, DT, readMeta(line.props?.[META_KEY])?.base);
+  var combined = /* @__PURE__ */ __name((task, line, rec, DT, base = readMeta(line.props?.[META_KEY])?.base) => {
+    const fields = readFields(rec, DT, base ?? void 0);
     const own = ownFields(line, rec);
     const t = combine(task, fields, markOf(line, rec), own);
     return own && task.assignees !== void 0 && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
@@ -2493,9 +2493,10 @@ var plugins = (() => {
       if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return null;
       const parents = parentSet(below);
       const notes = below.filter((l) => l.parent_guid === guid && isNote(l, parents));
-      const { task: read } = readLine(sdk, line, notes);
-      const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
-      return { main, up, below, line, notes, read, now: main ? combined(titled, line, rec, sdk.DateTime) : titled };
+      const meta = readMeta(line.props?.[META_KEY]);
+      const { task: read } = readLine(sdk, line, notes, meta?.base ?? null);
+      const titled = untitled(read, meta, line.props?.[META_KEY]) ?? read;
+      return { main, up, below, line, notes, read, now: main ? combined(titled, line, rec, sdk.DateTime, meta?.base ?? null) : titled };
     }
     __name(lineNow, "lineNow");
     const lastChild = /* @__PURE__ */ __name((lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null, "lastChild");
@@ -2621,10 +2622,10 @@ var plugins = (() => {
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
           const files = await Promise.all((filesOf.get(l.guid) ?? []).map(fileOf));
-          const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
           const meta = readMeta(l.props?.[META_KEY]);
+          const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)), meta?.base ?? null);
           let titled = untitled(task, meta, l.props?.[META_KEY]);
-          if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
+          if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime, meta?.base ?? null);
           if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]), ...files.length ? { files } : {}, ...knownOn(l) });
         }
       }

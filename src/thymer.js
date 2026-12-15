@@ -136,7 +136,7 @@ function dateOf(dt, base) {
 const dateAt = (segs, DT) => segs.findIndex((s) => s.type === "datetime" && new DT(s.text).getParts().year);
 
 /** @param {Sdk} sdk @param {PluginLineItem} line @param {PluginLineItem[]} notes the line's leaf note lines
- * @param {Task | undefined} [base] the link whose instants name the repeated hour (thymer-todo-2hs): the line's own by default */
+ * @param {Task | null | undefined} [base] the link whose instants name the repeated hour (thymer-todo-2hs): the line's own by default; null: none */
 function readLine(sdk, line, notes, base = readMeta(line.props?.[META_KEY])?.base) {
   const segments = /** @type {Seg[]} */ (line.segments);
   /** @type {string[]} */ const labels = [];
@@ -519,9 +519,10 @@ function combine(task, fields, mark, own) {
  * The one read of a main task, for `list` and `update`. Its assignees are what the field shows, where the link states
  * them: an edit there then differs from Vikunja's, and the engine writes Vikunja's over it (thymer-todo-6sa).
  * @param {Task} task @param {PluginLineItem} line @param {PluginRecord} rec @param {Sdk["DateTime"]} DT
+ * @param {Task | null | undefined} [base] the line's link, when the caller read it already
  */
-const combined = (task, line, rec, DT) => {
-  const fields = readFields(rec, DT, readMeta(line.props?.[META_KEY])?.base);
+const combined = (task, line, rec, DT, base = readMeta(line.props?.[META_KEY])?.base) => {
+  const fields = readFields(rec, DT, base ?? undefined);
   const own = ownFields(line, rec);
   const t = combine(task, fields, markOf(line, rec), own);
   return own && task.assignees !== undefined && typeof fields.assignees === "string" ? { ...t, assignees: normalize({ assignees: fields.assignees }).assignees } : t;
@@ -860,9 +861,10 @@ export function createTaskStore(sdk) {
     if (!line || line.getTaskStatus() === null || line.getRecord().guid !== rec.guid) return null;
     const parents = parentSet(below);
     const notes = below.filter((l) => l.parent_guid === guid && isNote(l, parents));
-    const { task: read } = readLine(sdk, line, notes);
-    const titled = untitled(read, readMeta(line.props?.[META_KEY]), line.props?.[META_KEY]) ?? read;
-    return { main, up, below, line, notes, read, now: main ? combined(titled, line, rec, sdk.DateTime) : titled };
+    const meta = readMeta(line.props?.[META_KEY]); // read once for the line (thymer-todo-hnnv)
+    const { task: read } = readLine(sdk, line, notes, meta?.base ?? null);
+    const titled = untitled(read, meta, line.props?.[META_KEY]) ?? read;
+    return { main, up, below, line, notes, read, now: main ? combined(titled, line, rec, sdk.DateTime, meta?.base ?? null) : titled };
   }
   /** @param {PluginLineItem[]} lines @param {string | null} parent @param {string} [except] */
   const lastChild = (lines, parent, except) => lines.filter((l) => parentOf(l) === parent && l.guid !== except).at(-1) ?? null;
@@ -1014,10 +1016,10 @@ export function createTaskStore(sdk) {
       for (const l of s.lines) {
         if (l.getTaskStatus() === null) continue;
         const files = await Promise.all((filesOf.get(l.guid) ?? []).map(fileOf));
-        const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)));
-        const meta = readMeta(l.props?.[META_KEY]);
+        const meta = readMeta(l.props?.[META_KEY]); // read once for the line (thymer-todo-hnnv)
+        const { task, reserved } = readLine(sdk, l, (kids.get(l.guid) ?? []).filter((k) => isNote(k, parents)), meta?.base ?? null);
         let titled = untitled(task, meta, l.props?.[META_KEY]);
-        if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime);
+        if (titled && l === main) titled = combined(titled, l, s.rec, sdk.DateTime, meta?.base ?? null);
         if (titled) out.push({ guid: l.guid, recordGuid: s.rec.guid, parentGuid: taskAncestor(l, byGuid), task: titled, meta, reserved, ...restoresOf(l.props?.[META_KEY]), ...(files.length ? { files } : {}), ...knownOn(l) });
       }
     }

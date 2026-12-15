@@ -820,6 +820,23 @@ describe("Thymer adapter: update", () => {
     assert.equal(a.w.t.values(a.w.target).vs_line, next);
   });
 
+  it("thymer-todo-hnnv: list parses each linked main task's meta once", async () => {
+    const w = await world();
+    for (let i = 0; i < 100; i++) {
+      const t = task({ title: `T${i}` });
+      w.t.addLine(w.t.addRecord("C1", `T${i}`), { segments: [tx(`T${i}`)], props: { [META]: JSON.stringify({ v: 2, vikunjaId: i + 1, base: t }) } });
+    }
+    const parse = JSON.parse;
+    let calls = 0;
+    JSON.parse = (/** @type {string} */ text, /** @type {any} */ reviver) => (calls++, parse(text, reviver));
+    try {
+      assert.equal((await w.store.list(w.pair)).filter((l) => l.meta).length, 100);
+    } finally {
+      JSON.parse = parse;
+    }
+    assert.ok(calls <= 400, `JSON.parse ${calls} calls for 100 lines`);
+  });
+
   it("stale: a changed line, a missing line and a line that lost its task status", async () => {
     const w = await world();
     const g = w.t.addLine(w.target, { segments: [tx("A")] });
