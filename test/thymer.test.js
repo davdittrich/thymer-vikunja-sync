@@ -221,10 +221,11 @@ function fakeSdk() {
     };
   }
 
-  /** @param {{ guid: string, name: string, conf: any }} c */
-  const colObj = (c) => ({
+  /** A collection object keeps the configuration it was made with, also after its own save (src/thymer.js, dataCollection).
+   * @param {{ guid: string, name: string, conf: any }} c */
+  const colObj = (c, seen = c.conf) => ({
     getGuid: () => c.guid, getName: () => c.conf.name ?? c.name,
-    getConfiguration: () => structuredClone(c.conf),
+    getConfiguration: () => structuredClone(seen),
     saveConfiguration: async (/** @type {any} */ conf) => write("saveConfiguration", c.guid, () => { c.conf = structuredClone(conf); return true; }),
     getAllRecords: async () => (reads.getAllRecords++, [...recs.values()]).filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
     createRecord: (/** @type {string} */ name) => write("createRecord", c.guid, () => {
@@ -242,7 +243,7 @@ function fakeSdk() {
       const bytes = await f.arrayBuffer();
       return write("uploadBlob", null, () => blob(f.name, f.type, bytes));
     },
-    getAllCollections: async () => cols.map(colObj),
+    getAllCollections: async () => cols.map((c) => colObj(c)),
     createCollection: async () => write("createCollection", null, () => {
       const c = { guid: gid("c"), name: "New collection", conf: { custom: {} } };
       cols.push(c);
