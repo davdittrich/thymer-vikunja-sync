@@ -3540,6 +3540,17 @@ describe("engine", () => {
       deep((r.plan ?? []).map((p) => p.title), ["F", "R"]);
     });
 
+    it("thymer-todo-cuwv: two tombstones that name each other as parent still restore", async () => {
+      const w = await world();
+      for (const [guid, vikunjaId, parent] of /** @type {const} */ ([["x", 501, 502], ["y", 502, 501]]))
+        await w.store.log(w.pair, "tombstone", { guid, vikunjaId, side: "thymer", recordGuid: null, at: 1, reason: "deleted", survivor: task({ title: guid, parent }), base: null, mode: "flag" });
+      w.store.tick(w.pair, "tombstone", true);
+      eq((await run(w)).halted, undefined);
+      deep(w.store.tasks(w.pair).map((l) => l.task.title).sort(), ["x", "y"]);
+      eq(w.remote.tasks(1).length, 2);
+      eq(w.store.entries(w.pair, "tombstone").length, 0);
+    });
+
     it("bj6.283: a tag that is no label stays on the line and is not sent", async () => {
       const w = await world();
       const g = w.store.seed(w.target, task({ title: "A", labels: ["a_b", "x"] }));

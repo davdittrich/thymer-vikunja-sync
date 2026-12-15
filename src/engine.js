@@ -418,6 +418,19 @@ export function byAge(rows) {
   return [...rows].sort((a, b) => (a.entry.at ?? 0) - (b.entry.at ?? 0)); // stable: ties keep read position; a copy, callers reverse it
 }
 
+/** The number of ancestors of `key` among the items being ordered: creates and restores run parents first
+ * (bj6.205). The guard ends a parent cycle, which ticked tombstones can hold.
+ * @template K @param {K} key @param {(key: K) => K | undefined} up the parent within the set, undefined for none
+ * @param {Map<K, number>} memo @param {number} [guard] @returns {number} */
+function depth(key, up, memo, guard = 0) {
+  const known = memo.get(key);
+  if (known !== undefined) return known;
+  const parent = up(key);
+  const d = parent !== undefined && parent !== key && guard < 1000 ? 1 + depth(parent, up, memo, guard + 1) : 0;
+  memo.set(key, d);
+  return d;
+}
+
 /**
  * Field by field merge of one linked pair against its base.
  * @param {Task} Lv @param {Task} Rv @param {Task | null} B
@@ -1518,15 +1531,11 @@ async function run(pair, deps, opts, rep) {
   // New tasks: creates, parents first.
   /** Restore lines whose repair was stale: no task this run (bj6.186). @type {Set<string>} */ const waiting = new Set();
   /** @type {Map<string, number>} */ const depthL = new Map();
-  /** @param {string} guid @param {number} guard @returns {number} */
-  const lineDepth = (guid, guard = 0) => {
-    const memo = depthL.get(guid);
-    if (memo !== undefined) return memo;
+  /** @param {string} guid */
+  const newLineAbove = (guid) => {
     const l = localByGuid.get(guid);
     const pg = l ? lpar(l) : null;
-    const d = pg && newLocalGuids.has(pg) && guard < 1000 ? 1 + lineDepth(pg, guard + 1) : 0;
-    depthL.set(guid, d);
-    return d;
+    return pg && newLocalGuids.has(pg) ? pg : undefined;
   };
   for (const { l, copy } of newLocal) {
     const pg = lpar(l);
@@ -1537,7 +1546,7 @@ async function run(pair, deps, opts, rep) {
     }
     steps.push({
       stage: 10,
-      depth: lineDepth(l.guid),
+      depth: depth(l.guid, newLineAbove, depthL),
       writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
       async run() {
         if (waiting.has(l.guid)) return; // its restore is not finished: the line keeps its mark for the next run
@@ -1548,20 +1557,16 @@ async function run(pair, deps, opts, rep) {
     });
   }
   /** @type {Map<number, number>} */ const depthR = new Map();
-  /** @param {number} id @param {number} guard @returns {number} */
-  const remoteDepth = (id, guard = 0) => {
-    const memo = depthR.get(id);
-    if (memo !== undefined) return memo;
+  /** @param {number} id */
+  const newTaskAbove = (id) => {
     const r = remoteById.get(id);
     const pp = r ? rpar(r) : null;
-    const d = pp !== null && newRemoteIds.has(pp) && guard < 1000 ? 1 + remoteDepth(pp, guard + 1) : 0;
-    depthR.set(id, d);
-    return d;
+    return pp !== null && newRemoteIds.has(pp) ? pp : undefined;
   };
   for (const r of newRemote) {
     steps.push({
       stage: 10,
-      depth: remoteDepth(r.id),
+      depth: depth(r.id, newTaskAbove, depthR),
       writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
       async run() {
         const pp = rpar(r);
@@ -1580,14 +1585,14 @@ async function run(pair, deps, opts, rep) {
   const tickedByVid = new Map(ticked.map((row) => [/** @type {TombstoneEntry} */ (row.entry).vikunjaId, row]));
   const tickedByGuid = new Map(ticked.map((row) => [/** @type {TombstoneEntry} */ (row.entry).guid, row]));
   /** A restore follows the restore of its parent: by the line's parent when the line survives (Vikunja side), else by
-   * the survivor's parent ID (bj6.205). @param {typeof tombRows[number]} row @param {number} guard @returns {number} */
-  const restoreDepth = (row, guard = 0) => {
+   * the survivor's parent ID (bj6.205). @param {typeof tombRows[number]} row */
+  const restoredAbove = (row) => {
     const e = /** @type {TombstoneEntry} */ (row.entry);
     const l = e.side === "vikunja" ? localByGuid.get(e.guid) : undefined;
     const pg = l ? lpar(l) : null;
     // Vikunja ID 0: the survivor's parent ID names a task of the old server, not a row here (bj6.329).
     const up = l ? (pg === null ? undefined : tickedByGuid.get(pg)) : e.vikunjaId === 0 || e.survivor.parent === null ? undefined : tickedByVid.get(e.survivor.parent);
-    return up && up !== row && guard < 1000 ? 1 + restoreDepth(up, guard + 1) : 0;
+    return up;
   };
   /** Lines a restore created, by the tombstone row their mark names (bj6.186). */
   const restoring = new Map(j.liveL.flatMap((l) => (l.restores === undefined ? [] : [[l.restores, l]])));
@@ -1702,7 +1707,8 @@ async function run(pair, deps, opts, rep) {
       } else side = "thymer";
     }
     if (op === "resolve" && !marked) stage = 80;
-    steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
+    // a fresh memo per restore: a shared one would change the order inside a cycle of tombstones
+    steps.push({ stage, depth: stage === 30 ? depth(row, restoredAbove, new Map()) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
   }
 
   // Deletions, parks and moves; every removal writes its tombstone first.

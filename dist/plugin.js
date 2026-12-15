@@ -217,6 +217,15 @@ var plugins = (() => {
     return [...rows].sort((a, b) => (a.entry.at ?? 0) - (b.entry.at ?? 0));
   }
   __name(byAge, "byAge");
+  function depth(key, up, memo, guard = 0) {
+    const known = memo.get(key);
+    if (known !== void 0) return known;
+    const parent = up(key);
+    const d = parent !== void 0 && parent !== key && guard < 1e3 ? 1 + depth(parent, up, memo, guard + 1) : 0;
+    memo.set(key, d);
+    return d;
+  }
+  __name(depth, "depth");
   function mergeFields(Lv, Rv, B) {
     const toLocal = {};
     const toRemote2 = {};
@@ -1249,15 +1258,11 @@ var plugins = (() => {
     }, "markLine");
     const waiting = /* @__PURE__ */ new Set();
     const depthL = /* @__PURE__ */ new Map();
-    const lineDepth = /* @__PURE__ */ __name((guid, guard = 0) => {
-      const memo = depthL.get(guid);
-      if (memo !== void 0) return memo;
+    const newLineAbove = /* @__PURE__ */ __name((guid) => {
       const l = localByGuid.get(guid);
       const pg = l ? lpar(l) : null;
-      const d = pg && newLocalGuids.has(pg) && guard < 1e3 ? 1 + lineDepth(pg, guard + 1) : 0;
-      depthL.set(guid, d);
-      return d;
-    }, "lineDepth");
+      return pg && newLocalGuids.has(pg) ? pg : void 0;
+    }, "newLineAbove");
     for (const { l, copy } of newLocal) {
       const pg = lpar(l);
       const sent = /* @__PURE__ */ __name(() => ({ ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null }), "sent");
@@ -1267,7 +1272,7 @@ var plugins = (() => {
       }
       steps.push({
         stage: 10,
-        depth: lineDepth(l.guid),
+        depth: depth(l.guid, newLineAbove, depthL),
         writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
         async run() {
           if (waiting.has(l.guid)) return;
@@ -1278,19 +1283,15 @@ var plugins = (() => {
       });
     }
     const depthR = /* @__PURE__ */ new Map();
-    const remoteDepth = /* @__PURE__ */ __name((id, guard = 0) => {
-      const memo = depthR.get(id);
-      if (memo !== void 0) return memo;
+    const newTaskAbove = /* @__PURE__ */ __name((id) => {
       const r = remoteById.get(id);
       const pp = r ? rpar(r) : null;
-      const d = pp !== null && newRemoteIds.has(pp) && guard < 1e3 ? 1 + remoteDepth(pp, guard + 1) : 0;
-      depthR.set(id, d);
-      return d;
-    }, "remoteDepth");
+      return pp !== null && newRemoteIds.has(pp) ? pp : void 0;
+    }, "newTaskAbove");
     for (const r of newRemote) {
       steps.push({
         stage: 10,
-        depth: remoteDepth(r.id),
+        depth: depth(r.id, newTaskAbove, depthR),
         writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
         async run() {
           const pp = rpar(r);
@@ -1314,7 +1315,7 @@ var plugins = (() => {
       row.entry.guid,
       row
     ]));
-    const restoreDepth = /* @__PURE__ */ __name((row, guard = 0) => {
+    const restoredAbove = /* @__PURE__ */ __name((row) => {
       const e = (
         /** @type {TombstoneEntry} */
         row.entry
@@ -1322,8 +1323,8 @@ var plugins = (() => {
       const l = e.side === "vikunja" ? localByGuid.get(e.guid) : void 0;
       const pg = l ? lpar(l) : null;
       const up = l ? pg === null ? void 0 : tickedByGuid.get(pg) : e.vikunjaId === 0 || e.survivor.parent === null ? void 0 : tickedByVid.get(e.survivor.parent);
-      return up && up !== row && guard < 1e3 ? 1 + restoreDepth(up, guard + 1) : 0;
-    }, "restoreDepth");
+      return up;
+    }, "restoredAbove");
     const restoring = new Map(j.liveL.flatMap((l) => l.restores === void 0 ? [] : [[l.restores, l]]));
     const restoredAs = /* @__PURE__ */ new Map();
     const restoredIn = /* @__PURE__ */ new Map();
@@ -1436,7 +1437,7 @@ var plugins = (() => {
         } else side = "thymer";
       }
       if (op === "resolve" && !marked) stage = 80;
-      steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
+      steps.push({ stage, depth: stage === 30 ? depth(row, restoredAbove, /* @__PURE__ */ new Map()) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
     const kept = /* @__PURE__ */ new Set();
     const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look, task) => {
