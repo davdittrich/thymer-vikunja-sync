@@ -2591,6 +2591,16 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     assert.equal(w.t.raw(sub.guid).props[FIELDS_META], undefined);
   });
 
+  it("thymer-todo-c8m: a mirror whose every field write is refused still links the task", async () => {
+    const w = await world();
+    const e = engine(w);
+    const g = w.t.addLine(w.t.addRecord("C1"), { segments: [tx("N")] });
+    w.t.inject("setValue", new Error("field refused"));
+    const r = await e.go();
+    assert.deepEqual([r.halted, r.errors], [undefined, []]);
+    assert.equal(typeof (await row(w, g)).meta?.vikunjaId, "number");
+  });
+
   it("thymer-todo-2ub: a renamed status choice still mirrors by id, and a field that cannot be written blocks no link write", async () => {
     const s = await synced([{ title: "A" }]);
     const [a] = s.at;
@@ -2598,7 +2608,6 @@ describe("Thymer adapter: table and board views (thymer-todo-go4)", () => {
     s.w.t.raw(a.guid).status = "done";
     await s.run();
     assert.deepEqual([s.w.t.values(a.rec).vs_status, s.remote(a.id).done], ["done", true]);
-    s.w.t.inject("setValue", new Error("field refused"));
     s.w.t.raw(a.guid).segments = [tx("B")];
     await s.run();
     assert.equal((await row(s.w, a.guid)).meta.base.title, "B");
