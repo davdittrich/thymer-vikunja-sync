@@ -2438,13 +2438,22 @@ var plugins = (() => {
         s.claim.line
       )).filter((l) => l.props?.[FROM_KEY] !== void 0), "left");
       const logRecords = /* @__PURE__ */ __name((from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")], "logRecords");
+      const stuck = /* @__PURE__ */ __name((from) => {
+        const stamped2 = claims(from, pair, "target").find((s) => !s.inPair && s.claim?.line.props?.[MIGRATED_KEY] !== void 0);
+        const notes2 = stamped2 ? from.filter((s) => {
+          if (!s.inPair || s.claim || !s.rec.getName().startsWith("Vikunja: ")) return false;
+          const moving = s.lines.filter(movesOut);
+          return moving.length > 0 && moving.every((l) => typeof readMeta(l.props?.[META_KEY])?.vikunjaId === "number") && !s.lines.some((l) => parentOf(l) === null && l.type === "text" && !isBlankLine(l)) && !(moving.length === 1 && titleOf(moving[0]) === s.rec.getName());
+        }) : [];
+        return { stamped: stamped2, notes: notes2 };
+      }, "stuck");
       const conf = (
         /** @type {any} */
         col.getConfiguration()
       );
       const bare = !(conf.fields ?? []).some((f) => FIELDS_ADDED.some((x) => x.id === f.id));
       const older = !bare && conf.custom?.[NEWER_KEY] !== 2;
-      if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+      if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length) && !stuck(all).notes.length) return;
       await hold();
       all = await scanPair(pair);
       const leave = /* @__PURE__ */ __name(async (line, rec) => {
@@ -2533,6 +2542,21 @@ var plugins = (() => {
             await leave(claim.line, s.rec);
           } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
+      }
+      const { stamped, notes } = stuck(all);
+      if (stamped && notes.length) ok("migrate", [await /** @type {Claim} */
+      stamped.claim.line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
+      for (const s of notes) {
+        for (const l of s.lines.filter(movesOut)) {
+          await hold();
+          await moveOut(
+            l,
+            col,
+            /** @type {string} */
+            titleOf(l)
+          );
+        }
+        await trashIfEmpty(s.rec);
       }
       if (bare || older) await addViews("migrate", pair, older);
       for (const l of oldStarts(await scanPair(pair))) {

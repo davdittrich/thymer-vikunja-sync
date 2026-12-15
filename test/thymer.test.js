@@ -2290,6 +2290,66 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.notEqual(w.t.colOf(w.t.raw(claim).rec), "C1");
   });
 
+  /**
+   * What 0.2.0 left on a collection without the new fields (thymer-todo-jx4g), in the shape of the user's: the claim in
+   * the data collection with its stamp, two linked tasks still in the old target record, one with a text and a file below.
+   * @param {number} [ago] how long before the engine's clock that migration ran
+   */
+  async function stuck(ago = 0) {
+    const { w, e, claim, a, sub, b } = await old(false);
+    w.t.moveLine(claim, w.t.addRecord("C1", "aside")); // so the moves find no task line, as 0.2.0's did
+    await w.store.migrate(w.pair, undefined, () => e.box.t - ago);
+    w.t.rename(w.target, "Vikunja: Research");
+    const file = w.t.addFile(w.target, a, "x.txt", "x");
+    assert.deepEqual([w.t.colOf(w.t.raw(claim).rec) === "C1", typeof JSON.parse(w.t.raw(claim).props[`${META}.migrated`])], [false, "number"]);
+    return { w, e, claim, a, sub, b, file };
+  }
+
+  it("thymer-todo-jx4g: a load moves the tasks a 0.2.0 migration left in the old note, and stamps the migration again", async () => {
+    const { w, a, sub, b, file } = await stuck();
+    await w.store.migrate(w.pair, undefined, () => 9);
+    const [ra, rb] = [w.t.raw(a).rec, w.t.raw(b).rec];
+    assert.deepEqual([w.t.name(ra), w.t.name(rb), w.t.colOf(ra), w.t.colOf(rb)], ["Alpha", "Beta", "C1", "C1"]);
+    assert.deepEqual([w.t.raw(sub).rec, w.t.raw(file).rec, w.t.kids(ra, a).length], [ra, ra, 3]);
+    assert.equal(w.t.name(w.target), undefined, "the emptied note is trashed");
+    assert.equal((await w.store.roles(w.pair)).migrated, 9);
+    w.t.reset();
+    await w.store.migrate(w.pair);
+    assert.deepEqual(w.t.calls, [], "the second time writes nothing");
+  });
+
+  it("thymer-todo-jx4g: after that repair a line seen gone waits as after a migration, so delete mode deletes nothing", async () => {
+    const { w, e, b } = await stuck(48 * 3600_000);
+    w.pair.deleteMode = "delete";
+    await w.store.migrate(w.pair, undefined, () => e.box.t);
+    await /** @type {any} */ (await w.t.data.getLineItem(b))?.delete();
+    const r = await e.go();
+    const beta = e.remote.tasks(1).some((/** @type {any} */ x) => x.task.title === "Beta");
+    assert.deepEqual([r.halted, r.counts.deleted + r.counts.parked, beta], [undefined, 0, true]);
+  });
+
+  it("thymer-todo-jx4g: a note is repaired only when it can be shown to be the old target record", async () => {
+    /** @type {Array<[string, (x: Awaited<ReturnType<typeof stuck>>) => void]>} */
+    const shapes = [
+      ["a task's own note named like the old one", (x) => {
+        x.w.t.vanish(x.b);
+        x.w.t.raw(x.a).segments = [tx("Vikunja: Research")];
+      }],
+      ["a task line with no link", (x) => void x.w.t.addLine(x.w.target, { segments: [tx("Delta")] })],
+      ["a text line of the user's", (x) => void x.w.t.addLine(x.w.target, { type: "text", segments: [tx("my note")] })],
+      ["another name", (x) => x.w.t.rename(x.w.target, "Research")],
+      ["no migration stamp on the claim", (x) => void delete x.w.t.raw(x.claim).props[`${META}.migrated`]],
+    ];
+    for (const [shape, make] of shapes) {
+      const x = await stuck();
+      make(x);
+      x.w.t.reset();
+      await x.w.store.migrate(x.w.pair);
+      assert.equal(x.w.t.raw(x.a).rec, x.w.target, shape);
+      assert.equal(x.w.t.calls.some((c) => c.op === "move" || c.op === "createRecord"), false, shape);
+    }
+  });
+
   it("thymer-todo-33l: migrate writes old task log lines again as text lines, keeping order, props, picks and restore marks", async () => {
     for (const already of [false, true]) {
       const { w, a } = await old(false);

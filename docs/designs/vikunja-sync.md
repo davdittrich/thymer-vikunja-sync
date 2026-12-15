@@ -813,6 +813,17 @@ row carries `attachments`, so no run lists them per task.
     saves its configuration, the records read before the save give no lines
     (seen live, thymer-todo-jx4g): 0.2.0 added them first, so on a collection
     with none of the fields it moved the claim and left the task lines behind.
+*   A load repairs a record that 0.2.0 left so. It moves the record's top-level
+    task lines into notes of their own, as above, when each of these holds: the
+    record is in the pair's collection and holds no claim; its name starts with
+    "Vikunja: "; every such line is linked; it has no top-level text line that
+    is not blank; and the pair's target claim in the data collection carries
+    the migration stamp, which only `migrate` writes. A record whose one such
+    line has the record's name is a task's own note and stays. Before the moves
+    the stamp is written again, so another device waits `MIGRATE_SETTLE_MS`
+    before it reads a moved line as deleted.
+    Limit: a record that Activate pair adopted in 0.1.0, whatever its name, is
+    not repaired; its tasks stay where they are and keep syncing.
 
 ### Record fields (table, board and calendar views)
 

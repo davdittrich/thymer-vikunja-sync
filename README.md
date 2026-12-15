@@ -90,6 +90,10 @@ A load takes a start date with no due date off its task line.
 On load, the plugin moves each top-level task line of the old target record
 into a note of its own. It also moves its old state and log records out of
 your collection.
+Version 0.2.0 left these task lines in the note "Vikunja: <project>" in a
+collection that had none of the plugin's fields. A load now moves them too,
+when that note holds only linked tasks and empty lines. A note that Activate
+pair adopted in 0.1.0 is not moved: move its tasks yourself.
 
 ## Table, board and calendar views
 

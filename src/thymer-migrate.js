@@ -3,7 +3,7 @@
 // thymer.js owns every cache and hands in the ones a migration drops (moved out of thymer.js, thymer-todo-he73).
 
 import { META_VERSION, groupBy } from "./engine.js";
-import { ENTRY_KEY, FROM_KEY, META_KEY, MIGRATED_KEY, PICK_KEY, ROLES, ROLE_KEY, WAS_KEY, claimJson, claims, createLine, entryOf, inScope, json, logRows, ok, parentOf, readLine, readMeta, startOnly, storeError, taskEntries, twins, undate } from "./thymer-line.js";
+import { ENTRY_KEY, FROM_KEY, META_KEY, MIGRATED_KEY, PICK_KEY, ROLES, ROLE_KEY, WAS_KEY, claimJson, claims, createLine, entryOf, inScope, isBlankLine, json, logRows, ok, parentOf, readLine, readMeta, startOnly, storeError, taskEntries, twins, undate } from "./thymer-line.js";
 import { FIELDS_ADDED, LINELESS, NEWER_KEY, mainOf, markOf, readFields } from "./thymer-fields.js";
 
 /**
@@ -100,6 +100,21 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
     const left = (/** @type {Scanned[]} */ from) => claims(from, pair, "target").map((s) => /** @type {Claim} */ (s.claim).line).filter((l) => l.props?.[FROM_KEY] !== undefined);
     // An older build's records may sit in the data collection already, their lines still tasks.
     const logRecords = (/** @type {Scanned[]} */ from) => [...claims(from, pair, "conflicts"), ...claims(from, pair, "tombstones")];
+    // 0.2.0 moved the claim out and left the task lines in the old target record on a collection with none of the fields
+    // (thymer-todo-jx4g). Such a record is told by the stamp that only `migrate` writes on the claim in the data collection;
+    // a record that Activate pair adopted in 0.1.0 is not.
+    const stuck = (/** @type {Scanned[]} */ from) => {
+      const stamped = claims(from, pair, "target").find((s) => !s.inPair && s.claim?.line.props?.[MIGRATED_KEY] !== undefined);
+      const notes = stamped ? from.filter((s) => {
+        if (!s.inPair || s.claim || !s.rec.getName().startsWith("Vikunja: ")) return false;
+        const moving = s.lines.filter(movesOut);
+        return moving.length > 0 && moving.every((l) => typeof readMeta(l.props?.[META_KEY])?.vikunjaId === "number")
+          && !s.lines.some((l) => parentOf(l) === null && l.type === "text" && !isBlankLine(l))
+          // a task's own note named like one: its line would move into a new note at every load
+          && !(moving.length === 1 && titleOf(moving[0]) === s.rec.getName());
+      }) : [];
+      return { stamped, notes };
+    };
     // At load the fields and views go only into a collection that has none of the fields: a view or field the user
     // deleted stays deleted, and Activate pair adds it again (thymer-todo-au1).
     const conf = /** @type {any} */ (col.getConfiguration());
@@ -107,7 +122,7 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
     // A collection with the older fields gets the newer ones, once.
     const older = !bare && conf.custom?.[NEWER_KEY] !== 2;
     // Nothing an older build left and every field filled: no hold, so a load writes no lease.
-    if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
+    if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length) && !stuck(all).notes.length) return;
     await hold();
     all = await scanPair(pair); // another device may have moved it while the hold was taken
     /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
@@ -196,6 +211,16 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
           await leave(claim.line, s.rec);
         } else ok("migrate", [await s.rec.moveToCollection(home)]);
       }
+    }
+    const { stamped, notes } = stuck(all);
+    // A new stamp first: until MIGRATE_SETTLE_MS after it, a device that sees a line leave does not read it as deleted.
+    if (stamped && notes.length) ok("migrate", [await /** @type {Claim} */ (stamped.claim).line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
+    for (const s of notes) {
+      for (const l of s.lines.filter(movesOut)) {
+        await hold();
+        await moveOut(l, col, /** @type {string} */ (titleOf(l)));
+      }
+      await trashIfEmpty(s.rec);
     }
     // After the moves: once a collection saves its configuration, its records read before give no lines (thymer-todo-jx4g).
     // A crash before this runs leaves `bare` or `older` true, so the next load adds the views.
