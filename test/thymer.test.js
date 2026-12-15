@@ -1869,10 +1869,10 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     const noted = await own(w, "C");
     w.t.addLine(noted.rec, { type: "text", segments: [tx("keep")] });
     const role = await own(w, "D");
-    w.t.claim(role.rec, "other");
+    // a blank claim line: only the claim keeps D (thymer-todo-73z)
+    w.t.addLine(role.rec, { type: "text", segments: [], props: { [ROLE]: JSON.stringify({ role: "conflicts", projectId: 1 }) } });
     for (const x of [gone, renamed, noted]) await w.store.remove(x.guid, w.pair);
     assert.deepEqual([gone, renamed, noted].map((x) => w.t.name(x.rec)), [undefined, "Mine", "C"]);
-    w.t.raw(/** @type {string} */ (w.t.kids(role.rec)[1])).props[ROLE] = JSON.stringify({ role: "conflicts", projectId: 1 });
     await w.store.remove(role.guid);
     assert.equal(w.t.name(role.rec), "D", "a record with a role claim stays");
   });
