@@ -6,7 +6,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ENTITY, MIN_GAP_MS, createRemote, htmlToText, normalizeBaseUrl, textToHtml } from "../src/vikunja.js";
+import { ENTITY, MIN_GAP_MS, createRemote, htmlToText, normalizeBaseUrl, splice, textToHtml } from "../src/vikunja.js";
 import * as engine from "../src/engine.js";
 import { RETRY_AFTER_CAP_MS, RETRY_MAX_MS, TIMEOUT_MS, newCache, normalize, sync } from "../src/engine.js";
 import { remoteContract } from "./contract.js";
@@ -923,6 +923,19 @@ describe("Vikunja adapter: conversions", () => {
     }
     eq(text, "ab\nc\nde");
     eq(calls, 4, "one search per matched close (three </p>, one </i>), none per stray </i>");
+  });
+
+  it("thymer-todo-rbxe: splice drops leading blank lines in one cut, not one shift each; the result is as before", () => {
+    const shift = Array.prototype.shift;
+    let calls = 0;
+    Array.prototype.shift = function () { calls++; return shift.call(this); };
+    let out;
+    try {
+      out = splice(`${"<p></p>".repeat(1000)}<p>x</p>`, "y", false);
+    } finally {
+      Array.prototype.shift = shift;
+    }
+    deep([out, calls], [`${"<p></p>".repeat(1000)}<p>y</p>`, 0]);
   });
 
   it("text to html escapes and keeps blank lines", () => {

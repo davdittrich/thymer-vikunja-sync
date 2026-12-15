@@ -239,7 +239,10 @@ export function splice(html, text, force) {
   /** @type {string[]} */ const O = [];
   /** @type {number[]} */ const o = [];
   lines.forEach((l, i) => storable(l).split("\n").forEach((s) => (O.push(s.trimEnd()), o.push(/** @type {number} */ (owner[i])))));
-  while (O.length && !O[0]?.trim()) (O.shift(), o.shift());
+  let k = 0;
+  while (k < O.length && !O[k]?.trim()) k++;
+  O.splice(0, k); // one cut, not a shift per blank line (thymer-todo-rbxe)
+  o.splice(0, k);
   while (O.length && !O.at(-1)) (O.pop(), o.pop());
   if (O.length) O[0] = /** @type {string} */ (O[0]).trimStart();
   const N = text === "" ? [] : text.split("\n");

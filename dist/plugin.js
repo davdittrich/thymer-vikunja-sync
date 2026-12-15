@@ -3371,7 +3371,10 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       /** @type {number} */
       owner[i]
     ))));
-    while (O.length && !O[0]?.trim()) O.shift(), o.shift();
+    let k = 0;
+    while (k < O.length && !O[k]?.trim()) k++;
+    O.splice(0, k);
+    o.splice(0, k);
     while (O.length && !O.at(-1)) O.pop(), o.pop();
     if (O.length) O[0] = /** @type {string} */
     O[0].trimStart();
@@ -3405,7 +3408,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
       /** @type {number} */
       o[p === b ? p : b - 1]
     );
-    if (!force && blocks.slice(first, last + 1).some((k) => !PLAIN.test(html.slice(k.start, k.end)))) return null;
+    if (!force && blocks.slice(first, last + 1).some((k2) => !PLAIN.test(html.slice(k2.start, k2.end)))) return null;
     let a2 = p;
     while (a2 > 0 && /** @type {number} */
     o[a2 - 1] >= first) a2--;
