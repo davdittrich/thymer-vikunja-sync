@@ -260,7 +260,8 @@ export class Plugin extends AppPlugin {
         s.running = null;
       }
       if (report) {
-        await this.setStatus(describeReport(report), { pair, bad: report.errors.length > 0 || (report.halted !== undefined && report.halted !== "inactive") });
+        // Only a run that writes says whether the pair syncs: a dry run or an audit leaves its failure shown (thymer-todo-aahw).
+        await this.setStatus(describeReport(report), report.mode === "apply" ? { pair, bad: report.errors.length > 0 || (report.halted !== undefined && report.halted !== "inactive") } : undefined);
         for (const w of report.warnings ?? []) this.show(w); // the engine tells each once per load
         // A 401 of a token that is replaced by now halts nothing; the run starts again with the new one (bj6.285).
         const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");

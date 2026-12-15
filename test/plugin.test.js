@@ -383,6 +383,19 @@ describe("status bar with two pairs (thymer-todo-b2s)", () => {
     await p.saveConfig({ ...p.cfg, pairs: [{ ...a, active: false }, b] });
     assert.equal(shown.at(-1), "Vikunja: boom", "the latest text, no longer the switched-off pair's");
   });
+
+  test("a dry run or an audit leaves a failed pair in the bar (thymer-todo-aahw)", async () => {
+    const a = pair("a");
+    const p = make([a]);
+    p.data = { getAllCollections: async () => [{ getGuid: () => "c-a", getName: () => "Work" }] };
+    /** @type {string[]} */ const shown = [];
+    p.bar = { setLabel: (/** @type {string} */ s) => shown.push(s), setTooltip() {} };
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [{ class: "server", message: "HTTP 500" }] }), false);
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "dry", errors: [] }), true);
+    await p.exec(a, "full", async () => ({ kind: "full", mode: "dry", audit: true, errors: [] }), true);
+    assert.match(String(shown.at(-1)), /^Vikunja: Work: Sync failed \(server\): HTTP 500$/);
+  });
+
 });
 
 describe("device storage (bj6.30)", () => {

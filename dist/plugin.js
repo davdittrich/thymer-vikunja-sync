@@ -4360,7 +4360,7 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
           s.running = null;
         }
         if (report) {
-          await this.setStatus(describeReport(report), { pair, bad: report.errors.length > 0 || report.halted !== void 0 && report.halted !== "inactive" });
+          await this.setStatus(describeReport(report), report.mode === "apply" ? { pair, bad: report.errors.length > 0 || report.halted !== void 0 && report.halted !== "inactive" } : void 0);
           for (const w of report.warnings ?? []) this.show(w);
           const stale = sent !== readAuth()?.token && report.errors.some((e) => e.class === "auth");
           const d = this.dispatch(pair, stale ? { type: "token" } : { type: "finished", report });
