@@ -214,7 +214,7 @@ var plugins = (() => {
   }
   __name(cycles, "cycles");
   function byAge(rows) {
-    return rows.map((row, i) => ({ row, i })).sort((a, b) => (a.row.entry.at ?? 0) - (b.row.entry.at ?? 0) || a.i - b.i).map((x) => x.row);
+    return [...rows].sort((a, b) => (a.entry.at ?? 0) - (b.entry.at ?? 0));
   }
   __name(byAge, "byAge");
   function mergeFields(Lv, Rv, B) {

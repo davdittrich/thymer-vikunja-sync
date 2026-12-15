@@ -415,7 +415,7 @@ function cycles(parentOf) {
 /** Log rows oldest first: by the time each was logged, then by read position; a row with no time (an older build's) is
  * oldest (thymer-todo-xkj). @template {LogRow} T @param {T[]} rows @returns {T[]} */
 export function byAge(rows) {
-  return rows.map((row, i) => ({ row, i })).sort((a, b) => (a.row.entry.at ?? 0) - (b.row.entry.at ?? 0) || a.i - b.i).map((x) => x.row);
+  return [...rows].sort((a, b) => (a.entry.at ?? 0) - (b.entry.at ?? 0)); // stable: ties keep read position; a copy, callers reverse it
 }
 
 /**
