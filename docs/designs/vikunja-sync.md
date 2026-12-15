@@ -805,6 +805,14 @@ row carries `attachments`, so no run lists them per task.
     moves and stops when another device holds it. It is idempotent. A pair held
     by another window or device is told to the user and tried again after two
     minutes, until it runs.
+*   The claim line leaves the old target record only when a fresh read of that
+    record finds no top-level task line with a title in it. Otherwise `migrate`
+    stops with a store error, the claim stays, and the next load moves the rest.
+    One test (`movesOut`) decides which lines move, for the moves and this check.
+*   `migrate` adds the fields and views only after the moves. Once a collection
+    saves its configuration, the records read before the save give no lines
+    (seen live, thymer-todo-jx4g): 0.2.0 added them first, so on a collection
+    with none of the fields it moved the claim and left the task lines behind.
 
 ### Record fields (table, board and calendar views)
 

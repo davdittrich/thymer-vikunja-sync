@@ -3,7 +3,7 @@
 // thymer.js owns every cache and hands in the ones a migration drops (moved out of thymer.js, thymer-todo-he73).
 
 import { META_VERSION, groupBy } from "./engine.js";
-import { ENTRY_KEY, FROM_KEY, META_KEY, MIGRATED_KEY, PICK_KEY, ROLES, ROLE_KEY, WAS_KEY, claimJson, claims, createLine, entryOf, inScope, json, logRows, ok, parentOf, readLine, readMeta, startOnly, taskEntries, twins, undate } from "./thymer-line.js";
+import { ENTRY_KEY, FROM_KEY, META_KEY, MIGRATED_KEY, PICK_KEY, ROLES, ROLE_KEY, WAS_KEY, claimJson, claims, createLine, entryOf, inScope, json, logRows, ok, parentOf, readLine, readMeta, startOnly, storeError, taskEntries, twins, undate } from "./thymer-line.js";
 import { FIELDS_ADDED, LINELESS, NEWER_KEY, mainOf, markOf, readFields } from "./thymer-fields.js";
 
 /**
@@ -30,6 +30,8 @@ import { FIELDS_ADDED, LINELESS, NEWER_KEY, mainOf, markOf, readFields } from ".
 /** The store's `migrate`. The caches, scans and writes it is given are the store's. @param {Store} store */
 export function migrate({ sdk, tails, mains, logTails, members, collection, dataCollection, scanPair, inCollection, newRecord, isSpare, trashIfEmpty, dropEntries, titleOf, addViews, mirror }) {
   const data = sdk.data;
+  /** A line that moves into a note of its own: a top-level task line with a title. @param {PluginLineItem} l */
+  const movesOut = (l) => parentOf(l) === null && l.getTaskStatus() !== null && titleOf(l) !== null;
   /**
    * Move a line, its meta and the lines below it into a record of its own. A spare record of that name is used first:
    * a crash between an earlier create and its move left one (thymer-todo-tgp). A failed move leaves no new record.
@@ -108,7 +110,6 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
     if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
     await hold();
     all = await scanPair(pair); // another device may have moved it while the hold was taken
-    if (bare || older) await addViews("migrate", pair, older);
     /** @param {PluginLineItem} line the claim line @param {PluginRecord | null} rec the record it left */
     const leave = async (line, rec) => {
       if (rec) await trashIfEmpty(rec); // the user's own lines keep it
@@ -172,13 +173,12 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
           }
           // before the moves: a device that sees a line leave and not yet its note waits (thymer-todo-d9e)
           ok("migrate", [await /** @type {Claim} */ (winner.claim).line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
-          for (const l of await s.rec.getLineItems(false)) {
-            if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
-            const title = titleOf(l);
-            if (title === null) continue;
+          for (const l of (await s.rec.getLineItems(false)).filter(movesOut)) {
             await hold();
-            await moveOut(l, col, title);
+            await moveOut(l, col, /** @type {string} */ (titleOf(l)));
           }
+          // A line the moves missed keeps the claim here, so the next load moves it (thymer-todo-jx4g).
+          if ((await data.getRecord(s.rec.guid)?.getLineItems(false))?.some(movesOut)) throw storeError("migrate", `a task line is still in "${s.rec.getName()}"`);
         }
         await hold();
         if (role === "target" && s !== winner) {
@@ -186,6 +186,7 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
           continue;
         }
         if (!s.inPair) continue;
+        // On first use this saves the data collection's configuration; that collection is new, so no record read before is its.
         const home = await dataCollection(data, "migrate");
         // the claim names its collection before it leaves it
         ok("migrate", [await claim.line.setMetaProperty(ROLE_KEY, claimJson(role, pair, claim.rebuild))]);
@@ -196,6 +197,9 @@ export function migrate({ sdk, tails, mains, logTails, members, collection, data
         } else ok("migrate", [await s.rec.moveToCollection(home)]);
       }
     }
+    // After the moves: once a collection saves its configuration, its records read before give no lines (thymer-todo-jx4g).
+    // A crash before this runs leaves `bare` or `older` true, so the next load adds the views.
+    if (bare || older) await addViews("migrate", pair, older);
     // A 0.1.0 start leaves the line, then the meta gets `v`. A line whose date is not that start, or that has none, was
     // edited since: it keeps `v: 1` and is read as before until a sync.
     for (const l of oldStarts(await scanPair(pair))) {

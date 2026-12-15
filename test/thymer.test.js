@@ -165,6 +165,13 @@ function fakeSdk() {
 
   /** A record object lives as long as the app does; its line objects are snapshots. @type {Map<string, any>} */
   const recObjs = new Map();
+  /**
+   * Record objects fetched before their collection saved its configuration. As the live app showed (thymer-todo-jx4g):
+   * the migration loop read no lines through such an object after the save, and the same load still found the record
+   * not empty. So its next read gives no lines and later ones do; an object fetched after the save reads right.
+   * @type {WeakSet<object>}
+   */
+  const stale = new WeakSet();
   /** @param {string} guid @returns {any} */
   function recObj(guid) {
     const r = /** @type {any} */ (recs.get(guid));
@@ -173,7 +180,7 @@ function fakeSdk() {
   }
   /** @param {string} guid @param {any} r */
   function makeRec(guid, r) {
-    return {
+    const self = {
       guid, getName: () => r.name,
       prop: (/** @type {string} */ name) => (name === "title" ? { set: (/** @type {string} */ v) => write("setTitle", guid, () => { r.name = v; }) } : null),
       // A trashed record and its lines are gone to getRecord and getLineItem (probed on Thymer desktop, 2026-12-14).
@@ -209,6 +216,10 @@ function fakeSdk() {
         // the real default includes referenced lines (types.d.ts), which the stand-in does not model (thymer-todo-t8n)
         if (expand !== false) throw new Error("references not modelled");
         reads.getLineItems++;
+        if (stale.has(self)) {
+          stale.delete(self);
+          return [];
+        }
         const all = flat(guid);
         reads.lineSnapshots += all.length;
         return all.map((g) => view(/** @type {Raw} */ (lines.get(g))));
@@ -223,6 +234,7 @@ function fakeSdk() {
           return view(raw);
         }),
     };
+    return self;
   }
 
   /** A collection object keeps the configuration it was made with, also after its own save (src/thymer.js, dataCollection).
@@ -230,7 +242,15 @@ function fakeSdk() {
   const colObj = (c, seen = c.conf) => ({
     getGuid: () => c.guid, getName: () => c.conf.name ?? c.name,
     getConfiguration: () => structuredClone(seen),
-    saveConfiguration: async (/** @type {any} */ conf) => write("saveConfiguration", c.guid, () => { c.conf = structuredClone(conf); return true; }),
+    saveConfiguration: async (/** @type {any} */ conf) => write("saveConfiguration", c.guid, () => {
+      c.conf = structuredClone(conf);
+      for (const [g, o] of recObjs) {
+        if (recs.get(g)?.col !== c.guid) continue;
+        stale.add(o);
+        recObjs.delete(g);
+      }
+      return true;
+    }),
     getAllRecords: async () => (reads.getAllRecords++, [...recs.values()]).filter((r) => r.col === c.guid).map((r) => recObj(r.guid)),
     createRecord: (/** @type {string} */ name) => write("createRecord", c.guid, () => {
       const g = gid("r");
@@ -2257,6 +2277,17 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
       assert.equal(w.t.raw(other).props[ROLE], undefined);
       assert.deepEqual([w.t.name(w.t.raw(g).rec), w.t.colOf(w.t.raw(g).rec), w.t.kids(second)], ["Gamma", "C1", [other]]);
     }
+  });
+
+  it("thymer-todo-jx4g: a task line left in the old record keeps the claim there, and the next load moves both", async () => {
+    const { w, claim } = await old(false);
+    let late = "";
+    w.t.hooks.afterMove = () => void (late = w.t.addLine(w.target, { segments: [tx("Gamma")] })); // another device, during the moves
+    await assert.rejects(w.store.migrate(w.pair), (/** @type {any} */ e) => isStore(e));
+    assert.deepEqual([w.t.colOf(w.t.raw(claim).rec), w.t.raw(late).rec], ["C1", w.target], "the claim stays with the line");
+    await w.store.migrate(w.pair);
+    assert.deepEqual([w.t.name(w.t.raw(late).rec), w.t.colOf(w.t.raw(late).rec), w.t.name(w.target)], ["Gamma", "C1", undefined]);
+    assert.notEqual(w.t.colOf(w.t.raw(claim).rec), "C1");
   });
 
   it("thymer-todo-33l: migrate writes old task log lines again as text lines, keeping order, props, picks and restore marks", async () => {

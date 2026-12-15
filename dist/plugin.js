@@ -2376,6 +2376,7 @@ var plugins = (() => {
   // src/thymer-migrate.js
   function migrate({ sdk, tails, mains, logTails, members, collection, dataCollection: dataCollection2, scanPair, inCollection, newRecord, isSpare, trashIfEmpty, dropEntries, titleOf, addViews, mirror }) {
     const data = sdk.data;
+    const movesOut = /* @__PURE__ */ __name((l) => parentOf(l) === null && l.getTaskStatus() !== null && titleOf(l) !== null, "movesOut");
     async function moveOut(line, col, name) {
       let spare;
       for (const r of await col.getAllRecords()) {
@@ -2446,7 +2447,6 @@ var plugins = (() => {
       if (!bare && !older && !unfilled(all).length && !oldStarts(all).length && !left(all).length && !ROLES.some((role) => claims(all, pair, role).some((s) => s.inPair)) && !logRecords(all).some((s) => taskEntries(s.lines).length || twins(s.lines).length)) return;
       await hold();
       all = await scanPair(pair);
-      if (bare || older) await addViews("migrate", pair, older);
       const leave = /* @__PURE__ */ __name(async (line, rec) => {
         if (rec) await trashIfEmpty(rec);
         ok("migrate", [await line.setMetaProperty(FROM_KEY, null)]);
@@ -2508,13 +2508,16 @@ var plugins = (() => {
             }
             ok("migrate", [await /** @type {Claim} */
             winner.claim.line.setMetaProperty(MIGRATED_KEY, JSON.stringify(now()))]);
-            for (const l of await s.rec.getLineItems(false)) {
-              if (parentOf(l) !== null || l.getTaskStatus() === null) continue;
-              const title = titleOf(l);
-              if (title === null) continue;
+            for (const l of (await s.rec.getLineItems(false)).filter(movesOut)) {
               await hold();
-              await moveOut(l, col, title);
+              await moveOut(
+                l,
+                col,
+                /** @type {string} */
+                titleOf(l)
+              );
             }
+            if ((await data.getRecord(s.rec.guid)?.getLineItems(false))?.some(movesOut)) throw storeError("migrate", `a task line is still in "${s.rec.getName()}"`);
           }
           await hold();
           if (role === "target" && s !== winner) {
@@ -2531,6 +2534,7 @@ var plugins = (() => {
           } else ok("migrate", [await s.rec.moveToCollection(home)]);
         }
       }
+      if (bare || older) await addViews("migrate", pair, older);
       for (const l of oldStarts(await scanPair(pair))) {
         await hold();
         const stored = json(l.props?.[META_KEY]);
