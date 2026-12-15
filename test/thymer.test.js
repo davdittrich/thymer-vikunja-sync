@@ -1036,6 +1036,17 @@ describe("Thymer adapter: remove", () => {
     await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
   });
 
+  it("thymer-todo-33p: a refused child move stops the removal before the next child is moved", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    const kids = [w.t.addLine(w.target, { parent: g }), w.t.addLine(w.target, { parent: g })];
+    w.t.reset();
+    w.t.inject("move", null);
+    await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && /refused/.test(e.message));
+    assert.equal(w.t.calls.filter((c) => c.op === "move").length, 1);
+    assert.deepEqual(w.t.kids(w.target, g), kids);
+  });
+
   it("thymer-todo-dz7: a line that vanishes during remove is not reported deleted, and no sibling goes with it", async () => {
     const w = await world();
     const g = w.t.addLine(w.target);
