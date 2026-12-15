@@ -288,6 +288,7 @@ describe("status text (bj6.28)", () => {
     const a = pair("a");
     const p = make([a]);
     await p.exec(a, "full", async () => ({ kind: "full", mode: "apply", errors: [], cycles: 0 }), false);
+    assert.match(p.lastText, /^Synced/);
     assert.doesNotMatch(p.lastText, /[Ww]arning/);
   });
 });
@@ -815,6 +816,7 @@ describe("a rejected token stops at the first request (bj6.134)", () => {
     answer = tokenAnswers(200);
     const p = make([pair("a")]);
     await paced(t, () => p.testConnection());
+    assert.ok(requests.length > 0, "the check was sent");
     assert.equal(p.pairState("a").authHalt, false);
   });
 });
@@ -1013,14 +1015,45 @@ describe("the project picker halts on a rejected token (bj6.211)", () => {
   });
 
   test("positive control: a network error halts nothing", async () => {
-    own("fetch", async () => { throw new TypeError("down"); });
+    let sent = 0;
+    own("fetch", async () => { sent++; throw new TypeError("down"); });
     const p = make([pair("a")]);
     assert.deepEqual(await p.loadProjects(), []);
+    assert.ok(sent > 0, "the list was asked for");
     assert.equal(p.pairState("a").authHalt, false);
   });
 });
 
 describe("automatic runs wait for the first connection check (bj6.212)", () => {
+  test("thymer-todo-3h6: a focus and a visibility change each start a run of their kind", (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    /** @type {Record<string, () => void>} */ const on = {};
+    const keep = { addEventListener: (/** @type {string} */ type, /** @type {() => void} */ fn) => { on[type] = fn; }, removeEventListener() {} };
+    const doc = g.document;
+    t.after(() => own("document", doc));
+    own("document", { ...doc, ...keep });
+    own("window", keep);
+    own("DateTime", {});
+    const p = /** @type {any} */ (new Plugin());
+    p.getConfiguration = () => ({ custom: {} });
+    p.getGuid = () => "PLUGIN";
+    p.data = {};
+    p.ui = {
+      addToaster: () => ({ destroy() {} }),
+      addStatusBarItem: () => ({ setLabel() {}, setTooltip() {}, remove() {} }),
+      registerCustomPanelType() {},
+      getPanels: () => [],
+      addCommandPaletteCommand: () => ({ remove() {} }),
+    };
+    /** @type {string[]} */ const ran = [];
+    p.all = (/** @type {{ type: string }} */ ev) => void ran.push(ev.type);
+    p.onLoad();
+    on.focus?.();
+    on.visibilitychange?.();
+    p.onUnload();
+    assert.deepEqual(ran, ["focus", "visible"]);
+  });
+
   test("a focus before the check sends nothing; the load sends one authenticated request", async (/** @type {any} */ t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
     /** @type {() => void} */ let focus = () => {};
