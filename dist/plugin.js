@@ -31,8 +31,9 @@ var plugins = (() => {
   var TOMBSTONE_KEEP = 500;
   var HISTORY_KEEP = 500;
   var forbiddenText = /* @__PURE__ */ __name((pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`, "forbiddenText");
-  var skipForbidden = /* @__PURE__ */ __name((pair, deps, rep) => {
+  var skipForbidden = /* @__PURE__ */ __name((pair, deps, rep, task) => {
     rep.counts.skipped++;
+    if (task) deps.cache.forbidden.set(task.id, task.updated);
     if (deps.cache.told.has("forbidden")) return;
     deps.cache.told.add("forbidden");
     (rep.warnings ??= []).push(forbiddenText(pair));
@@ -141,7 +142,7 @@ var plugins = (() => {
   function newCache() {
     return (
       /** @type {Cache} */
-      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map(), digests: /* @__PURE__ */ new Map() }
+      { knownLinks: /* @__PURE__ */ new Map(), knownRecords: /* @__PURE__ */ new Map(), watermark: null, onePage: false, parkedRemote: /* @__PURE__ */ new Map(), told: /* @__PURE__ */ new Set(), seen: /* @__PURE__ */ new Set(), oversize: /* @__PURE__ */ new Set(), missing: /* @__PURE__ */ new Map(), digests: /* @__PURE__ */ new Map(), forbidden: /* @__PURE__ */ new Map() }
     );
   }
   __name(newCache, "newCache");
@@ -1003,8 +1004,9 @@ var plugins = (() => {
         merged.set(p, mergeOf(p));
       }
     }
-    const steps = [];
+    let steps = [];
     const open = [];
+    const refusedBefore = /* @__PURE__ */ __name((t) => cache.forbidden.get(t.id) === t.updated, "refusedBefore");
     const tombOnce = /* @__PURE__ */ __name(async (entry) => {
       const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
       return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
@@ -1017,7 +1019,7 @@ var plugins = (() => {
       );
       const { toLocal, toRemote: toRemote2, nb } = m;
       if (unlinked && p.base) put(nb, "parent", p.base.parent);
-      const history = [];
+      let history = [];
       const fresh = [];
       const drop = [];
       const rows = rowsOf.get(l.guid) ?? /* @__PURE__ */ new Map();
@@ -1048,6 +1050,22 @@ var plugins = (() => {
           open.push(entry);
         }
       }
+      const withhold = /* @__PURE__ */ __name(() => {
+        const fs = (
+          /** @type {Array<keyof Task>} */
+          Object.keys(toRemote2)
+        );
+        for (const f of fs) put(nb, f, p.base?.[f]);
+        return fs;
+      }, "withhold");
+      const refused = (has(toRemote2) || p.needMarker) && refusedBefore(r);
+      if (refused) {
+        const fs = withhold();
+        for (const f of fs) delete toRemote2[f];
+        history = history.filter((e) => !fs.includes(e.field));
+        counts.skipped++;
+      }
+      const needMarker = p.needMarker && !refused;
       const toLocalParent = "parent" in toLocal;
       const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
       const writes = (
@@ -1058,7 +1076,7 @@ var plugins = (() => {
       const title = l.task.title;
       if (has(toRemote2)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote2, expect, title });
       if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
-      if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+      if (!writes.length && (needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
       for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
       for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
       if (!writes.length) continue;
@@ -1071,11 +1089,11 @@ var plugins = (() => {
           const unlog = /* @__PURE__ */ __name(async () => {
             if (hist.length) await store.dropLog(pair, "history", hist);
           }, "unlog");
-          if (has(toRemote2) || p.needMarker) {
+          if (has(toRemote2) || needMarker) {
             let res;
             let readOnly = false;
             try {
-              res = await remote.update(r.id, toRemote2, r.task, p.needMarker ? l.guid : void 0, pair.projectId, force);
+              res = await remote.update(r.id, toRemote2, r.task, needMarker ? l.guid : void 0, pair.projectId, force);
             } catch (e) {
               if (isTyped(e) && e.class === "missing") {
                 counts.skipped++;
@@ -1087,13 +1105,10 @@ var plugins = (() => {
               readOnly = true;
             }
             if (readOnly) {
-              const lost = hist.filter((_, i) => Object.hasOwn(toRemote2, history[i]?.field ?? ""));
+              const fs = withhold();
+              const lost = hist.filter((_, i) => fs.some((f) => f === history[i]?.field));
               if (lost.length) await store.dropLog(pair, "history", lost);
-              for (const f of Object.keys(toRemote2)) put(nb, f, p.base?.[
-                /** @type {keyof Task} */
-                f
-              ]);
-              skipForbidden(pair, deps, rep);
+              skipForbidden(pair, deps, rep, r);
             }
             if (res === "stale") {
               counts.stale++;
@@ -1361,7 +1376,7 @@ var plugins = (() => {
       steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
     const kept = /* @__PURE__ */ new Set();
-    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look) => {
+    const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look, task) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
       const stale = /* @__PURE__ */ __name(() => {
         counts.stale++;
@@ -1370,6 +1385,7 @@ var plugins = (() => {
       steps.push({
         stage: 70,
         writes: [{ ...write, op: del ? "delete" : "park" }],
+        task,
         async run() {
           const now = await look?.();
           if (now === "in-scope") {
@@ -1414,7 +1430,7 @@ var plugins = (() => {
         /** @type {const} */
         "thymer"
       ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid));
+      lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid), r);
     }
     for (const { l, kind } of parkLocal) {
       steps.push({
@@ -1434,6 +1450,7 @@ var plugins = (() => {
       steps.push({
         stage: 70,
         writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
+        task: r,
         async run() {
           if (await remote.park(r.id, kind, pair.projectId) === "stale") {
             counts.stale++;
@@ -1445,6 +1462,11 @@ var plugins = (() => {
       });
     }
     steps.push(...await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid }));
+    steps = steps.filter((s) => {
+      const skip = s.task !== void 0 && refusedBefore(s.task);
+      if (skip) counts.skipped++;
+      return !skip;
+    });
     steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
     const plan = steps.flatMap((s) => s.writes);
     const links = Math.max(j.pairs.length + j.lostRemote.length + j.lostLocal.length, cache.knownLinks.size);
@@ -1582,7 +1604,7 @@ var plugins = (() => {
             await s.run(renew);
           } catch (e) {
             if (!(isTyped(e) && e.class === "forbidden")) throw e;
-            skipForbidden(pair, deps, rep);
+            skipForbidden(pair, deps, rep, s.task);
           }
         }
         if (opts.kind === "full" && held) {

@@ -33,7 +33,10 @@
  * @typedef {{ local: Task, remote: Task }} Expect
  * @typedef {{ knownLinks: Map<string, number>, knownRecords: Map<string, string>,
  *   watermark: string | null, onePage: boolean, parkedRemote: Map<number, RemoteTask>, told: Set<string>,
- *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number>, digests: Map<string, string> }} Cache
+ *   seen: Set<string>, oversize: Set<string>, missing: Map<string, number>, digests: Map<string, string>,
+ *   forbidden: Map<number, string> }} Cache
+ *   `forbidden` (task ID to its `updated`): the tasks whose write a project shared read-only refused in this load; no
+ *   write to one is planned again until it changes (thymer-todo-cn8).
  *   `digests` ("t:line:blob", "v:vid:id"): the content digests of files and attachments read this load; both keys name
  *   content that does not change, so a dry run's reads serve its apply (thymer-todo-4is).
  *   `missing`: when this load first found a linked line gone while a migration settles (thymer-todo-d9e).
@@ -177,10 +180,12 @@ const TOMBSTONE_KEEP = 500;
 const HISTORY_KEEP = 500;
 /** The one warning for writes a read-only project refuses (thymer-todo-dr1). @param {Pair} pair */
 const forbiddenText = (pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`;
-/** A write a project shared read-only refused: the task is skipped, with one warning per load (thymer-todo-dr1).
- * @param {Pair} pair @param {Deps} deps @param {Report} rep */
-const skipForbidden = (pair, deps, rep) => {
+/** A write a project shared read-only refused: the task is skipped, with one warning per load (thymer-todo-dr1), and
+ * no write to `task` is planned again until it changes (thymer-todo-cn8).
+ * @param {Pair} pair @param {Deps} deps @param {Report} rep @param {RemoteTask} [task] */
+const skipForbidden = (pair, deps, rep, task) => {
   rep.counts.skipped++;
+  if (task) deps.cache.forbidden.set(task.id, task.updated);
   if (deps.cache.told.has("forbidden")) return;
   deps.cache.told.add("forbidden");
   (rep.warnings ??= []).push(forbiddenText(pair));
@@ -320,7 +325,7 @@ export function normalize(raw) {
 }
 
 export function newCache() {
-  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map(), digests: new Map() });
+  return /** @type {Cache} */ ({ knownLinks: new Map(), knownRecords: new Map(), watermark: null, onePage: false, parkedRemote: new Map(), told: new Set(), seen: new Set(), oversize: new Set(), missing: new Map(), digests: new Map(), forbidden: new Map() });
 }
 
 const zeroCounts = () => /** @type {Counts} */ ({ created: 0, updated: 0, linked: 0, adopted: 0, parked: 0, deleted: 0, restored: 0, repaired: 0, conflicts: 0, skipped: 0, stale: 0, attached: 0, detached: 0 });
@@ -447,7 +452,9 @@ function mergeFields(Lv, Rv, B) {
  *   skipped: number, doubleClaims: string[], liveL: LocalTask[], liveR: RemoteTask[],
  *   parkedL: LocalTask[], parkedR: RemoteTask[], goneKnown: string[],
  *   localByGuid: Map<string, LocalTask>, remoteById: Map<number, RemoteTask> }} Join
- * @typedef {{ stage: number, depth?: number, writes: PlannedWrite[], run: (renew: () => Promise<void>) => Promise<void> }} Step
+ * @typedef {{ stage: number, depth?: number, writes: PlannedWrite[], run: (renew: () => Promise<void>) => Promise<void>,
+ *   task?: RemoteTask }} Step
+ *   `task`: the Vikunja task the step writes; a refused write skips it until it changes (thymer-todo-cn8).
  *   `renew` is the lease check that runs between steps, for a step with a slow store write inside (thymer-todo-awh).
  *   `depth` orders the steps of one stage, parents first (bj6.287).
  */
@@ -1247,8 +1254,10 @@ async function run(pair, deps, opts, rep) {
     }
   }
 
-  /** @type {Step[]} */ const steps = [];
+  /** @type {Step[]} */ let steps = [];
   /** @type {ConflictEntry[]} */ const open = [];
+  /** A write to `t` was refused in this load and `t` is unchanged since: none is planned again (thymer-todo-cn8). @param {RemoteTask} t */
+  const refusedBefore = (t) => cache.forbidden.get(t.id) === t.updated;
 
   /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
    * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
@@ -1268,7 +1277,7 @@ async function run(pair, deps, opts, rep) {
     const { toLocal, toRemote, nb } = m;
     // The local parent line is not linked yet: its parent is unknown, so the base keeps the old one (bj6.277).
     if (unlinked && p.base) put(nb, "parent", p.base.parent);
-    /** @type {ConflictEntry[]} */ const history = [];
+    /** @type {ConflictEntry[]} */ let history = [];
     /** @type {ConflictEntry[]} */ const fresh = [];
     /** @type {typeof conflictRows} */ const drop = [];
     const rows = rowsOf.get(l.guid) ?? new Map();
@@ -1294,6 +1303,21 @@ async function run(pair, deps, opts, rep) {
         open.push(entry);
       }
     }
+    /** The fields a project shared read-only refuses keep their base: they are not synced (thymer-todo-sj8). */
+    const withhold = () => {
+      const fs = /** @type {Array<keyof Task>} */ (Object.keys(toRemote));
+      for (const f of fs) put(nb, f, p.base?.[f]);
+      return fs;
+    };
+    // No Vikunja write is planned, but Thymer's side still syncs.
+    const refused = (has(toRemote) || p.needMarker) && refusedBefore(r);
+    if (refused) {
+      const fs = withhold();
+      for (const f of fs) delete toRemote[f];
+      history = history.filter((e) => !fs.includes(e.field)); // their losers stay unwritten
+      counts.skipped++;
+    }
+    const needMarker = p.needMarker && !refused;
     const toLocalParent = "parent" in toLocal;
     const needMeta = !l.meta || l.meta.vikunjaId !== r.id || !p.base || !same(nb, p.base);
     const writes = /** @type {PlannedWrite[]} */ ([]);
@@ -1301,7 +1325,7 @@ async function run(pair, deps, opts, rep) {
     const title = l.task.title;
     if (has(toRemote)) writes.push({ op: "update", side: "vikunja", ref: r.id, changed: toRemote, expect, title });
     if (has(toLocal)) writes.push({ op: "update", side: "thymer", ref: l.guid, changed: toLocal, expect, title });
-    if (!writes.length && (p.needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: p.needMarker ? "vikunja" : "thymer", ref: l.guid, title });
+    if (!writes.length && (needMarker || needMeta || p.unparkL || p.unparkR)) writes.push({ op: "link", side: needMarker ? "vikunja" : "thymer", ref: l.guid, title });
     for (const e of [...history, ...fresh]) writes.push({ op: "resolve", side: "thymer", ref: `${l.guid}:${e.field}`, title });
     for (const row of drop) writes.push({ op: "resolve", side: "thymer", ref: row.id, title });
     if (!writes.length) continue;
@@ -1314,11 +1338,11 @@ async function run(pair, deps, opts, rep) {
         /** @type {string[]} */ const hist = [];
         for (const e of history) hist.push(await store.log(pair, "history", { ...e, at: deps.now() }));
         const unlog = async () => { if (hist.length) await store.dropLog(pair, "history", hist); };
-        if (has(toRemote) || p.needMarker) {
+        if (has(toRemote) || needMarker) {
           let res;
           let readOnly = false;
           try {
-            res = await remote.update(r.id, toRemote, r.task, p.needMarker ? l.guid : undefined, pair.projectId, force);
+            res = await remote.update(r.id, toRemote, r.task, needMarker ? l.guid : undefined, pair.projectId, force);
           } catch (e) {
             if (isTyped(e) && e.class === "missing") {
               counts.skipped++; // gone during the update: the next run's join and breaker handle it
@@ -1331,12 +1355,11 @@ async function run(pair, deps, opts, rep) {
           }
           if (readOnly) {
             // A project shared read-only refused the write (thymer-todo-sj8): Thymer's side, the unparks and the meta are
-            // still written, so the line stays linked. The refused fields keep their base: they are not synced, and
-            // their losers stay unwritten.
-            const lost = hist.filter((_, i) => Object.hasOwn(toRemote, history[i]?.field ?? ""));
+            // still written, so the line stays linked. The refused fields' losers stay unwritten.
+            const fs = withhold();
+            const lost = hist.filter((_, i) => fs.some((f) => f === history[i]?.field));
             if (lost.length) await store.dropLog(pair, "history", lost);
-            for (const f of Object.keys(toRemote)) put(nb, f, p.base?.[/** @type {keyof Task} */ (f)]);
-            skipForbidden(pair, deps, rep);
+            skipForbidden(pair, deps, rep, r);
           }
           if (res === "stale") {
             counts.stale++;
@@ -1621,8 +1644,9 @@ async function run(pair, deps, opts, rep) {
    * @param {Omit<TombstoneEntry, "at" | "mode" | "reason">} lost @param {(k: ReservedKind) => Promise<"done" | "stale">} park "stale": the same, nothing parked (bj6.280, bj6.281)
    * @param {() => Promise<"done" | "stale" | void>} remove "stale": the task moved to another project, or the line out of the collection, meanwhile (bj6.239, bj6.241)
    * @param {() => Promise<"in-scope" | "elsewhere" | "gone">} [look] where the lost line is now
+   * @param {RemoteTask} [task] the Vikunja task that is parked or deleted
    */
-  const lose = (kind, write, lost, park, remove, look) => {
+  const lose = (kind, write, lost, park, remove, look, task) => {
     const del = kind === "gone" && pair.deleteMode === "delete";
     const stale = () => {
       counts.stale++;
@@ -1631,6 +1655,7 @@ async function run(pair, deps, opts, rep) {
     steps.push({
       stage: 70,
       writes: [{ ...write, op: del ? "delete" : "park" }],
+      task,
       async run() {
         // Looked at again under the lease: another device may have been writing while this run read (thymer-todo-s41).
         const now = await look?.();
@@ -1673,7 +1698,7 @@ async function run(pair, deps, opts, rep) {
   }
   for (const { r, guid, kind } of j.lostLocal) {
     const lost = { guid, vikunjaId: r.id, side: /** @type {const} */ ("thymer"), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
-    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid));
+    lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid), r);
   }
   for (const { l, kind } of parkLocal) {
     steps.push({
@@ -1693,6 +1718,7 @@ async function run(pair, deps, opts, rep) {
     steps.push({
       stage: 70,
       writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
+      task: r,
       async run() {
         if ((await remote.park(r.id, kind, pair.projectId)) === "stale") {
           counts.stale++;
@@ -1707,6 +1733,11 @@ async function run(pair, deps, opts, rep) {
   // Attachments, after every task write (design: Attachments).
   steps.push(...(await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid })));
 
+  steps = steps.filter((s) => {
+    const skip = s.task !== undefined && refusedBefore(s.task);
+    if (skip) counts.skipped++;
+    return !skip;
+  });
   steps.sort((a, b) => a.stage - b.stage || (a.depth ?? 0) - (b.depth ?? 0));
   const plan = steps.flatMap((s) => s.writes);
 
@@ -1887,7 +1918,7 @@ async function execute(pair, deps, opts, rep, steps, setup, finish) {
           await s.run(renew);
         } catch (e) {
           if (!(isTyped(e) && e.class === "forbidden")) throw e;
-          skipForbidden(pair, deps, rep); // this write only: the run and the other pairs go on
+          skipForbidden(pair, deps, rep, s.task); // this write only: the run and the other pairs go on
         }
       }
       // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no
