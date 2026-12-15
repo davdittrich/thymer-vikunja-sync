@@ -114,6 +114,170 @@ function faultyVikunja() {
   return v;
 }
 
+/**
+ * @typedef {400 | 403 | 404 | "network" | "down" | "lease" | "cancel" | "stale" | "tstale" | "tthrow"} Exit
+ * The ways a step can end early (design: Early exits). 400 and 403 answer the k-th write request; 404: another user
+ * deleted its task just before it, so the server answers as it would; "network" throws there as fetch does; "down"
+ * answers it and every request after with 500, so the retries fail too; "lease" and "cancel" let it land, then another
+ * instance takes the lease or the plugin unloads. The rest fire once: "stale" edits the task in Vikunja before the step
+ * reads it, "tstale" the line in Thymer before its write, and "tthrow" fails that write.
+ */
+/** Every exit; `ONCE` fire at most once per step. */
+const EXITS = /** @type {Exit[]} */ ([400, 403, 404, "network", "down", "lease", "cancel", "stale", "tstale", "tthrow"]);
+const ONCE = new Set(["stale", "tstale", "tthrow"]);
+
+/**
+ * The real adapter over the in-memory Vikunja and the fake store of `w`, with one early exit armed (`Exit`). `user` is a
+ * second remote: the user's Vikunja edits. `edit` is the user's edit a stale exit makes, on the step's own task or line.
+ * @param {World} w
+ */
+function exitWorld(w) {
+  /** @type {{ k: number, exit: Exit, down?: boolean } | null} */ let plan = null;
+  let n = 0;
+  const v = {
+    hit: false,
+    /** A 404 exit deleted a task. */ gone: false,
+    cancelled: false,
+    /** @type {{ vikunja: () => void, thymer: () => void }} */ edit: { vikunja: () => {}, thymer: () => {} },
+    server: fakeServer({ onRequest: (e) => {
+      if (!plan) return undefined;
+      if (plan.down) return json({ message: "down" }, 500);
+      if (plan.exit === "stale") {
+        if (!v.hit && e.method === "GET" && /^\/tasks\/\d+$/.test(e.path)) {
+          v.hit = true;
+          v.edit.vikunja();
+        }
+        return undefined;
+      }
+      if (ONCE.has(String(plan.exit)) || e.method === "GET" || ++n !== plan.k) return undefined;
+      v.hit = true;
+      const x = plan.exit;
+      const gone = /^\/tasks\/(\d+)/.exec(e.path);
+      if (x === 404 && gone) {
+        v.gone = true;
+        v.server.remove(Number(gone[1]));
+      }
+      if (x === 404) return undefined;
+      if (typeof x === "number") return json({ message: "rejected" }, x);
+      if (x === "network") throw new TypeError("fetch failed");
+      if (x === "down") {
+        plan.down = true;
+        return json({ message: "down" }, 500);
+      }
+      if (x === "lease") {
+        w.store.pokeLease(w.pair, { instance: "B", until: w.box.t + 600_000 });
+        w.box.t += 31_000; // the renewal after the answer is due
+      }
+      if (x === "cancel") v.cancelled = true;
+      return undefined;
+    } }),
+    /** @param {number} k @param {Exit} exit */ arm(k, exit) {
+      plan = { k, exit };
+      n = 0;
+      v.hit = false;
+      v.gone = false;
+      if (exit === "tthrow") w.store.fault({ op: "update", error: "store" });
+    },
+    disarm() {
+      plan = null;
+      v.cancelled = false;
+      w.store.fault(null);
+      w.store.pokeLease(w.pair, null);
+    },
+    remote: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)),
+    user: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)),
+    /** @type {Deps} */ deps: w.deps,
+    go: () => sync(w.pair, v.deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false }),
+  };
+  const update = w.store.update.bind(w.store);
+  w.store.update = async (guid, changed, expect, parentGuid, pair) => {
+    if (plan?.exit === "tstale" && !v.hit) {
+      v.hit = true;
+      v.edit.thymer();
+    }
+    if (plan?.exit === "tthrow") v.hit = true;
+    return update(guid, changed, expect, parentGuid, pair);
+  };
+  const make = () => createRemote({ baseUrl: "http://localhost:3456", token: "tk", origin: "https://app.example", fetch: v.server.fetch, sleep: async () => {}, random: () => 1 });
+  v.remote = make();
+  v.user = make();
+  v.deps = { ...w.deps, remote: v.remote, cancelled: () => v.cancelled };
+  return v;
+}
+
+/**
+ * A loss and its restore: `side` deletes the task (Thymer its line, Vikunja its task) under `mode`; `half`: the park
+ * ended after its label landed (400 at its description write). The user ticks the tombstone, the restore ends early at
+ * `exit` (write request `k`), `reedit` changes the title between runs, then a new load runs without faults. After each
+ * run, a tombstone is gone only when a live line holds the task again and no task is left parked; at the end there is
+ * one line and one task, linked both ways, with the user's last title and no tombstone.
+ * @param {{ fired: boolean }} out @param {{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }} loss
+ * @param {Exit} exit @param {number} k @param {"none" | "thymer" | "vikunja"} reedit
+ */
+async function restoreStep(out, { side, mode, half }, exit, k, reedit) {
+  const at = `restore of a ${side} deletion in ${mode} mode${half ? " after a half park" : ""}, ${exit} at write ${k}, re-edit ${reedit}`;
+  const w = await world({ pair: { deleteMode: mode } });
+  const v = exitWorld(w);
+  const a = w.store.seed(w.target, task({ title: "T", labels: ["a"] }));
+  await v.go();
+  const id = /** @type {number} */ (w.store.line(a)?.meta?.vikunjaId);
+  if (side === "thymer") w.store.deleteLine(a);
+  else v.server.remove(id);
+  if (half) v.arm(3, 400); // the park's label landed, its description write is refused: the marker stays
+  await v.go();
+  v.disarm();
+  const want = { title: "T", due: /** @type {string | null} */ (null) };
+  const tasks = async () => (await v.user.list(1)).tasks;
+  const live = () => w.store.tasks(w.pair).filter((l) => !l.reserved.length);
+  const tombs = () => w.store.entries(w.pair, "tombstone");
+  assert.ok(tombs().length, `${at}: the loss is logged`);
+  w.store.tick(w.pair, "tombstone", true, (e) => e.guid === a);
+  v.edit.vikunja = () => {
+    if (!v.server.raw(id)) return;
+    v.server.edit(id, { due_date: "2026-04-04T12:00:00Z" });
+    want.due = "2026-04-04";
+  };
+  v.edit.thymer = () => {
+    const [l] = live();
+    if (!l) return;
+    w.store.edit(l.guid, { due: "2026-05-05" });
+    want.due = "2026-05-05";
+  };
+  /** A tombstone goes only when a live line holds the task again and no task is left parked. @param {string} run */
+  const check = async (run) => {
+    if (tombs().length) return;
+    const parked = (await tasks()).filter((t) => t.reserved.length);
+    assert.ok(live().length === 1 && !parked.length, `${at}, ${run}: the tombstone is gone, the task is not restored`);
+  };
+  v.arm(k, exit);
+  await v.go();
+  out.fired = v.hit;
+  const gone = v.gone; // another user deleted the task: a loss of its own
+  v.disarm();
+  await check("run 1");
+  const [l] = live();
+  const t = (await tasks())[0];
+  if (reedit === "thymer" && l) {
+    w.store.edit(l.guid, { title: "L2" });
+    want.title = "L2";
+  } else if (reedit === "vikunja" && t) {
+    await v.user.update(t.id, { title: "V2" }, t.task, undefined, 1);
+    want.title = "V2";
+  }
+  v.deps.cache = newCache(); // a new load: what this one skipped is tried again
+  w.box.t += ORPHAN_GRACE_MS; // and it waits for a line it never linked
+  await v.go();
+  await check("run 2");
+  await v.go();
+  await check("run 3");
+  if (gone && tombs().length) return; // the deletion is a loss of its own, logged
+  const ls = live();
+  const ts = await tasks();
+  deep([ls.length, ts.length, ts.filter((x) => x.reserved.length).length, tombs().length], [1, 1, 0, 0], `${at}: one line, one task, no tombstone`);
+  const [line, tk] = /** @type {[(typeof ls)[0], (typeof ts)[0]]} */ ([ls[0], ts[0]]);
+  deep([line.meta?.vikunjaId, tk.markerGuid, line.task.title, tk.task.title, line.task.due, tk.task.due], [tk.id, line.guid, want.title, want.title, want.due, want.due], `${at}: linked`);
+}
+
 /** @param {World} w @param {string} guid */
 const lt = (w, guid) => /** @type {Task} */ (w.store.line(guid)?.task);
 /** @param {World} w @param {number} id */
@@ -2648,6 +2812,32 @@ describe("engine", () => {
         deep([ts[0]?.task.labels, ts[0]?.task.parent, ts[0]?.markerGuid, lt(w, a).labels], [["a"], pid, a, ["a"]], `${status}, write ${k}`);
       }
     }
+  });
+
+  it("Early exits: every exit of a step, with every re-edit between runs, keeps its records (property, design: Early exits)", async () => {
+    /** @type {string[]} */ const broken = [];
+    /** Runs one case and says whether its exit fired; a broken invariant is listed, and the other cases still run.
+     * @param {(out: { fired: boolean }) => Promise<void>} one */
+    const tryCase = async (one) => {
+      const out = { fired: false };
+      await one(out).catch((/** @type {Error} */ e) => broken.push(e.message.split("\n")[0] ?? ""));
+      return out.fired;
+    };
+    /** Every exit at every write request of a step, each with every re-edit between runs.
+     * @param {(out: { fired: boolean }, exit: Exit, k: number, reedit: "none" | "thymer" | "vikunja") => Promise<void>} step */
+    const every = async (step) => {
+      for (const exit of EXITS) {
+        for (let k = 1; ; k++) {
+          let fired = false;
+          for (const reedit of /** @type {const} */ (["none", "thymer", "vikunja"])) fired = (await tryCase((out) => step(out, exit, k, reedit))) || fired;
+          if (!fired || ONCE.has(String(exit))) break;
+        }
+      }
+    };
+    /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
+    const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }];
+    for (const loss of losses) await every((out, exit, k, reedit) => restoreStep(out, loss, exit, k, reedit));
+    deep(broken, []);
   });
 
   it("thymer-todo-ve6: a refused unpark or attachment write is not tried again until its task changes", async () => {

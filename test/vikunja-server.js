@@ -198,6 +198,7 @@ export function fakeServer(o = {}) {
       bump(t);
     },
     /** @param {number} id */ raw: (id) => tasks.get(id),
+    /** Another user deletes the task. @param {number} id */ remove: (id) => void tasks.delete(id),
     /** @param {number} id @param {number} projectId */ move(id, projectId) {
       const t = tasks.get(id);
       t.project_id = projectId;

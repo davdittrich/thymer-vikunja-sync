@@ -1307,7 +1307,7 @@ var plugins = (() => {
           }
           if (cur && cur.projectId !== pair.projectId) cur = null;
         }
-        if (cur && cur.markerGuid !== null) {
+        if (cur && cur.markerGuid !== null && !cur.reserved.length) {
           op = "resolve";
           body = drop;
         } else if (cur) {

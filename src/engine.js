@@ -1578,7 +1578,8 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
         }
         if (cur && cur.projectId !== pair.projectId) cur = null; // moved out of scope: restore a fresh task here (bj6.49)
       }
-      if (cur && cur.markerGuid !== null) {
+      // A parked task is linked to nothing: a park that ended after its label still names the lost line (thymer-todo-wur6).
+      if (cur && cur.markerGuid !== null && !cur.reserved.length) {
         op = "resolve";
         body = drop; // the survivor gained a new link: only mark the tombstone resolved
       } else if (cur) {

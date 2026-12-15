@@ -631,8 +631,11 @@ The same look is taken again under the lease, before anything is parked or
 deleted.
 
 Restoring first checks whether the survivor has meanwhile gained a new link.
-If so, the tombstone is only marked as resolved. Otherwise a flag-mode restore
-recreates the deleted side and un-parks the survivor. A Thymer line goes back
+If so, the tombstone is only marked as resolved. A parked survivor has no
+link, even when a park that ended after its label left the marker of the lost
+line in place (thymer-todo-wur6). Otherwise a flag-mode restore
+recreates the deleted side and un-parks the survivor. A tombstone goes when
+its task is restored or a live line links it again, and at no other time. A Thymer line goes back
 to the record it was deleted from, or to a record of its own if that record
 is gone. A delete-mode restore recreates every missing side.
 
