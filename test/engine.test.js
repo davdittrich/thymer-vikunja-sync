@@ -9,6 +9,7 @@ import { audit, BREAKER, configProblem, newCache, normalize, ORPHAN_GRACE_MS, sy
 import * as engine from "../src/engine.js";
 import { createRemote } from "../src/vikunja.js";
 import { fakeRemote, fakeStore, task } from "./fakes.js";
+import { fakeServer } from "./vikunja-server.js";
 import { remoteContract, storeContract } from "./contract.js";
 
 /**
@@ -73,35 +74,15 @@ function link(w, over = {}, o = {}) {
   return { guid, id };
 }
 
-/** The real Vikunja adapter over a minimal Vikunja that keeps tasks in memory; `writes` counts its task writes. */
+/** The real Vikunja adapter over the in-memory Vikunja; `writes` counts its task writes. */
 function miniVikunja() {
-  /** @type {Map<number, any>} */ const tasks = new Map();
-  const v = { tasks, writes: 0, remote: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)) };
-  const json = (/** @type {unknown} */ b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "x-pagination-total-pages": "1" } });
-  /** @type {typeof fetch} */
-  const fetchImpl = async (input, init = {}) => {
-    const u = new URL(String(input));
-    const path = u.pathname.replace(/^.*\/api\/v1/, "");
-    const method = init.method ?? "GET";
-    const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-    const one = /^\/tasks\/(\d+)$/.exec(path);
-    if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [...tasks.values()] : []);
-    if (method === "PUT" && path === "/projects/1/tasks") {
-      v.writes++;
-      const t = { ...body, id: tasks.size + 1, project_id: 1, labels: null, assignees: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
-      tasks.set(t.id, t);
-      return json(t, 201);
-    }
-    if (one && tasks.has(Number(one[1]))) {
-      if (method === "GET") return json(tasks.get(Number(one[1])));
-      if (method === "POST") {
-        v.writes++;
-        tasks.set(Number(one[1]), body);
-        return json(body);
-      }
-    }
-    return json({ message: "not found" }, 404);
+  const server = fakeServer();
+  const v = {
+    server,
+    writes: () => server.calls("PUT", /^\/projects\/1\/tasks$/).length + server.calls("POST", /^\/tasks\/\d+$/).length,
+    remote: /** @type {ReturnType<typeof createRemote>} */ (/** @type {unknown} */ (null)),
   };
+  const fetchImpl = server.fetch;
   v.remote = createRemote({ baseUrl: "http://localhost:3456", token: "test-token", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
   return v;
 }
@@ -2166,40 +2147,16 @@ describe("engine", () => {
     const w = await world();
     const x = link(w, { title: "X" });
     const lineGuid = x.guid;
-    // The real adapter over a minimal Vikunja: one task whose marker is in its description; label bulk writes can be made to fail once.
-    /** @type {Array<{ id: number, title: string }>} */ const labels = [];
-    /** @type {any} */
-    const raw = { id: 7, project_id: 1, title: "X", description: `<p>[thymer:${lineGuid}]</p>`, done: false, due_date: "0001-01-01T00:00:00Z", start_date: "0001-01-01T00:00:00Z", labels: null, related_tasks: {}, updated: "2026-01-01T00:00:00Z" };
+    // The real adapter: one task whose marker is in its description; a label bulk write fails once.
     let failBulk = true;
-    const json = (/** @type {unknown} */ b, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "x-pagination-total-pages": "1" } });
-    /** @type {typeof fetch} */
-    const fetchImpl = async (input, init = {}) => {
-      const u = new URL(String(input));
-      const path = u.pathname.replace(/^.*\/api\/v1/, "");
-      const method = init.method ?? "GET";
-      const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-      if (method === "GET" && path === "/tasks") return json(u.searchParams.get("page") === "1" ? [raw] : []);
-      if (method === "GET" && path === "/labels") return json(labels);
-      if (method === "PUT" && path === "/labels") {
-        const l = { id: labels.length + 1, title: body.title };
-        labels.push(l);
-        return json(l, 201);
-      }
-      if (method === "GET" && path === "/tasks/7") return json(raw);
-      if (method === "POST" && path === "/tasks/7") {
-        raw.description = body.description;
-        return json(raw);
-      }
-      if (method === "POST" && path === "/tasks/7/labels/bulk") {
-        if (failBulk) {
-          failBulk = false;
-          throw new TypeError("fetch failed");
-        }
-        raw.labels = body.labels.map((/** @type {{ id: number }} */ x) => labels.find((l) => l.id === x.id)).filter(Boolean);
-        return json({ labels: raw.labels });
-      }
-      return json({ message: "not found" }, 404);
-    };
+    const server = fakeServer({ onRequest: (e) => {
+      if (!failBulk || !e.path.endsWith("/labels/bulk")) return undefined;
+      failBulk = false;
+      throw new TypeError("fetch failed");
+    } });
+    server.seed(1, { title: "X", description: `<p>[thymer:${lineGuid}]</p>` });
+    w.box.t += ORPHAN_GRACE_MS; // the server stamps the task at the engine's start time: old enough to be judged
+    const fetchImpl = server.fetch;
     const remote = createRemote({ baseUrl: "http://localhost:3456", token: "tok", origin: "https://app.example", fetch: fetchImpl, sleep: async () => {}, random: () => 1 });
     const deps = { ...w.deps, remote };
     const go = () => sync(w.pair, deps, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
@@ -2234,11 +2191,11 @@ describe("engine", () => {
     eq(r.halted, undefined);
     eq(r.counts.created, 2);
     w.store.resetCounters();
-    v.writes = 0;
+    v.server.log.length = 0;
     r = await go();
     eq(r.halted, undefined);
     eq(w.store.writes, 0, `store writes in run 2: ${w.store.calls.join(",")}`);
-    eq(v.writes, 0);
+    eq(v.writes(), 0);
     eq(lt(w, a).description, "a\nb");
     eq(lt(w, x).description, "x\n\ny");
   });
@@ -2350,10 +2307,10 @@ describe("engine", () => {
     const go = () => sync(w.pair, { ...w.deps, remote: v.remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
     eq((await go()).counts.created, 1);
     w.store.resetCounters();
-    v.writes = 0;
+    v.server.log.length = 0;
     eq((await go()).halted, undefined);
     eq(w.store.writes, 0, `store writes in run 2: ${w.store.calls.join(",")}`);
-    eq(v.writes, 0);
+    eq(v.writes(), 0);
   });
 
   it("bj6.191: text Thymer cannot store (tab, form feed, vertical tab, control characters, no-break space) is never written back to Vikunja", async () => {
@@ -2366,14 +2323,14 @@ describe("engine", () => {
     w.store.create = (pair, t, meta, pg, rec) => create(pair, stored(t), meta, pg, rec);
     w.store.update = (guid, changed, expect, pg, pair) => update(guid, stored(changed), expect, pg, pair);
     const v = miniVikunja();
-    v.tasks.set(1, { id: 1, project_id: 1, title: "T\x01i\xa0t\x7f u", description: "<p>a&#9;b&#12;c&#11;d&nbsp;e&#1;f&#127;g  h&#8203;&#159;&#8201;i&#12288;j&#8232;k&#128512;</p><pre>\tindent</pre>", done: false, due_date: "0001-01-01T00:00:00Z", start_date: "0001-01-01T00:00:00Z", labels: [{ id: 1, title: "x​y" }], related_tasks: {}, updated: "2026-01-01T00:00:00Z" });
+    v.server.edit(v.server.seed(1), { title: "T\x01i\xa0t\x7f u", description: "<p>a&#9;b&#12;c&#11;d&nbsp;e&#1;f&#127;g  h&#8203;&#159;&#8201;i&#12288;j&#8232;k&#128512;</p><pre>\tindent</pre>", done: false, due_date: "0001-01-01T00:00:00Z", start_date: "0001-01-01T00:00:00Z", labels: [{ id: 1, title: "x​y" }], related_tasks: {} });
     const go = () => sync(w.pair, { ...w.deps, remote: v.remote }, { mode: "apply", kind: "full", allowInitialMatch: false, confirmBreaker: false });
     eq((await go()).counts.created, 1);
     for (const n of [2, 3]) {
       w.store.resetCounters();
-      v.writes = 0;
+      v.server.log.length = 0;
       eq((await go()).halted, undefined);
-      eq(v.writes, 0, `Vikunja writes in run ${n}`);
+      eq(v.writes(), 0, `Vikunja writes in run ${n}`);
       eq(w.store.writes, 0, `store writes in run ${n}: ${w.store.calls.join(",")}`);
     }
     const [line] = w.store.tasks(w.pair);
