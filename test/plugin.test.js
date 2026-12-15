@@ -1230,6 +1230,28 @@ describe("migrate at load holds the pair lease (thymer-todo-64s)", () => {
     assert.deepEqual([ran, toasts.length], [1, 2], "ran once, then no more tries");
   });
 
+  test("thymer-todo-yur4: a fired retry leaves no cleanup entry; an unload drops the pending one", async (/** @type {any} */ t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pr = { ...pair("a"), collectionGuid: "C1" };
+    const st = fakeStore();
+    await st.ensureRecords(pr, { activate: true });
+    st.pokeLease(pr, { instance: "B", until: Date.now() + 200_000 });
+    st.migrate = async (/** @type {Pair} */ _p, hold = async () => {}) => hold();
+    const p = make([pr]);
+    p.store = st;
+    const before = p.cleanup.length;
+    await p.migrate();
+    for (let n = 0; n < 2; n++) {
+      t.mock.timers.tick(120_000);
+      for (let i = 0; i < 10; i++) await flush();
+    }
+    assert.deepEqual([toasts.length, p.cleanup.length - before], [3, 1], "three tries, one pending timer");
+    p.onUnload();
+    t.mock.timers.tick(120_000);
+    for (let i = 0; i < 10; i++) await flush();
+    assert.equal(toasts.length, 3);
+  });
+
   test("thymer-todo-f59: a move longer than the lease renews it, and stops when another device holds it", async (/** @type {any} */ t) => {
     let now = 1_000_000;
     t.mock.method(Date, "now", () => now);

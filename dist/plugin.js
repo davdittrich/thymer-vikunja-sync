@@ -4622,8 +4622,12 @@ ${planLines(plan)}`, "Confirm")) return;
         if (text !== BUSY && text !== LEASED) return this.show(text);
         if (this.unloaded) return;
         this.show(`The update of the pair's stored data has not run: ${text}. It is tried again in 2 minutes.`);
-        const retry = setTimeout(() => void this.migrate([p]), MIGRATE_RETRY_MS);
-        this.cleanup.push(() => clearTimeout(retry));
+        const stop = /* @__PURE__ */ __name(() => clearTimeout(retry), "stop");
+        const retry = setTimeout(() => {
+          this.cleanup = this.cleanup.filter((f) => f !== stop);
+          void this.migrate([p]);
+        }, MIGRATE_RETRY_MS);
+        this.cleanup.push(stop);
       })));
     }
     /** The engine's lease rules for plugin.js's own writes (bj6.266), under their own owner ID (bj6.269). */
