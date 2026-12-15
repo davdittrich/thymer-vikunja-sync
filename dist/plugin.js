@@ -1496,35 +1496,23 @@ var plugins = (() => {
       ), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
       lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid), r);
     }
-    for (const { l, kind } of parkLocal) {
+    const parkOnly = /* @__PURE__ */ __name((side, ref, title, why, park, task) => {
       steps.push({
         stage: 70,
-        writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title, why: kind }],
+        writes: [{ op: "park", side, ref, title, why }],
+        task,
         async run() {
-          if (await store.park(l.guid, kind, pair) === "stale") {
+          if (await park() === "stale") {
             counts.stale++;
             return;
           }
           counts.parked++;
-          if (kind === "duplicate") counts.repaired++;
+          if (why === "duplicate") counts.repaired++;
         }
       });
-    }
-    for (const { r, kind } of parkRemote) {
-      steps.push({
-        stage: 70,
-        writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
-        task: r,
-        async run() {
-          if (await remote.park(r.id, kind, pair.projectId) === "stale") {
-            counts.stale++;
-            return;
-          }
-          counts.parked++;
-          if (kind === "duplicate") counts.repaired++;
-        }
-      });
-    }
+    }, "parkOnly");
+    for (const { l, kind } of parkLocal) parkOnly("thymer", l.guid, l.task.title, kind, () => store.park(l.guid, kind, pair));
+    for (const { r, kind } of parkRemote) parkOnly("vikunja", r.id, r.task.title, kind, () => remote.park(r.id, kind, pair.projectId), r);
     steps.push(...await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid }));
     steps = steps.filter((s) => {
       const skip = s.task !== void 0 && refusedBefore(cache, s.task);

@@ -1776,35 +1776,26 @@ async function run(pair, deps, opts, rep) {
     const lost = { guid, vikunjaId: r.id, side: /** @type {const} */ ("thymer"), recordGuid: cache.knownRecords.get(guid) ?? null, survivor: r.task, base: null };
     lose(kind, { side: "vikunja", ref: r.id, title: r.task.title }, lost, (k) => remote.park(r.id, k, pair.projectId), () => remote.remove(r.id, pair.projectId, r.task), () => store.locate(pair, guid), r);
   }
-  for (const { l, kind } of parkLocal) {
+  /** A task that gets no partner is parked; nothing is lost, so it gets no tombstone.
+   * @param {PlannedWrite["side"]} side @param {PlannedWrite["ref"]} ref @param {string} title @param {ReservedKind} why
+   * @param {() => Promise<"done" | "stale">} park @param {RemoteTask} [task] the Vikunja task that is parked */
+  const parkOnly = (side, ref, title, why, park, task) => {
     steps.push({
       stage: 70,
-      writes: [{ op: "park", side: "thymer", ref: l.guid, title: l.task.title, why: kind }],
+      writes: [{ op: "park", side, ref, title, why }],
+      task,
       async run() {
-        if ((await store.park(l.guid, kind, pair)) === "stale") {
+        if ((await park()) === "stale") {
           counts.stale++;
           return;
         }
         counts.parked++;
-        if (kind === "duplicate") counts.repaired++;
+        if (why === "duplicate") counts.repaired++;
       },
     });
-  }
-  for (const { r, kind } of parkRemote) {
-    steps.push({
-      stage: 70,
-      writes: [{ op: "park", side: "vikunja", ref: r.id, title: r.task.title, why: kind }],
-      task: r,
-      async run() {
-        if ((await remote.park(r.id, kind, pair.projectId)) === "stale") {
-          counts.stale++;
-          return;
-        }
-        counts.parked++;
-        if (kind === "duplicate") counts.repaired++;
-      },
-    });
-  }
+  };
+  for (const { l, kind } of parkLocal) parkOnly("thymer", l.guid, l.task.title, kind, () => store.park(l.guid, kind, pair));
+  for (const { r, kind } of parkRemote) parkOnly("vikunja", r.id, r.task.title, kind, () => remote.park(r.id, kind, pair.projectId), r);
 
   // Attachments, after every task write (design: Attachments).
   steps.push(...(await attachmentSteps({ pair, deps, rep, j, newLocal, newRemote, guidToId, idToGuid })));

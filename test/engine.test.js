@@ -316,6 +316,28 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("thymer-todo-02fe: a stale park of a duplicate line counts stale, not parked", async () => {
+    const w = await world();
+    const id = w.remote.seed(1, task({ title: "Y" }));
+    const meta = { v: 1, vikunjaId: id, base: task({ title: "Y" }) };
+    w.store.seed(w.target, task({ title: "Y" }), { meta });
+    w.store.seed(w.target, task({ title: "Y" }), { meta });
+    w.store.park = async () => "stale";
+    const { counts } = await run(w);
+    deep([counts.stale, counts.parked, counts.repaired], [1, 0, 0]);
+  });
+
+  it("thymer-todo-02fe: a stale park of a duplicate task counts stale, not parked", async () => {
+    const w = await world();
+    const x = w.store.seed(w.target, task({ title: "X" }));
+    const a = w.remote.seed(1, task({ title: "X" }), { markerGuid: x });
+    w.remote.seed(1, task({ title: "X", description: "edited by hand" }), { markerGuid: x });
+    w.store.pokeMeta(x, { v: 1, vikunjaId: a, base: task({ title: "X" }) });
+    w.remote.park = async () => "stale";
+    const { counts } = await run(w);
+    deep([counts.stale, counts.parked, counts.repaired], [1, 0, 0]);
+  });
+
   it("G2: an incremental run skips lines that name one task with zero writes; the next full run repairs", async () => {
     const w = await world();
     const o = link(w, { title: "Orig" });
