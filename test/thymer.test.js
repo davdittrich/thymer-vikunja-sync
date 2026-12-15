@@ -120,6 +120,7 @@ function fakeSdk() {
       setTaskStatus: async (/** @type {string} */ s) => write("setTaskStatus", raw.guid, () => { raw.status = s; return true; }),
       setMetaProperty: async (/** @type {string} */ k, /** @type {any} */ v) => write("setMetaProperty", raw.guid, () => { if (v === null) delete raw.props[k]; else raw.props[k] = v; return true; }),
       delete: async () => write("delete", raw.guid, () => {
+        if (lines.get(raw.guid) !== raw) return false; // gone already: the deletion failed (types.d.ts)
         const hadChildren = kidsOf(raw.rec, raw.guid).length > 0;
         deletes.push({ guid: raw.guid, hadChildren });
         if (hadChildren) return false;
@@ -130,6 +131,9 @@ function fakeSdk() {
       move: async (/** @type {any} */ np, /** @type {any} */ after) => write("move", raw.guid, () => {
         const parent = np === null ? raw.parent : np.type ? np.guid : null;
         const from = raw.rec;
+        const to = np === null ? from : np.type ? lines.get(np.guid)?.rec : np.guid;
+        // a gone line or target, or an `after` that is no sibling there: the move failed
+        if (lines.get(raw.guid) !== raw || !recs.has(to) || (after && !kidsOf(/** @type {string} */ (to), parent).includes(after.guid))) return null;
         const below = flat(from, raw.guid).map((g) => /** @type {Raw} */ (lines.get(g)));
         kidsOf(raw.rec, raw.parent).splice(kidsOf(raw.rec, raw.parent).indexOf(raw.guid), 1);
         if (np) raw.rec = np.type ? /** @type {Raw} */ (lines.get(np.guid)).rec : np.guid; // a move under a line of another record changes the record
@@ -253,6 +257,11 @@ function fakeSdk() {
     /** The collections marked as plugin data. */ dataCollections: () => cols.filter((c) => c.conf.custom?.vikunjaSyncData === true),
     /** @param {string} rec */ colOf: (rec) => recs.get(rec)?.col,
     /** @param {string} guid */ hide(guid) { hidden.add(guid); },
+    /** Another device deletes the line. @param {string} guid */ vanish(guid) {
+      const l = /** @type {Raw} */ (lines.get(guid));
+      kidsOf(l.rec, l.parent).splice(kidsOf(l.rec, l.parent).indexOf(guid), 1);
+      lines.delete(guid);
+    },
     /** PluginRecord.moveToCollection (types.d.ts), done by the user. @param {string} rec @param {string} col */ moveRecord(rec, col) { /** @type {any} */ (recs.get(rec)).col = col; },
     /** @param {string} col @param {string} [name] */ addRecord(col, name = "rec") { const g = gid("r"); recs.set(g, { guid: g, name, col, kids: new Map() }); return g; },
     /** @param {string} rec @param {{ type?: string, segments?: any[], status?: string | null, parent?: string | null, props?: Record<string, any> }} [o] */
@@ -1025,6 +1034,15 @@ describe("Thymer adapter: remove", () => {
     w.t.inject("move", undefined);
     w.t.inject("delete", false);
     await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
+  });
+
+  it("thymer-todo-dz7: a line that vanishes during remove is not reported deleted, and no sibling goes with it", async () => {
+    const w = await world();
+    const g = w.t.addLine(w.target);
+    const sib = w.t.addLine(w.target);
+    w.t.inject("delete", (/** @type {string} */ id) => { if (id === g) w.t.vanish(g); });
+    await assert.rejects(w.store.remove(g), (/** @type {any} */ e) => isStore(e) && e.op === "remove");
+    assert.deepEqual(w.t.kids(w.target), [sib]);
   });
 });
 
