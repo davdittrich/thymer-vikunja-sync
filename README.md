@@ -183,7 +183,7 @@ Revoke the token when you stop using the plugin.
 
 If the project is shared with your Vikunja user read-only, Vikunja refuses the
 plugin's writes there. The plugin skips each refused task, and the run goes on.
-Once per load, the status bar warns that Vikunja refused a write and names the
+Once per load, a notice warns that Vikunja refused a write and names the
 project.
 
 * Changes made in Vikunja still reach Thymer, and the line still links to its

@@ -303,13 +303,14 @@ pair's links.
 
 ### Shape
 
-Five modules; sync decisions live in `engine.js`, run-timing decisions in
-`schedule.js`:
+Five roles in nine modules; sync decisions live in `engine.js`, run-timing
+decisions in `schedule.js`:
 
 ```text
  plugin.js     Thymer UI, timers, device storage
      │         schedule.js: when to run what (pure function)
-     │
+     │         settings.js: the settings screen
+     │         device.js: the stored token, redaction, UI timeouts
      ▼
  engine.js     sync and audit: every decision; no SDK, no fetch
      │                    │
@@ -317,6 +318,9 @@ Five modules; sync decisions live in `engine.js`, run-timing decisions in
  thymer.js            vikunja.js
  task store:          task remote:
  Thymer data access   Vikunja network access
+ thymer-line.js:   the task line, its keys and role claims
+ thymer-fields.js: record fields and views
+ thymer-migrate.js: the move of older layouts
 ```
 
 *   **`engine.js`** lists both sides, joins them, merges, plans, applies the
@@ -324,11 +328,17 @@ Five modules; sync decisions live in `engine.js`, run-timing decisions in
     task store and a task remote as arguments and exports the normalizer both
     adapters use. It reads the clock only through an injected `now`.
 *   **`thymer.js`** and **`vikunja.js`** translate between their side and the
-    neutral task. Each has an in-memory fake for the tests.
+    neutral task. Each has an in-memory fake for the tests. `thymer.js` owns
+    every cache of the store; `thymer-line.js`, `thymer-fields.js` and
+    `thymer-migrate.js` hold its line, field and migration code and keep no
+    cache.
 *   **`plugin.js`** owns the UI, the timers and device storage, and calls the
     engine. It decides nothing about sync. Its run decisions (which run kind,
     when to skip, what to save) come from **`schedule.js`**, a pure function
-    tested without the SDK.
+    tested without the SDK. **`settings.js`** draws the settings screen;
+    **`device.js`** holds what both need: the token stored on this device, the
+    one function that hides the token in a message, and the timeout of a UI
+    call.
 
 ### The neutral task
 
@@ -1047,7 +1057,8 @@ A refused configuration save shows "Thymer did not save the configuration."
     requests that fails after some landed names what they overwrote in
     `written`, and the engine keeps their history rows and a park's tombstone,
     thymer-todo-3e9m, thymer-todo-61xi), rate (429), missing (404), server (every other status, such as
-    400, 409, 422 or 5xx; a timeout; an answer of the wrong shape). A rejection
+    409 or 5xx, and 400 or 422 on a read; a timeout; an answer of the wrong
+    shape). A rejection
     of a token that is replaced by now stops nothing. One
     exception: a 403 on a per-task read (get, update, park, remove) means the
     task is not visible to this token, so it counts as moved. A 403 on
