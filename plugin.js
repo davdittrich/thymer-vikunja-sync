@@ -4,7 +4,8 @@
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".
 
-import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, PLUGIN_ID, audit, byAge, configProblem, isTyped, linksUnplaced, newCache, redact, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
+import { FORGETTING, FORGOTTEN, LEASE_RENEW_MS, PLUGIN_ID, audit, byAge, configProblem, isTyped, linksUnplaced, newCache, releaseLease, renewLease, same, sameAddress, serverMoved, sync, takeLease } from "./src/engine.js";
+import { ADDRESS_DIFFERS, AUTH_KEY, NO_TOKEN, clearAuth, describe, readAuth, redactText, withTimeout } from "./src/device.js";
 import { decide } from "./src/schedule.js";
 import { createTaskStore, isDataCollection, recordCollection, shown } from "./src/thymer.js";
 import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
@@ -22,21 +23,17 @@ import { createRemote, normalizeBaseUrl } from "./src/vikunja.js";
  * @typedef {import("./src/schedule.js").FinishedReport} FinishedReport
  * @typedef {import("./src/schedule.js").ScheduleEvent} ScheduleEvent
  * @typedef {FinishedReport & Partial<Pick<Report, "counts" | "plan" | "breaker" | "reason" | "cycles" | "warnings">> & { audit?: true }} RunReport
- * @typedef {{ baseUrl: string, token: string }} Auth
+ * @typedef {import("./src/device.js").Auth} Auth
  * @typedef {{ running: RunKind | null, pending: RunKind | null, authHalt: boolean, woke: number | null }} PairState
  */
 
-const AUTH_KEY = `${PLUGIN_ID}.auth`;
 const INSTANCE_KEY = `${PLUGIN_ID}.instance`;
 const PANEL_ID = "settings";
-const UI_TIMEOUT_MS = 15_000; // Q13: a UI call that never answers must not stall the plugin
 const ASK_MS = 120_000;
 const LOAD_DELAY_MS = 3_000; // diagnostics/plugin.js started its autorun 3 s after onLoad
 const MIGRATE_RETRY_MS = 120_000; // the engine's lease length: a lease left behind has run out by then
 const BUSY = "Another window runs this pair";
 const LEASED = "Another window or device runs this pair";
-const NO_TOKEN = "Set the server address and token in the settings first.";
-const ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
 const HALTS = /** @type {Record<string, string>} */ ({
   lease: "lease held by another device",
   breaker: "deletion breaker: run Sync now to confirm",
@@ -53,38 +50,6 @@ export const DEFAULTS = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pair
 
 /** @param {string} id */
 const lastFullKey = (id) => `${PLUGIN_ID}.lastFull.${id}`;
-/** @param {unknown} e @returns {string} */
-const describe = (e) => (e && typeof e === "object" && "message" in e ? String(e.message) : String(e));
-
-/**
- * @template T
- * @param {Promise<T> | T} p @param {string} what @returns {Promise<T>}
- */
-function withTimeout(p, what) {
-  return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`${what}: no answer in ${UI_TIMEOUT_MS / 1000} s`)), UI_TIMEOUT_MS);
-    Promise.resolve(p).then(
-      (v) => (clearTimeout(t), resolve(v)),
-      (e) => (clearTimeout(t), reject(e)),
-    );
-  });
-}
-
-/** @returns {Auth | null} The token and the address it is bound to; device storage only. */
-function readAuth() {
-  try {
-    const a = JSON.parse(localStorage.getItem(AUTH_KEY) ?? "null");
-    return a && typeof a.baseUrl === "string" && typeof a.token === "string" && a.token ? { baseUrl: a.baseUrl, token: a.token } : null;
-  } catch {
-    return null;
-  }
-}
-
-/** The one place a message loses the token before it reaches the status bar or a toaster. @param {string} text */
-function redactText(text) {
-  return redact(text, readAuth()?.token);
-}
-
 /** @returns {string} One random ID per device, made once. */
 function instanceId() {
   try {
@@ -547,7 +512,7 @@ export class Plugin extends AppPlugin {
     /** @type {Array<{ id: number, title: string }>} */ let projects = []; // drawn first with the number input; the names redraw when the server answers
     // An empty token field means "unchanged"; this button is the only way to delete the stored token.
     const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: () => void this.guard(async () => {
-      localStorage.removeItem(AUTH_KEY);
+      clearAuth();
       clear.hidden = true;
       if (differs) differs.hidden = true;
       token.placeholder = "API token";

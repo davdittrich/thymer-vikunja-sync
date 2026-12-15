@@ -280,6 +280,17 @@ describe("the Settings panel lists conflicts and deleted tasks (thymer-todo-ywe)
     assert.equal(lists, 0);
   });
 
+  test("thymer-todo-uyzi: a log that cannot be read says why, without the token", async () => {
+    const p = make([pair("a")]);
+    p.store = { readLog: async () => { throw new Error(`refused ${TOKEN}`); } };
+    p.data = { getAllCollections: async () => COLS };
+    const root = settingsRoot();
+    await p.renderSettings({ getElement: () => root, setTitle() {} });
+    const text = nodes(root).map((n) => n.textContent ?? "").join("\n");
+    assert.match(text, /refused/);
+    assert.ok(!text.includes(TOKEN));
+  });
+
   test("Keep Thymer picks the local side", async () => {
     const r = await render();
     r.button("Keep Thymer").onclick();

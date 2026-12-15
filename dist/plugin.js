@@ -1739,6 +1739,37 @@ var plugins = (() => {
   }
   __name(sameTask, "sameTask");
 
+  // src/device.js
+  var AUTH_KEY = `${PLUGIN_ID}.auth`;
+  var UI_TIMEOUT_MS = 15e3;
+  var NO_TOKEN = "Set the server address and token in the settings first.";
+  var ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
+  var describe = /* @__PURE__ */ __name((e) => e && typeof e === "object" && "message" in e ? String(e.message) : String(e), "describe");
+  function withTimeout(p, what) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${what}: no answer in ${UI_TIMEOUT_MS / 1e3} s`)), UI_TIMEOUT_MS);
+      Promise.resolve(p).then(
+        (v) => (clearTimeout(t), resolve(v)),
+        (e) => (clearTimeout(t), reject(e))
+      );
+    });
+  }
+  __name(withTimeout, "withTimeout");
+  function readAuth() {
+    try {
+      const a = JSON.parse(localStorage.getItem(AUTH_KEY) ?? "null");
+      return a && typeof a.baseUrl === "string" && typeof a.token === "string" && a.token ? { baseUrl: a.baseUrl, token: a.token } : null;
+    } catch {
+      return null;
+    }
+  }
+  __name(readAuth, "readAuth");
+  var clearAuth = /* @__PURE__ */ __name(() => localStorage.removeItem(AUTH_KEY), "clearAuth");
+  function redactText(text) {
+    return redact(text, readAuth()?.token);
+  }
+  __name(redactText, "redactText");
+
   // src/schedule.js
   var WAKE_GAP_MS = 6e4;
   function decide(state, event) {
@@ -3899,17 +3930,13 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   __name(createRemote, "createRemote");
 
   // plugin.js
-  var AUTH_KEY = `${PLUGIN_ID}.auth`;
   var INSTANCE_KEY = `${PLUGIN_ID}.instance`;
   var PANEL_ID = "settings";
-  var UI_TIMEOUT_MS = 15e3;
   var ASK_MS = 12e4;
   var LOAD_DELAY_MS = 3e3;
   var MIGRATE_RETRY_MS = 12e4;
   var BUSY = "Another window runs this pair";
   var LEASED = "Another window or device runs this pair";
-  var NO_TOKEN = "Set the server address and token in the settings first.";
-  var ADDRESS_DIFFERS = "The shared server address differs from the one your token is bound to. Enter the token again and save to confirm it on this device.";
   var HALTS = (
     /** @type {Record<string, string>} */
     {
@@ -3925,30 +3952,6 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   );
   var DEFAULTS = { baseUrl: "", intervalMinutes: 5, fullMinutes: 60, pairs: [] };
   var lastFullKey = /* @__PURE__ */ __name((id) => `${PLUGIN_ID}.lastFull.${id}`, "lastFullKey");
-  var describe = /* @__PURE__ */ __name((e) => e && typeof e === "object" && "message" in e ? String(e.message) : String(e), "describe");
-  function withTimeout(p, what) {
-    return new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`${what}: no answer in ${UI_TIMEOUT_MS / 1e3} s`)), UI_TIMEOUT_MS);
-      Promise.resolve(p).then(
-        (v) => (clearTimeout(t), resolve(v)),
-        (e) => (clearTimeout(t), reject(e))
-      );
-    });
-  }
-  __name(withTimeout, "withTimeout");
-  function readAuth() {
-    try {
-      const a = JSON.parse(localStorage.getItem(AUTH_KEY) ?? "null");
-      return a && typeof a.baseUrl === "string" && typeof a.token === "string" && a.token ? { baseUrl: a.baseUrl, token: a.token } : null;
-    } catch {
-      return null;
-    }
-  }
-  __name(readAuth, "readAuth");
-  function redactText(text) {
-    return redact(text, readAuth()?.token);
-  }
-  __name(redactText, "redactText");
   function instanceId() {
     try {
       let id = localStorage.getItem(INSTANCE_KEY);
@@ -4390,7 +4393,7 @@ ${planLines(plan)}`, "Confirm")) return;
       const differs = auth && !sameAddress(auth.baseUrl, this.cfg.baseUrl) ? h("p", { textContent: ADDRESS_DIFFERS }) : null;
       let projects = [];
       const clear = h("button", { textContent: "Clear token", hidden: !auth, onclick: /* @__PURE__ */ __name(() => void this.guard(async () => {
-        localStorage.removeItem(AUTH_KEY);
+        clearAuth();
         clear.hidden = true;
         if (differs) differs.hidden = true;
         token.placeholder = "API token";
