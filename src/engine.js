@@ -1337,7 +1337,7 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
         // a side changed since it was logged, or a choice line is missing (bj6.204): rewrite and clear the tick
         if (row) drop.push(row);
         fresh.push(entry);
-        open.push(entry);
+        if (rep.mode === "dry") open.push(entry); // a run that writes reports it once it is logged (thymer-todo-2ite)
       }
     }
     // No Vikunja write is planned, but Thymer's side still syncs.
@@ -1406,7 +1406,11 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
           // a conflict row whose picked value Vikunja refused stays until the value is written (thymer-todo-gco)
           const gone = drop.filter((row) => !(readOnly && row.entry.field in toRemote && !(row.entry.field in landed) && m.conflicts.includes(row.entry.field)));
           if (gone.length) await store.dropLog(pair, "conflict", gone.map((row) => row.id));
-          for (const e of fresh) await store.log(pair, "conflict", e);
+          for (const e of fresh) {
+            await store.log(pair, "conflict", e);
+            open.push(e);
+            counts.conflicts++;
+          }
         };
         // Thymer first: its stale check is the one that can end the step, so no Vikunja write lands before it.
         if (has(toLocal)) {

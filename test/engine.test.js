@@ -207,6 +207,11 @@ function exitWorld(w) {
 
 /** @param {unknown} a @param {unknown} b */
 const alike = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** Every conflict the run reports is in the log (thymer-todo-2ite). @param {import("../src/engine.js").Report} r @param {World} w @param {string} at */
+const reported = (r, w, at) => {
+  const open = w.store.entries(w.pair, "conflict").map((e) => e.entry);
+  for (const e of r.conflicts) assert.ok(open.some((x) => x.guid === e.guid && x.field === e.field), `${at}: the ${e.field} conflict it reports is not logged`);
+};
 /** The fields the early-exit property test edits. */
 const EDITED = /** @type {const} */ (["title", "labels", "parent", "due", "start", "description"]);
 
@@ -278,6 +283,7 @@ async function pairStep(out, prefer, exit, k, reedit) {
       const found = alike(s.thymer[f], value) || alike(s.vikunja[f], value) || rows.some((e) => e.field === f && (alike(e.local, value) || alike(e.remote, value)));
       assert.ok(found, `${at}, ${run}: ${side}'s ${f} ${JSON.stringify(value)} is overwritten with no record`);
     }
+    reported(r, w, `${at}, ${run}`);
     return s;
   };
   const s0 = await sides();
@@ -326,6 +332,57 @@ async function pairStep(out, prefer, exit, k, reedit) {
     const want = f === "description" ? "mine" : both ? latest[prefer]?.[f] : by.has("thymer") ? mine : by.has("vikunja") ? theirs : s.vikunja[f];
     deep([s.thymer[f], s.vikunja[f], open.includes(f)], [want, want, false], `${at}: ${f}`);
   }
+}
+
+/**
+ * A new line that matches a task parked as unmatched, with another description: the step writes the marker, unparks
+ * the task and links the line, and ends early at `exit` (write request `k`); `reedit` changes the description between
+ * runs, then a new load runs without faults. After each run every conflict it reports is logged and both descriptions
+ * the user wrote are somewhere; at the end the line links the task.
+ * @param {{ fired: boolean }} out @param {Pair["prefer"]} prefer @param {Exit} exit @param {number} k
+ * @param {"none" | "thymer" | "vikunja"} reedit
+ */
+async function unparkStep(out, prefer, exit, k, reedit) {
+  const at = `unpark under prefer ${prefer}, ${exit} at write ${k}, re-edit ${reedit}`;
+  const w = await world({ pair: { prefer } });
+  const v = exitWorld(w);
+  const id = v.server.seed(1, { title: "Same", due_date: "2026-03-01T12:00:00Z", description: "<p>theirs</p>", labels: ["thymer-unmatched"] });
+  const l = w.store.seed(w.target, task({ title: "Same", due: "2026-03-01", description: "mine" }));
+  /** @type {Array<{ side: string, value: string }>} The descriptions the user wrote. */
+  let kept = [{ side: "thymer", value: "mine" }, { side: "vikunja", value: "theirs" }];
+  v.edit.vikunja = () => v.server.edit(id, { start_date: "2026-04-04T12:00:00Z" });
+  v.edit.thymer = () => w.store.edit(l, { start: "2026-05-05" });
+  /** @param {import("../src/engine.js").Report} r @param {string} run */
+  const check = async (r, run) => {
+    const mine = lt(w, l).description;
+    const theirs = v.server.raw(id) ? (await v.user.get(id)).task.description : null;
+    const rows = [...w.store.entries(w.pair, "history"), ...w.store.entries(w.pair, "conflict")].map((e) => e.entry);
+    for (const { side, value } of kept) {
+      assert.ok([mine, theirs].includes(value) || rows.some((e) => e.field === "description" && [e.local, e.remote].includes(value)), `${at}, ${run}: ${side}'s description ${value} is overwritten with no record`);
+    }
+    reported(r, w, `${at}, ${run}`);
+  };
+  v.arm(k, exit);
+  const r1 = await v.go();
+  out.fired = v.hit;
+  const gone = v.gone;
+  v.disarm();
+  if (gone) kept = kept.filter((x) => x.side === "thymer"); // another user deleted the task
+  await check(r1, "run 1");
+  if (reedit === "thymer") {
+    w.store.edit(l, { description: "mine2" });
+    kept = [...kept.filter((x) => x.side !== "thymer"), { side: "thymer", value: "mine2" }];
+  } else if (reedit === "vikunja" && !gone) {
+    const t = await v.user.get(id);
+    await v.user.update(id, { description: "theirs2" }, t.task, undefined, 1);
+    kept = [...kept.filter((x) => x.side !== "vikunja"), { side: "vikunja", value: "theirs2" }];
+  }
+  v.deps.cache = newCache(); // a new load: what this one skipped is tried again
+  await check(await v.go(), "run 2");
+  await check(await v.go(), "run 3");
+  const vid = w.store.line(l)?.meta?.vikunjaId;
+  const t = (await v.user.list(1)).tasks.find((x) => x.id === vid);
+  deep([gone || vid === id, t?.reserved, t?.markerGuid], [true, [], l], `${at}: the line links the task`);
 }
 
 /**
@@ -2958,7 +3015,10 @@ describe("engine", () => {
         }
       }
     };
-    for (const prefer of /** @type {const} */ (["none", "thymer", "vikunja"])) await every((out, exit, k, reedit) => pairStep(out, prefer, exit, k, reedit));
+    for (const prefer of /** @type {const} */ (["none", "thymer", "vikunja"])) {
+      await every((out, exit, k, reedit) => pairStep(out, prefer, exit, k, reedit));
+      await every((out, exit, k, reedit) => unparkStep(out, prefer, exit, k, reedit));
+    }
     /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
     const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }];
     for (const loss of losses) await every((out, exit, k, reedit) => restoreStep(out, loss, exit, k, reedit));

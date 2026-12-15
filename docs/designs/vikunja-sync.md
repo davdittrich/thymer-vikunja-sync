@@ -638,8 +638,11 @@ hold at every exit:
     one side alone syncs with no conflict.
 3.  A tombstone goes when its task is restored or a live line links it again,
     and at no other time.
+4.  A run reports a conflict only once its row is in the log (thymer-todo-2ite);
+    a dry run reports the ones it would log. A conflict row and its pick go
+    when the two sides agree, or once the picked value landed on both.
 
-One owner keeps rules 1 and 2 for a pair step: `settle` in `mergeSteps`, which
+One owner keeps rules 1, 2 and 4 for a pair step: `settle` in `mergeSteps`, which
 every end of the step goes through. The Thymer write comes first: its stale
 check can end the step, and then no Vikunja write has landed yet.
 

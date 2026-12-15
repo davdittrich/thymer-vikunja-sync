@@ -1052,7 +1052,7 @@ var plugins = (() => {
         else {
           if (row) drop.push(row);
           fresh.push(entry);
-          open.push(entry);
+          if (rep.mode === "dry") open.push(entry);
         }
       }
       const invalidKey = JSON.stringify([toRemote2, p.needMarker, r.updated]);
@@ -1129,7 +1129,11 @@ var plugins = (() => {
             else if (p.mode !== "linked") counts.adopted++;
             const gone = drop.filter((row) => !(readOnly && row.entry.field in toRemote2 && !(row.entry.field in landed) && m.conflicts.includes(row.entry.field)));
             if (gone.length) await store.dropLog(pair, "conflict", gone.map((row) => row.id));
-            for (const e of fresh) await store.log(pair, "conflict", e);
+            for (const e of fresh) {
+              await store.log(pair, "conflict", e);
+              open.push(e);
+              counts.conflicts++;
+            }
           }, "settle");
           if (has(toLocal)) {
             const parentArg = toLocalParent ? toLocal.parent == null ? null : idToGuid.get(toLocal.parent) ?? null : void 0;
