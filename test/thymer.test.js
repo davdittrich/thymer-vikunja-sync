@@ -2453,6 +2453,17 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.equal(w.t.name(rec), "B");
   });
 
+  it("thymer-todo-23xo: the `collection` property Thymer sets on every note is not the user's: an emptied note is trashed", async () => {
+    const w = await world();
+    w.t.conf("C1").fields = [{ id: "collection", label: "Collection", type: "record", active: true, read_only: false }];
+    await w.store.list(w.pair);
+    const b = await w.store.create(w.pair, task({ title: "B" }), null, null);
+    const rec = w.t.raw(b).rec;
+    w.t.setValue(rec, "collection", "C1"); // as the real SDK reports every note
+    await w.store.remove(b, w.pair);
+    assert.equal(w.t.name(rec), undefined, "the empty note is in the trash");
+  });
+
   it("thymer-todo-9z8: a crash in the middle of rewriting an entry shows it once, and the next load leaves one line", async () => {
     for (const kind of /** @type {const} */ (["tombstone", "conflict"])) {
       const { w, a } = await old(false);

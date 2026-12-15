@@ -206,7 +206,7 @@ export function createTaskStore(sdk) {
     const lines = await rec.getLineItems(false);
     if (claimOf(lines) || !lines.every(isBlankLine) || (await rec.getBackReferenceRecords()).length) return false;
     const fields = new Set((await data.getAllCollections()).flatMap((c) => c.getConfiguration()?.fields ?? [])
-      .filter((f) => !f.read_only && f.id !== "title" && !FIELDS_ADDED.some((x) => x.id === f.id)).map((f) => f.id));
+      .filter((f) => !f.read_only && f.id !== "title" && f.id !== "collection" && !FIELDS_ADDED.some((x) => x.id === f.id)).map((f) => f.id)); // `collection`: Thymer sets it on every note (live probe 2026-12-15, thymer-todo-23xo)
     return !rec.getAllProperties().some((p) => fields.has(p.guid) && p.count() > 0);
   }
   /** What a task leaves behind goes to the trash when it holds nothing. @param {PluginRecord} rec @returns {Promise<boolean>} true: the record stays */
