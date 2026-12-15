@@ -592,12 +592,11 @@ describe("Vikunja adapter: list", () => {
 
   it("full listing follows the page count when the server caps pages below 50, and without the pagination header", async () => {
     const s = fakeServer({ pageSize: 20 });
-    const ids = seedMany(55, 1, s);
+    seedMany(55, 1, s);
     eq((await make(s).remote.list(1, {})).tasks.length, 55);
     const s2 = fakeServer({ noHeaders: true });
     seedMany(120, 1, s2);
     eq((await make(s2).remote.list(1, {})).tasks.length, 120);
-    eq(ids.length, 55);
   });
 
   it("one page: a short listing sets onePage, an empty project has no maxUpdated", async () => {

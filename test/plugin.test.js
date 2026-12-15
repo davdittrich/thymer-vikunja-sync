@@ -564,23 +564,19 @@ describe("a held pair lock is told to the user (bj6.115)", () => {
       return p.activate("a");
     },
   });
-  for (const [mode, setup] of /** @type {Array<[string, (p: any) => void]>} */ ([
-    ["Web Lock held elsewhere", () => useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } })],
-  ])) {
-    for (const name of ["Sync now", "Dry run", "Audit", "Activate"]) {
-      test(`${name}, ${mode}: one toast and the status`, async () => {
-        const p = make([pair("a")]);
-        setup(p);
-        try {
-          await /** @type {any} */ (commands(p))[name]();
-        } finally {
-          if (saved) Object.defineProperty(g, "navigator", saved);
-        }
-        assert.equal(toasts.length, 1);
-        assert.match(toasts[0].message, MSG);
-        assert.match(p.lastText, MSG);
-      });
-    }
+  for (const name of ["Sync now", "Dry run", "Audit", "Activate"]) {
+    test(`${name}, Web Lock held elsewhere: one toast and the status`, async () => {
+      const p = make([pair("a")]);
+      useNavigator({ locks: { request: async (/** @type {string} */ _n, /** @type {any} */ _o, /** @type {(l: unknown) => unknown} */ cb) => cb(null) } });
+      try {
+        await /** @type {any} */ (commands(p))[name]();
+      } finally {
+        if (saved) Object.defineProperty(g, "navigator", saved);
+      }
+      assert.equal(toasts.length, 1);
+      assert.match(toasts[0].message, MSG);
+      assert.match(p.lastText, MSG);
+    });
   }
 
   test("an automatic run is status only", async () => {

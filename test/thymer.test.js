@@ -2406,7 +2406,7 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
   });
 
   it("migrate that cannot move a line leaves it and no empty note", async () => {
-    const { w, a, claim } = await old(false);
+    const { w, a } = await old(false);
     const before = await count(w);
     w.t.inject("move", null);
     await assert.rejects(w.store.migrate(w.pair), (/** @type {any} */ e) => isStore(e) && e.op === "migrate");
@@ -2419,7 +2419,6 @@ describe("Thymer adapter: one note per task (thymer-todo-64s)", () => {
     assert.deepEqual((await bare.store.roles(bare.pair)).target, [bare.target]);
     const [data] = await bare.t.data.getAllCollections().then((all) => all.filter((c) => c.getGuid() !== "C1"));
     assert.equal((await data?.getAllRecords())?.length, 0);
-    assert.ok(claim);
   });
 });
 
