@@ -1342,20 +1342,25 @@ var plugins = (() => {
       if (op === "resolve" && !marked) stage = 80;
       steps.push({ stage, depth: stage === 30 ? restoreDepth(row) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
+    const kept = /* @__PURE__ */ new Set();
     const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
+      const stale = /* @__PURE__ */ __name(() => {
+        counts.stale++;
+        kept.add(lost.guid);
+      }, "stale");
       steps.push({
         stage: 70,
         writes: [{ ...write, op: del ? "delete" : "park" }],
         async run() {
           const now = await look?.();
           if (now === "in-scope") {
-            counts.stale++;
+            stale();
             retry = true;
             return;
           }
           if (kind === "moved" || now === "elsewhere") {
-            if (await park("moved") === "stale") counts.stale++;
+            if (await park("moved") === "stale") stale();
             else counts.parked++;
             return;
           }
@@ -1369,7 +1374,7 @@ var plugins = (() => {
           }
           if (res === "stale") {
             await store.dropLog(pair, "tombstone", [tomb]);
-            counts.stale++;
+            stale();
             return;
           }
           if (del) counts.deleted++;
@@ -1458,7 +1463,7 @@ var plugins = (() => {
     }
     for (const [g, id] of guidToId) cache.knownLinks.set(g, id);
     for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
-    for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
+    for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) if (!kept.has(g)) cache.knownLinks.delete(g);
     for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g);
     for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g);
     const linked = new Set(cache.knownLinks.values());

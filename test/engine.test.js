@@ -1296,12 +1296,7 @@ describe("engine", () => {
       eq(r.counts.deleted, 0, side);
       assert.ok(side === "thymer" ? w.store.line(a.guid) : w.remote.row(a.id), `${side}: the item is kept`);
       eq(w.store.entries(w.pair, "tombstone").length, 0, side);
-      if (side === "vikunja") {
-        // the judged link is forgotten: a line missing in delete mode now waits the grace time (thymer-todo-9xv)
-        eq((await run(w)).counts.deleted, 0, side);
-        w.box.t += ORPHAN_GRACE_MS;
-      }
-      eq((await run(w)).counts.deleted, 1, side);
+      eq((await run(w)).counts.deleted, 1, side); // at once: a stale removal keeps the link (thymer-todo-b09)
       deep(w.store.entries(w.pair, "tombstone").map((t) => t.entry.survivor.title), ["EDITED"], side);
     }
   });

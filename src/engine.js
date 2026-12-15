@@ -1589,6 +1589,8 @@ async function run(pair, deps, opts, rep) {
   }
 
   // Deletions, parks and moves; every removal writes its tombstone first.
+  /** Lines whose loss was stale: their links stay known, so the next run judges them at once (thymer-todo-b09). @type {Set<string>} */
+  const kept = new Set();
   /**
    * A task whose partner is lost: park a moved one; otherwise log its tombstone, then delete it or park it (bj6.173).
    * @param {"gone" | "moved"} kind @param {Omit<PlannedWrite, "op">} write the side that parks or deletes, with ref and title
@@ -1598,6 +1600,10 @@ async function run(pair, deps, opts, rep) {
    */
   const lose = (kind, write, lost, park, remove, look) => {
     const del = kind === "gone" && pair.deleteMode === "delete";
+    const stale = () => {
+      counts.stale++;
+      kept.add(lost.guid);
+    };
     steps.push({
       stage: 70,
       writes: [{ ...write, op: del ? "delete" : "park" }],
@@ -1605,13 +1611,13 @@ async function run(pair, deps, opts, rep) {
         // Looked at again under the lease: another device may have been writing while this run read (thymer-todo-s41).
         const now = await look?.();
         if (now === "in-scope") {
-          counts.stale++;
+          stale();
           retry = true;
           return;
         }
         // a line that has turned up elsewhere since the join is moved, not gone (thymer-todo-7bd)
         if (kind === "moved" || now === "elsewhere") {
-          if ((await park("moved")) === "stale") counts.stale++;
+          if ((await park("moved")) === "stale") stale();
           else counts.parked++;
           return;
         }
@@ -1625,9 +1631,8 @@ async function run(pair, deps, opts, rep) {
         }
         if (res === "stale") {
           // Nothing was deleted or parked: drop the tombstone, or a restore would link a line to another project's task.
-          // The link is forgotten as for a task that moved before the listing; the next run writes nothing for it.
           await store.dropLog(pair, "tombstone", [tomb]);
-          counts.stale++;
+          stale();
           return;
         }
         if (del) counts.deleted++;
@@ -1722,7 +1727,7 @@ async function run(pair, deps, opts, rep) {
   }
   for (const [g, id] of guidToId) cache.knownLinks.set(g, id);
   for (const [g, rec] of restoredIn) cache.knownRecords.set(g, rec);
-  for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.knownLinks.delete(g);
+  for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) if (!kept.has(g)) cache.knownLinks.delete(g);
   for (const g of cache.knownRecords.keys()) if (!cache.knownLinks.has(g)) cache.knownRecords.delete(g); // a record only for a link (bj6.223)
   for (const g of [...j.lostLocal.map((x) => x.guid), ...j.goneKnown]) cache.missing.delete(g); // judged
   // so are the attachments seen or found too big of a task (thymer-todo-5ce): `vid:id` and `v:vid:id`
