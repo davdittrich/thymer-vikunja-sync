@@ -3,7 +3,6 @@
  * source change and pushes that file and plugin.json to Thymer over a Chrome debugger connection to use hot-reload. plugin.json is only read, never written.
  */
 import esbuild from 'esbuild';
-import chokidar from 'chokidar';
 import CDP from 'chrome-remote-interface';
 import fs from 'fs';
 
@@ -142,6 +141,7 @@ function reload() {
 }
 
 // The first build starts here, after the Chrome checks, so a failed check writes nothing.
-chokidar.watch(OUT_JSON).on('change', reload);
+// Polled: a missing file reports mtime 0, and a read alone leaves it unchanged.
+fs.watchFile(OUT_JSON, { interval: 300 }, (cur, prev) => { if (cur.mtimeMs && cur.mtimeMs !== prev.mtimeMs) reload(); });
 await buildCtx.watch();
 console.log('🛠  Watching for changes...');
