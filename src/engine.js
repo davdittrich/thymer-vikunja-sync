@@ -1461,157 +1461,17 @@ function mergeSteps(c, { unpark }, { conflictRows, tombsOf, newRemote, newRemote
   return { steps, open };
 }
 
-/** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
-async function run(pair, deps, opts, rep) {
+/** The steps of the ticked tombstones. A line whose repair is stale goes into `waiting`: its create step skips it.
+ * `restoredIn`: each restored line's record, by line GUID.
+ * @param {RunContext} c @param {ReturnType<typeof writers>} w
+ * @param {{ tombRows: LogRow[], parkedRemote: Cache["parkedRemote"], waiting: Set<string> }} o */
+async function restoreSteps(c, { unpark, createTask, createLine, markLine }, { tombRows, parkedRemote, waiting }) {
+  const { pair, deps, rep, j, guidToId, idToGuid, lpar } = c;
   const { store, remote, cache } = deps;
   const counts = rep.counts;
-  const bad = validate(pair, deps);
-  if (bad) {
-    rep.halted = "config";
-    rep.reason = bad;
-    return;
-  }
-  if (!pair.active && !opts.allowInitialMatch) {
-    rep.halted = "inactive";
-    return;
-  }
-  // 1. List the Thymer side: one scan gives the roles and the lines (thymer-todo-6oa). A failed read ends the run.
-  const { roles, lines: local } = await store.read(pair);
-  if (!roles.target.length) {
-    rep.halted = "target-missing";
-    return;
-  }
-  // The links belong to the server they were made on: another address may be another server, and its task IDs name
-  // other tasks. The user decides in the settings (bj6.196); until then no request and no write.
-  const server = roles.server;
-  if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
-    serverHalt(rep, server);
-    return;
-  }
-  /** Writes that wait for the breaker and the lease (bj6.206): the missing log records and the first stored server. */
-  const setup = async () => {
-    if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
-    if (server === null) await store.setServer(pair, deps.config.baseUrl);
-  };
-
-  // List Vikunja. A failed read ends the run: no decision rests on partial data.
-  if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
-    rep.halted = "config";
-    rep.reason = "meta version is newer than this plugin";
-    return;
-  }
-  if (linksUnplaced(server, local)) {
-    serverHalt(rep, server);
-    return;
-  }
-  const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
-  let isComplete = since === null;
-  let listing = await remote.list(pair.projectId, since === null ? {} : { since });
-  if (!isComplete && listing.needsFull) {
-    listing = await remote.list(pair.projectId, {});
-    isComplete = true;
-  }
-  const remoteTasks = listing.tasks;
-
-  // 2. Join.
-  const tombRows = await store.readLog(pair, "tombstone");
-  const conflictRows = await store.readLog(pair, "conflict");
-  const tombsOf = groupBy(tombRows, (row) => /** @type {string} */ (row.entry.guid));
-  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true,
-    roles.older === true || (roles.migrated !== undefined && deps.now() - roles.migrated < MIGRATE_SETTLE_MS));
-  counts.skipped += j.skipped;
   const { localByGuid, remoteById } = j;
+  /** @type {Step[]} */ const steps = [];
 
-  const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
-
-  // Parent chains: a cycle is rejected and reported as a warning (`rep.cycles`), not as an error.
-  const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
-  const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
-  rep.cycles = badL.size + badR.size;
-  /** @param {LocalTask} l */
-  const lpar = (l) => (badL.has(l.guid) ? null : l.parentGuid);
-  /** @param {RemoteTask} r */
-  const rpar = (r) => (badR.has(r.id) ? null : r.task.parent);
-
-  /** @type {Map<string, number>} */ const guidToId = new Map();
-  /** @type {Map<number, string>} */ const idToGuid = new Map();
-  /** @param {string} guid @param {number} id */
-  const link = (guid, id) => {
-    guidToId.set(guid, id);
-    idToGuid.set(id, guid);
-  };
-  for (const p of j.pairs) link(p.l.guid, p.r.id);
-  /** @type {RunContext} */ const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
-  const w = writers(c);
-  const { unparked, unpark, createTask, createLine, markLine } = w;
-  const newRemoteIds = new Set(newRemote.map((r) => r.id));
-  const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
-
-  // 3. Merge each linked pair against its base.
-  let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
-
-  /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
-   * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
-   * @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {Promise<string>} the row's id */
-  const tombOnce = async (entry) => {
-    // An edit between the two tries is a new survivor: it gets its own row, or the restore would bring back the old one (bj6.192).
-    const sameLoss = (/** @type {TombstoneEntry} */ x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side
-      && sameTask(x.survivor, entry.survivor, true);
-    return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id
-      ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
-  };
-
-  // New tasks: creates, parents first.
-  /** Restore lines whose repair was stale: no task this run (bj6.186). @type {Set<string>} */ const waiting = new Set();
-  /** @type {Map<string, number>} */ const depthL = new Map();
-  /** @param {string} guid */
-  const newLineAbove = (guid) => {
-    const l = localByGuid.get(guid);
-    const pg = l ? lpar(l) : null;
-    return pg && newLocalGuids.has(pg) ? pg : undefined;
-  };
-  for (const { l, copy } of newLocal) {
-    const pg = lpar(l);
-    const sent = () => ({ ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
-    if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) { // refused in this load, unchanged since (thymer-todo-djr)
-      counts.skipped++;
-      continue;
-    }
-    steps.push({
-      stage: 10,
-      depth: depth(l.guid, newLineAbove, depthL),
-      writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
-      async run() {
-        if (waiting.has(l.guid)) return; // its restore is not finished: the line keeps its mark for the next run
-        await createTask(l.guid, sent());
-        counts.created++;
-        if (copy) counts.repaired++;
-      },
-    });
-  }
-  /** @type {Map<number, number>} */ const depthR = new Map();
-  /** @param {number} id */
-  const newTaskAbove = (id) => {
-    const r = remoteById.get(id);
-    const pp = r ? rpar(r) : null;
-    return pp !== null && newRemoteIds.has(pp) ? pp : undefined;
-  };
-  for (const r of newRemote) {
-    steps.push({
-      stage: 10,
-      depth: depth(r.id, newTaskAbove, depthR),
-      writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
-      async run() {
-        const pp = rpar(r);
-        const pg = pp === null ? null : (idToGuid.get(pp) ?? null);
-        const t = { ...r.task, parent: pg === null ? null : pp };
-        const guid = await createLine(r.id, t, pg, null);
-        if (await markLine(guid, r.id, t, r.task)) counts.created++;
-      },
-    });
-  }
-
-  // Restores: ticked tombstones, parents first.
   /** Two devices can each have logged one loss: one restore, and it drops every row of it (thymer-todo-zpe). @param {LogRow} row */
   const loss = (row) => `${row.entry.guid}:${/** @type {TombstoneEntry} */ (row.entry).vikunjaId}`;
   const ticked = [...new Map(tombRows.filter((row) => row.picked === true).map((row) => [loss(row), row])).values()];
@@ -1743,6 +1603,163 @@ async function run(pair, deps, opts, rep) {
     // a fresh memo per restore: a shared one would change the order inside a cycle of tombstones
     steps.push({ stage, depth: stage === 30 ? depth(row, restoredAbove, new Map()) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
   }
+  return { steps, restoredIn };
+}
+
+/** @param {Pair} pair @param {Deps} deps @param {Opts} opts @param {Report} rep */
+async function run(pair, deps, opts, rep) {
+  const { store, remote, cache } = deps;
+  const counts = rep.counts;
+  const bad = validate(pair, deps);
+  if (bad) {
+    rep.halted = "config";
+    rep.reason = bad;
+    return;
+  }
+  if (!pair.active && !opts.allowInitialMatch) {
+    rep.halted = "inactive";
+    return;
+  }
+  // 1. List the Thymer side: one scan gives the roles and the lines (thymer-todo-6oa). A failed read ends the run.
+  const { roles, lines: local } = await store.read(pair);
+  if (!roles.target.length) {
+    rep.halted = "target-missing";
+    return;
+  }
+  // The links belong to the server they were made on: another address may be another server, and its task IDs name
+  // other tasks. The user decides in the settings (bj6.196); until then no request and no write.
+  const server = roles.server;
+  if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
+    serverHalt(rep, server);
+    return;
+  }
+  /** Writes that wait for the breaker and the lease (bj6.206): the missing log records and the first stored server. */
+  const setup = async () => {
+    if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
+    if (server === null) await store.setServer(pair, deps.config.baseUrl);
+  };
+
+  // List Vikunja. A failed read ends the run: no decision rests on partial data.
+  if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
+    rep.halted = "config";
+    rep.reason = "meta version is newer than this plugin";
+    return;
+  }
+  if (linksUnplaced(server, local)) {
+    serverHalt(rep, server);
+    return;
+  }
+  const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
+  let isComplete = since === null;
+  let listing = await remote.list(pair.projectId, since === null ? {} : { since });
+  if (!isComplete && listing.needsFull) {
+    listing = await remote.list(pair.projectId, {});
+    isComplete = true;
+  }
+  const remoteTasks = listing.tasks;
+
+  // 2. Join.
+  const tombRows = await store.readLog(pair, "tombstone");
+  const conflictRows = await store.readLog(pair, "conflict");
+  const tombsOf = groupBy(tombRows, (row) => /** @type {string} */ (row.entry.guid));
+  const j = await join(pair, deps, opts.kind, local, remoteTasks, isComplete, new Set(conflictRows.map((row) => row.entry.guid)), roles.rebuild === true,
+    roles.older === true || (roles.migrated !== undefined && deps.now() - roles.migrated < MIGRATE_SETTLE_MS));
+  counts.skipped += j.skipped;
+  const { localByGuid, remoteById } = j;
+
+  const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
+
+  // Parent chains: a cycle is rejected and reported as a warning (`rep.cycles`), not as an error.
+  const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
+  const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
+  rep.cycles = badL.size + badR.size;
+  /** @param {LocalTask} l */
+  const lpar = (l) => (badL.has(l.guid) ? null : l.parentGuid);
+  /** @param {RemoteTask} r */
+  const rpar = (r) => (badR.has(r.id) ? null : r.task.parent);
+
+  /** @type {Map<string, number>} */ const guidToId = new Map();
+  /** @type {Map<number, string>} */ const idToGuid = new Map();
+  /** @param {string} guid @param {number} id */
+  const link = (guid, id) => {
+    guidToId.set(guid, id);
+    idToGuid.set(id, guid);
+  };
+  for (const p of j.pairs) link(p.l.guid, p.r.id);
+  /** @type {RunContext} */ const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
+  const w = writers(c);
+  const { unparked, createTask, createLine, markLine } = w;
+  const newRemoteIds = new Set(newRemote.map((r) => r.id));
+  const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
+
+  // 3. Merge each linked pair against its base.
+  let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
+
+  /** Logs a removal's tombstone, unless an open one of the same loss is there already: a retried park or delete
+   * (bj6.107). A ticked one does not count: its restore may resolve it in this run.
+   * @param {Omit<TombstoneEntry, "at" | "mode">} entry @returns {Promise<string>} the row's id */
+  const tombOnce = async (entry) => {
+    // An edit between the two tries is a new survivor: it gets its own row, or the restore would bring back the old one (bj6.192).
+    const sameLoss = (/** @type {TombstoneEntry} */ x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side
+      && sameTask(x.survivor, entry.survivor, true);
+    return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id
+      ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+  };
+
+  // New tasks: creates, parents first.
+  /** Restore lines whose repair was stale: no task this run (bj6.186). @type {Set<string>} */ const waiting = new Set();
+  /** @type {Map<string, number>} */ const depthL = new Map();
+  /** @param {string} guid */
+  const newLineAbove = (guid) => {
+    const l = localByGuid.get(guid);
+    const pg = l ? lpar(l) : null;
+    return pg && newLocalGuids.has(pg) ? pg : undefined;
+  };
+  for (const { l, copy } of newLocal) {
+    const pg = lpar(l);
+    const sent = () => ({ ...l.task, parent: pg === null ? null : (guidToId.get(pg) ?? null) });
+    if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) { // refused in this load, unchanged since (thymer-todo-djr)
+      counts.skipped++;
+      continue;
+    }
+    steps.push({
+      stage: 10,
+      depth: depth(l.guid, newLineAbove, depthL),
+      writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
+      async run() {
+        if (waiting.has(l.guid)) return; // its restore is not finished: the line keeps its mark for the next run
+        await createTask(l.guid, sent());
+        counts.created++;
+        if (copy) counts.repaired++;
+      },
+    });
+  }
+  /** @type {Map<number, number>} */ const depthR = new Map();
+  /** @param {number} id */
+  const newTaskAbove = (id) => {
+    const r = remoteById.get(id);
+    const pp = r ? rpar(r) : null;
+    return pp !== null && newRemoteIds.has(pp) ? pp : undefined;
+  };
+  for (const r of newRemote) {
+    steps.push({
+      stage: 10,
+      depth: depth(r.id, newTaskAbove, depthR),
+      writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
+      async run() {
+        const pp = rpar(r);
+        const pg = pp === null ? null : (idToGuid.get(pp) ?? null);
+        const t = { ...r.task, parent: pg === null ? null : pp };
+        const guid = await createLine(r.id, t, pg, null);
+        if (await markLine(guid, r.id, t, r.task)) counts.created++;
+      },
+    });
+  }
+
+  // Restores: ticked tombstones, parents first.
+  const restores = await restoreSteps(c, w, { tombRows, parkedRemote, waiting });
+  steps.push(...restores.steps);
+  const { restoredIn } = restores;
 
   // Deletions, parks and moves; every removal writes its tombstone first.
   /** Lines whose loss was stale: their links stay known, so the next run judges them at once (thymer-todo-b09). @type {Set<string>} */

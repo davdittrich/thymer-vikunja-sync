@@ -1187,138 +1187,12 @@ var plugins = (() => {
     return { steps, open };
   }
   __name(mergeSteps, "mergeSteps");
-  async function run(pair, deps, opts, rep) {
+  async function restoreSteps(c, { unpark, createTask, createLine, markLine }, { tombRows, parkedRemote, waiting }) {
+    const { pair, deps, rep, j, guidToId, idToGuid, lpar } = c;
     const { store, remote, cache } = deps;
     const counts = rep.counts;
-    const bad = validate(pair, deps);
-    if (bad) {
-      rep.halted = "config";
-      rep.reason = bad;
-      return;
-    }
-    if (!pair.active && !opts.allowInitialMatch) {
-      rep.halted = "inactive";
-      return;
-    }
-    const { roles, lines: local } = await store.read(pair);
-    if (!roles.target.length) {
-      rep.halted = "target-missing";
-      return;
-    }
-    const server = roles.server;
-    if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
-      serverHalt(rep, server);
-      return;
-    }
-    const setup = /* @__PURE__ */ __name(async () => {
-      if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
-      if (server === null) await store.setServer(pair, deps.config.baseUrl);
-    }, "setup");
-    if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
-      rep.halted = "config";
-      rep.reason = "meta version is newer than this plugin";
-      return;
-    }
-    if (linksUnplaced(server, local)) {
-      serverHalt(rep, server);
-      return;
-    }
-    const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
-    let isComplete = since === null;
-    let listing = await remote.list(pair.projectId, since === null ? {} : { since });
-    if (!isComplete && listing.needsFull) {
-      listing = await remote.list(pair.projectId, {});
-      isComplete = true;
-    }
-    const remoteTasks = listing.tasks;
-    const tombRows = await store.readLog(pair, "tombstone");
-    const conflictRows = await store.readLog(pair, "conflict");
-    const tombsOf = groupBy(tombRows, (row) => (
-      /** @type {string} */
-      row.entry.guid
-    ));
-    const j = await join(
-      pair,
-      deps,
-      opts.kind,
-      local,
-      remoteTasks,
-      isComplete,
-      new Set(conflictRows.map((row) => row.entry.guid)),
-      roles.rebuild === true,
-      roles.older === true || roles.migrated !== void 0 && deps.now() - roles.migrated < MIGRATE_SETTLE_MS
-    );
-    counts.skipped += j.skipped;
     const { localByGuid, remoteById } = j;
-    const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
-    const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
-    const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
-    rep.cycles = badL.size + badR.size;
-    const lpar = /* @__PURE__ */ __name((l) => badL.has(l.guid) ? null : l.parentGuid, "lpar");
-    const rpar = /* @__PURE__ */ __name((r) => badR.has(r.id) ? null : r.task.parent, "rpar");
-    const guidToId = /* @__PURE__ */ new Map();
-    const idToGuid = /* @__PURE__ */ new Map();
-    const link = /* @__PURE__ */ __name((guid, id) => {
-      guidToId.set(guid, id);
-      idToGuid.set(id, guid);
-    }, "link");
-    for (const p of j.pairs) link(p.l.guid, p.r.id);
-    const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
-    const w = writers(c);
-    const { unparked, unpark, createTask, createLine, markLine } = w;
-    const newRemoteIds = new Set(newRemote.map((r) => r.id));
-    const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
-    let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
-    const tombOnce = /* @__PURE__ */ __name(async (entry) => {
-      const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
-      return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
-    }, "tombOnce");
-    const waiting = /* @__PURE__ */ new Set();
-    const depthL = /* @__PURE__ */ new Map();
-    const newLineAbove = /* @__PURE__ */ __name((guid) => {
-      const l = localByGuid.get(guid);
-      const pg = l ? lpar(l) : null;
-      return pg && newLocalGuids.has(pg) ? pg : void 0;
-    }, "newLineAbove");
-    for (const { l, copy } of newLocal) {
-      const pg = lpar(l);
-      const sent = /* @__PURE__ */ __name(() => ({ ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null }), "sent");
-      if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) {
-        counts.skipped++;
-        continue;
-      }
-      steps.push({
-        stage: 10,
-        depth: depth(l.guid, newLineAbove, depthL),
-        writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
-        async run() {
-          if (waiting.has(l.guid)) return;
-          await createTask(l.guid, sent());
-          counts.created++;
-          if (copy) counts.repaired++;
-        }
-      });
-    }
-    const depthR = /* @__PURE__ */ new Map();
-    const newTaskAbove = /* @__PURE__ */ __name((id) => {
-      const r = remoteById.get(id);
-      const pp = r ? rpar(r) : null;
-      return pp !== null && newRemoteIds.has(pp) ? pp : void 0;
-    }, "newTaskAbove");
-    for (const r of newRemote) {
-      steps.push({
-        stage: 10,
-        depth: depth(r.id, newTaskAbove, depthR),
-        writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
-        async run() {
-          const pp = rpar(r);
-          const pg = pp === null ? null : idToGuid.get(pp) ?? null;
-          const t = { ...r.task, parent: pg === null ? null : pp };
-          const guid = await createLine(r.id, t, pg, null);
-          if (await markLine(guid, r.id, t, r.task)) counts.created++;
-        }
-      });
-    }
+    const steps = [];
     const loss = /* @__PURE__ */ __name((row) => `${row.entry.guid}:${/** @type {TombstoneEntry} */
     row.entry.vikunjaId}`, "loss");
     const ticked = [...new Map(tombRows.filter((row) => row.picked === true).map((row) => [loss(row), row])).values()];
@@ -1456,6 +1330,144 @@ var plugins = (() => {
       if (op === "resolve" && !marked) stage = 80;
       steps.push({ stage, depth: stage === 30 ? depth(row, restoredAbove, /* @__PURE__ */ new Map()) : 0, writes: [{ op, side, ref: e.guid, title: sv.title }], run: body });
     }
+    return { steps, restoredIn };
+  }
+  __name(restoreSteps, "restoreSteps");
+  async function run(pair, deps, opts, rep) {
+    const { store, remote, cache } = deps;
+    const counts = rep.counts;
+    const bad = validate(pair, deps);
+    if (bad) {
+      rep.halted = "config";
+      rep.reason = bad;
+      return;
+    }
+    if (!pair.active && !opts.allowInitialMatch) {
+      rep.halted = "inactive";
+      return;
+    }
+    const { roles, lines: local } = await store.read(pair);
+    if (!roles.target.length) {
+      rep.halted = "target-missing";
+      return;
+    }
+    const server = roles.server;
+    if (serverHalts(server, deps.config.baseUrl, opts.allowInitialMatch)) {
+      serverHalt(rep, server);
+      return;
+    }
+    const setup = /* @__PURE__ */ __name(async () => {
+      if (!roles.conflicts.length || !roles.tombstones.length) await store.ensureRecords(pair);
+      if (server === null) await store.setServer(pair, deps.config.baseUrl);
+    }, "setup");
+    if (local.some((l) => l.meta && l.meta.v > META_VERSION)) {
+      rep.halted = "config";
+      rep.reason = "meta version is newer than this plugin";
+      return;
+    }
+    if (linksUnplaced(server, local)) {
+      serverHalt(rep, server);
+      return;
+    }
+    const since = opts.kind === "incremental" && !cache.onePage ? cache.watermark : null;
+    let isComplete = since === null;
+    let listing = await remote.list(pair.projectId, since === null ? {} : { since });
+    if (!isComplete && listing.needsFull) {
+      listing = await remote.list(pair.projectId, {});
+      isComplete = true;
+    }
+    const remoteTasks = listing.tasks;
+    const tombRows = await store.readLog(pair, "tombstone");
+    const conflictRows = await store.readLog(pair, "conflict");
+    const tombsOf = groupBy(tombRows, (row) => (
+      /** @type {string} */
+      row.entry.guid
+    ));
+    const j = await join(
+      pair,
+      deps,
+      opts.kind,
+      local,
+      remoteTasks,
+      isComplete,
+      new Set(conflictRows.map((row) => row.entry.guid)),
+      roles.rebuild === true,
+      roles.older === true || roles.migrated !== void 0 && deps.now() - roles.migrated < MIGRATE_SETTLE_MS
+    );
+    counts.skipped += j.skipped;
+    const { localByGuid, remoteById } = j;
+    const { parkedRemote, newLocal, newRemote, parkLocal, parkRemote } = matchNew(j, cache, isComplete, opts.allowInitialMatch);
+    const badL = cycles(new Map(local.map((l) => [l.guid, l.parentGuid])));
+    const badR = cycles(new Map(remoteTasks.map((r) => [r.id, r.task.parent])));
+    rep.cycles = badL.size + badR.size;
+    const lpar = /* @__PURE__ */ __name((l) => badL.has(l.guid) ? null : l.parentGuid, "lpar");
+    const rpar = /* @__PURE__ */ __name((r) => badR.has(r.id) ? null : r.task.parent, "rpar");
+    const guidToId = /* @__PURE__ */ new Map();
+    const idToGuid = /* @__PURE__ */ new Map();
+    const link = /* @__PURE__ */ __name((guid, id) => {
+      guidToId.set(guid, id);
+      idToGuid.set(id, guid);
+    }, "link");
+    for (const p of j.pairs) link(p.l.guid, p.r.id);
+    const c = { pair, deps, rep, j, guidToId, idToGuid, link, lpar, rpar, retry: false };
+    const w = writers(c);
+    const { unparked, createTask, createLine, markLine } = w;
+    const newRemoteIds = new Set(newRemote.map((r) => r.id));
+    const newLocalGuids = new Set(newLocal.map((x) => x.l.guid));
+    let { steps, open } = mergeSteps(c, w, { conflictRows, tombsOf, newRemote, newRemoteIds, badL, badR, isComplete });
+    const tombOnce = /* @__PURE__ */ __name(async (entry) => {
+      const sameLoss = /* @__PURE__ */ __name((x) => x.guid === entry.guid && x.vikunjaId === entry.vikunjaId && x.side === entry.side && sameTask(x.survivor, entry.survivor, true), "sameLoss");
+      return tombsOf.get(entry.guid)?.find((row) => row.picked !== true && sameLoss(row.entry))?.id ?? await store.log(pair, "tombstone", { ...entry, at: deps.now(), mode: pair.deleteMode });
+    }, "tombOnce");
+    const waiting = /* @__PURE__ */ new Set();
+    const depthL = /* @__PURE__ */ new Map();
+    const newLineAbove = /* @__PURE__ */ __name((guid) => {
+      const l = localByGuid.get(guid);
+      const pg = l ? lpar(l) : null;
+      return pg && newLocalGuids.has(pg) ? pg : void 0;
+    }, "newLineAbove");
+    for (const { l, copy } of newLocal) {
+      const pg = lpar(l);
+      const sent = /* @__PURE__ */ __name(() => ({ ...l.task, parent: pg === null ? null : guidToId.get(pg) ?? null }), "sent");
+      if (cache.forbidden.get(l.guid) === JSON.stringify(sent())) {
+        counts.skipped++;
+        continue;
+      }
+      steps.push({
+        stage: 10,
+        depth: depth(l.guid, newLineAbove, depthL),
+        writes: [{ op: "create", side: "vikunja", ref: l.guid, title: l.task.title }],
+        async run() {
+          if (waiting.has(l.guid)) return;
+          await createTask(l.guid, sent());
+          counts.created++;
+          if (copy) counts.repaired++;
+        }
+      });
+    }
+    const depthR = /* @__PURE__ */ new Map();
+    const newTaskAbove = /* @__PURE__ */ __name((id) => {
+      const r = remoteById.get(id);
+      const pp = r ? rpar(r) : null;
+      return pp !== null && newRemoteIds.has(pp) ? pp : void 0;
+    }, "newTaskAbove");
+    for (const r of newRemote) {
+      steps.push({
+        stage: 10,
+        depth: depth(r.id, newTaskAbove, depthR),
+        writes: [{ op: "create", side: "thymer", ref: r.id, title: r.task.title }],
+        async run() {
+          const pp = rpar(r);
+          const pg = pp === null ? null : idToGuid.get(pp) ?? null;
+          const t = { ...r.task, parent: pg === null ? null : pp };
+          const guid = await createLine(r.id, t, pg, null);
+          if (await markLine(guid, r.id, t, r.task)) counts.created++;
+        }
+      });
+    }
+    const restores = await restoreSteps(c, w, { tombRows, parkedRemote, waiting });
+    steps.push(...restores.steps);
+    const { restoredIn } = restores;
     const kept = /* @__PURE__ */ new Set();
     const lose = /* @__PURE__ */ __name((kind, write, lost, park, remove, look, task) => {
       const del = kind === "gone" && pair.deleteMode === "delete";
