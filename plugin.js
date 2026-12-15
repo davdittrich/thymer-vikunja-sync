@@ -1,5 +1,5 @@
 // @ts-check
-// Thymer app plugin entry (design file 1): UI, timers and device storage only. Every run
+// Thymer app plugin entry: UI, timers and device storage only. Every run
 // decision comes from schedule.decide, every sync decision from engine.sync. The SDK-dependent
 // code cannot run in unit tests; a call that Milestone 0 did not verify carries the comment
 // "unverified SDK call".

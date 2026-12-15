@@ -1,5 +1,5 @@
 // @ts-check
-// The Vikunja task remote (design file 9). The only module that calls `fetch`.
+// The Vikunja task remote. The only module that calls `fetch`.
 // Recorded Vikunja v2.8.0 facts it honors (design, "Milestone 0"): an update resets
 // every field it omits, so `update` always sends the full task; the marker is a
 // last-line token of the description; tasks are listed with `/tasks?filter=project = <id>`,

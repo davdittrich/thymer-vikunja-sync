@@ -1,5 +1,5 @@
 // @ts-check
-// The second adapter of each port (design file 11): in-memory TaskStore and
+// The second adapter of each port: in-memory TaskStore and
 // TaskRemote with fault injection, barriers and request counting.
 
 /**

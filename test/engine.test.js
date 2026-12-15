@@ -1,7 +1,6 @@
 // @ts-check
-// Behavior tests of the sync engine through `sync` and `audit`, against the fakes
-// (design file 12). Every test name starts with its tag (G1-G10, Breaker, Lease,
-// Config, Records); the goal map is generated from these tags.
+// Behavior tests of the sync engine through `sync` and `audit`, against the fakes.
+// Every test name starts with its tag (G1-G10, Breaker, Lease, Config, Records).
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";

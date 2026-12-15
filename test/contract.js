@@ -1,8 +1,7 @@
 // @ts-check
-// Shared port contract cases (design file 24). Each function registers
-// node:test cases against one implementation of a port: the fakes here, the
-// adapters in files 9 and 10 later. Results are async, rejections are typed,
-// and "stale" is a value, never a rejection.
+// Shared port contract cases. Each function registers node:test cases against
+// one implementation of a port: a fake or its adapter. Results are async,
+// rejections are typed, and "stale" is a value, never a rejection.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";

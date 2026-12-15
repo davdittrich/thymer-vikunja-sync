@@ -1,5 +1,5 @@
 // @ts-check
-// Tests of `decide` (design file 23): the run-scheduling rules, with no SDK and no timers.
+// Tests of `decide`: the run-scheduling rules, with no SDK and no timers.
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";

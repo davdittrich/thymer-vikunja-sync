@@ -1,6 +1,6 @@
 // @ts-check
-// Adapter tests against a stand-in of the Thymer SDK objects the adapter calls
-// (design file 14). The stand-in models the recorded Thymer 1.0.20 facts: a fetched
+// Adapter tests against a stand-in of the Thymer SDK objects the adapter calls.
+// The stand-in models the recorded Thymer 1.0.20 facts: a fetched
 // line is a snapshot (its `props` never show a later write), `delete()` of a line
 // with children returns false, line GUIDs survive `move`, records expose `guid`.
 

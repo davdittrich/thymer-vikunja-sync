@@ -1,5 +1,5 @@
 // @ts-check
-// The sync core (design file 8). No SDK, no fetch: it talks only to the two
+// The sync core. No SDK, no fetch: it talks only to the two
 // ports below and reads the clock only through an injected `now`.
 
 /**

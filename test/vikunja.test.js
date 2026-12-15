@@ -1,5 +1,5 @@
 // @ts-check
-// Adapter tests of the Vikunja task remote (design file 13). The adapter runs
+// Adapter tests of the Vikunja task remote. The adapter runs
 // against an injected fetch: a small in-memory Vikunja that models the behavior
 // recorded in Milestone 0 (a title-only update resets omitted fields, 50 per page,
 // `updated` with second precision and an offset, no `/tasks/all`, 404 on deleted).

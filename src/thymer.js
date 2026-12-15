@@ -1,5 +1,5 @@
 // @ts-check
-// The Thymer task store (design file 10): with thymer-line.js, thymer-fields.js and thymer-migrate.js the only access
+// The Thymer task store: with thymer-line.js, thymer-fields.js and thymer-migrate.js the only access
 // to Thymer task data. The one other Thymer read is plugin.js listing the collections for its settings panel.
 //
 // Recorded Thymer 1.0.20 facts it honours (design, Milestone 0):

@@ -1,5 +1,5 @@
 // @ts-check
-// Run scheduling (design file 22). Pure: no SDK, no timers, no clock.
+// Run scheduling. Pure: no SDK, no timers, no clock.
 
 /**
  * @typedef {"full" | "incremental"} RunKind
