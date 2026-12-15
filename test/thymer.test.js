@@ -3577,9 +3577,12 @@ describe("Thymer adapter: attachments (thymer-todo-7r3)", () => {
   it("a file line that cannot take its blob or its stamp does not stay", async () => {
     const s = await setup();
     const before = s.w.t.kids(s.w.target, s.main);
-    s.w.t.inject("setBlob", false);
-    await assert.rejects(s.w.store.addFile(s.w.pair, s.main, { id: 9, name: "n", mime: "", data: new ArrayBuffer(1) }), (/** @type {unknown} */ e) => isStore(e));
-    assert.deepEqual(s.w.t.kids(s.w.target, s.main), before);
+    for (const op of ["setBlob", "setMetaProperty"]) {
+      s.w.t.inject(op, false);
+      await assert.rejects(s.w.store.addFile(s.w.pair, s.main, { id: 9, name: "n", mime: "", data: new ArrayBuffer(1) }), (/** @type {unknown} */ e) => isStore(e), op);
+      assert.deepEqual(s.w.t.kids(s.w.target, s.main), before, op);
+      s.w.t.inject(op, undefined);
+    }
   });
 
   it("removeFile takes only the line with that stamp, and never one with lines below it", async () => {
