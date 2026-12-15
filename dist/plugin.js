@@ -2345,7 +2345,8 @@ var plugins = (() => {
     }
     __name(mirror, "mirror");
     async function mirrorNow(rec, { guid, meta, anew } = {}) {
-      const lines = await rec.getLineItems(false);
+      if (guid !== void 0 && await notMain(rec, guid)) return;
+      const lines = await linesNoting(rec);
       const line = mainOf(lines);
       if (!line || guid !== void 0 && line.guid !== guid) return;
       const now = meta ?? readMeta(line.props?.[META_KEY]);
@@ -2467,7 +2468,7 @@ var plugins = (() => {
     }
     __name(fresh, "fresh");
     async function lineNow(guid, hit, first, rec, fields) {
-      const main = (!!markOf(first, rec) || fields || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && mainOf(await rec.getLineItems(false))?.guid === guid;
+      const main = (!!markOf(first, rec) || fields || priorityOf(readFields(rec, sdk.DateTime).priority) !== void 0) && !await notMain(rec, guid) && mainOf(await linesNoting(rec))?.guid === guid;
       let up;
       let below;
       let line;
@@ -2524,6 +2525,24 @@ var plugins = (() => {
     }
     __name(claimed, "claimed");
     const tails = /* @__PURE__ */ new Map();
+    const mains = /* @__PURE__ */ new Map();
+    async function linesNoting(rec) {
+      const lines = await rec.getLineItems(false);
+      const main = mainOf(lines);
+      if (main) mains.set(rec.guid, main.guid);
+      else mains.delete(rec.guid);
+      return lines;
+    }
+    __name(linesNoting, "linesNoting");
+    async function notMain(rec, guid) {
+      const noted = mains.get(rec.guid);
+      if (noted === void 0 || noted === guid) return false;
+      const line = await data.getLineItem(noted);
+      if (line && line.getRecord().guid === rec.guid && parentOf(line) === null && line.getTaskStatus() !== null) return true;
+      mains.delete(rec.guid);
+      return false;
+    }
+    __name(notMain, "notMain");
     let blanks = /* @__PURE__ */ new Map();
     async function spareFor(pair, name) {
       for (const r of blanks.get(name) ?? []) if (await inCollection(pair, r.guid, true) && await isSpare(r)) return r;
@@ -2574,6 +2593,7 @@ var plugins = (() => {
     async function rescanPair(pair) {
       workspace = null;
       tails.clear();
+      mains.clear();
       members.clear();
       logTails.clear();
       return scanPair(pair);
@@ -2588,6 +2608,7 @@ var plugins = (() => {
         const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
         const kids = groupBy(s.lines, (l) => l.parent_guid);
         const main = mainOf(s.lines);
+        if (main) mains.set(s.rec.guid, main.guid);
         const filesOf = groupBy(s.lines.filter((l) => l.type === "file"), (l) => taskAncestor(l, byGuid));
         for (const l of s.lines) {
           if (l.getTaskStatus() === null) continue;
@@ -2706,7 +2727,10 @@ var plugins = (() => {
           if (changed.title !== void 0) segments = setTitle(segments, changed.title);
           if (changed.start !== void 0 || changed.due !== void 0) segments = setDates(segments, changed.start !== void 0 ? changed.start : now.start, changed.due !== void 0 ? changed.due : now.due, sdk.DateTime);
           if (changed.labels !== void 0) segments = setLabels(segments, changed.labels);
-          if (move || changed.description !== void 0) tails.clear();
+          if (move || changed.description !== void 0) {
+            tails.clear();
+            mains.clear();
+          }
           const jobs = [];
           const link = readMeta(line.props?.[META_KEY]);
           if (link?.v === 1 && startOnly(link) && (changed.start !== void 0 || changed.due !== void 0)) {
@@ -2763,7 +2787,7 @@ var plugins = (() => {
           const title = meta?.base.title;
           if (meta && title === void 0 && was) ok("setMeta", [await line.setMetaProperty(NAMED_KEY, JSON.stringify(was))]);
           const rec = line.getRecord();
-          if (was && title && title !== was && rec.getName() === was && mainOf(await rec.getLineItems(false))?.guid === guid) {
+          if (was && title && title !== was && rec.getName() === was && !await notMain(rec, guid) && mainOf(await linesNoting(rec))?.guid === guid) {
             try {
               rec.prop("title")?.set(title);
             } catch {
@@ -2813,6 +2837,7 @@ var plugins = (() => {
          * @param {Task} [expect] the line as listed: one edited since is not deleted (thymer-todo-n19) */
         async remove(guid, pair, expect) {
           tails.clear();
+          mains.clear();
           const line = await fresh("remove", guid);
           const rec = line.getRecord();
           if (pair && !await inCollection(pair, rec.guid, true)) return "stale";
@@ -2915,6 +2940,7 @@ ${logRole(kind)}`;
          */
         async forgetLinks(pair) {
           tails.clear();
+          mains.clear();
           const all = await scanPair(pair);
           const line = claims(all, pair, "target")[0]?.claim?.line;
           const stamp2 = /* @__PURE__ */ __name(async (v) => {
@@ -2957,6 +2983,7 @@ ${logRole(kind)}`;
         async migrate(pair, hold = async () => {
         }, now = Date.now) {
           tails.clear();
+          mains.clear();
           logTails.clear();
           const col = await collection(pair);
           let all = await scanPair(pair);
@@ -3101,6 +3128,7 @@ ${logRole(kind)}`;
           const sub = kids.findIndex((l) => l.getTaskStatus() !== null);
           const after = kids.slice(0, sub < 0 ? kids.length : sub).filter((l) => l.type === "file" || isNote(l, parents)).at(-1) ?? null;
           tails.clear();
+          mains.clear();
           const line = await createLine(rec, task, after, "file", [], null);
           ok("addFile", [line]);
           const made = (
@@ -3133,6 +3161,7 @@ ${logRole(kind)}`;
           const now = byGuid.get(guid);
           if (!now || lines.some((l) => l.parent_guid === guid) || taskAncestor(now, byGuid) !== taskGuid) return "stale";
           tails.clear();
+          mains.clear();
           ok("removeFile", [await line.delete()]);
           return "done";
         },

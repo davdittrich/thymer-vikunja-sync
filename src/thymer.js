@@ -735,7 +735,8 @@ export function createTaskStore(sdk) {
    * @param {PluginRecord} rec @param {{ guid?: string, meta?: Meta | null, anew?: boolean }} [o]
    */
   async function mirrorNow(rec, { guid, meta, anew } = {}) {
-    const lines = await rec.getLineItems(false);
+    if (guid !== undefined && (await notMain(rec, guid))) return;
+    const lines = await linesNoting(rec);
     const line = mainOf(lines);
     if (!line || (guid !== undefined && line.guid !== guid)) return;
     // From here: compare and start every setter in one synchronous run, as `update`.
@@ -841,7 +842,8 @@ export function createTaskStore(sdk) {
    * @param {PluginRecord} rec its record @param {boolean} fields
    */
   async function lineNow(guid, hit, first, rec, fields) {
-    const main = (!!markOf(first, rec) || fields || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && mainOf(await rec.getLineItems(false))?.guid === guid;
+    const main = (!!markOf(first, rec) || fields || priorityOf(readFields(rec, sdk.DateTime).priority) !== undefined) && !(await notMain(rec, guid))
+      && mainOf(await linesNoting(rec))?.guid === guid;
     /** @type {string | null} */ let up;
     /** @type {PluginLineItem[]} */ let below;
     /** @type {PluginLineItem | null | undefined} */ let line;
@@ -906,6 +908,27 @@ export function createTaskStore(sdk) {
 
   /** The last child of each parent (null: top level) in each record `create` appends to, read once per run and moved on by this run's own creates, so N creates cost one read and no rescan (bj6.95, bj6.215). `list`, `remove`, `forgetLinks` and an `update` that moves a line or edits its notes drop it: those reshape a tail, and a stale tail would misplace a line. @type {Map<string, { rec: PluginRecord, last: Map<string | null, PluginLineItem>, scoped: boolean }>} */
   const tails = new Map();
+  /** The main task line of each record, by record GUID, as this run's last whole read of the record found it: N writes
+   * to the lines of one note read it once, not N times (thymer-todo-g26a). Cleared beside `tails`. @type {Map<string, string>} */
+  const mains = new Map();
+  /** A record's lines, read whole; notes its main task. @param {PluginRecord} rec */
+  async function linesNoting(rec) {
+    const lines = await rec.getLineItems(false);
+    const main = mainOf(lines);
+    if (main) mains.set(rec.guid, main.guid);
+    else mains.delete(rec.guid);
+    return lines;
+  }
+  /** `guid` is not the record's main task: the noted main is another line, and read alone it still is one. A task line
+   * put above it during the run goes unseen until the next run; mirroring is best effort. @param {PluginRecord} rec @param {string} guid */
+  async function notMain(rec, guid) {
+    const noted = mains.get(rec.guid);
+    if (noted === undefined || noted === guid) return false;
+    const line = await data.getLineItem(noted);
+    if (line && line.getRecord().guid === rec.guid && parentOf(line) === null && line.getTaskStatus() !== null) return true;
+    mains.delete(rec.guid);
+    return false;
+  }
   /** The pair collection's records that held no line of text at the run's `list`, by name: `create` looks here before it makes a record, at no read of its own (thymer-todo-qdz). @type {Map<string, PluginRecord[]>} */
   let blanks = new Map();
   /** @param {Pair} pair @param {string} name A spare record of that name: a crash between an earlier create and its line left one. */
@@ -971,6 +994,7 @@ export function createTaskStore(sdk) {
   async function rescanPair(pair) {
     workspace = null;
     tails.clear();
+    mains.clear();
     members.clear();
     logTails.clear();
     return scanPair(pair);
@@ -985,6 +1009,7 @@ export function createTaskStore(sdk) {
       const byGuid = new Map(s.lines.map((l) => [l.guid, l]));
       const kids = groupBy(s.lines, (l) => l.parent_guid);
       const main = mainOf(s.lines);
+      if (main) mains.set(s.rec.guid, main.guid);
       const filesOf = groupBy(s.lines.filter((l) => l.type === "file"), (l) => taskAncestor(l, byGuid));
       for (const l of s.lines) {
         if (l.getTaskStatus() === null) continue;
@@ -1098,7 +1123,10 @@ export function createTaskStore(sdk) {
       if (changed.title !== undefined) segments = setTitle(segments, changed.title);
       if (changed.start !== undefined || changed.due !== undefined) segments = setDates(segments, changed.start !== undefined ? changed.start : now.start, changed.due !== undefined ? changed.due : now.due, sdk.DateTime);
       if (changed.labels !== undefined) segments = setLabels(segments, changed.labels);
-      if (move || changed.description !== undefined) tails.clear(); // moves and note edits reshape the cached tails
+      if (move || changed.description !== undefined) { // moves and note edits reshape the cached tails, and a move the mains
+        tails.clear();
+        mains.clear();
+      }
       /** @type {Promise<unknown>[]} */ const jobs = [];
       // Dates written under a 0.1.0 start's meta are read as today's: only the date it replaces is still that start.
       // Thymer takes that mark before the line is written, or the line stays (thymer-todo-kn2).
@@ -1158,7 +1186,7 @@ export function createTaskStore(sdk) {
       const rec = line.getRecord();
       // A note named as its task follows the task's title; a note the user renamed keeps its name. Renamed first: a
       // failed meta write is retried, and the old base no longer has to match.
-      if (was && title && title !== was && rec.getName() === was && mainOf(await rec.getLineItems(false))?.guid === guid) {
+      if (was && title && title !== was && rec.getName() === was && !(await notMain(rec, guid)) && mainOf(await linesNoting(rec))?.guid === guid) {
         try {
           rec.prop("title")?.set(title);
         } catch {
@@ -1207,6 +1235,7 @@ export function createTaskStore(sdk) {
      * @param {Task} [expect] the line as listed: one edited since is not deleted (thymer-todo-n19) */
     async remove(guid, pair, expect) {
       tails.clear();
+      mains.clear();
       const line = await fresh("remove", guid);
       const rec = line.getRecord();
       if (pair && !(await inCollection(pair, rec.guid, true))) return "stale"; // a deletion never trusts this run's cached members
@@ -1321,6 +1350,7 @@ export function createTaskStore(sdk) {
      */
     async forgetLinks(pair) {
       tails.clear();
+      mains.clear();
       const all = await scanPair(pair);
       const line = claims(all, pair, "target")[0]?.claim?.line;
       /** @param {string} v */
@@ -1366,6 +1396,7 @@ export function createTaskStore(sdk) {
      */
     async migrate(pair, hold = async () => {}, now = Date.now) {
       tails.clear();
+      mains.clear();
       logTails.clear();
       const col = await collection(pair);
       let all = await scanPair(pair);
@@ -1516,6 +1547,7 @@ export function createTaskStore(sdk) {
       // with the notes and files before the subtasks (bj6.316)
       const after = kids.slice(0, sub < 0 ? kids.length : sub).filter((l) => l.type === "file" || isNote(l, parents)).at(-1) ?? null;
       tails.clear();
+      mains.clear();
       const line = await createLine(rec, task, after, "file", [], null);
       ok("addFile", [line]);
       const made = /** @type {PluginLineItem} */ (line);
@@ -1553,6 +1585,7 @@ export function createTaskStore(sdk) {
       const now = byGuid.get(guid);
       if (!now || lines.some((l) => l.parent_guid === guid) || taskAncestor(now, byGuid) !== taskGuid) return "stale";
       tails.clear();
+      mains.clear();
       ok("removeFile", [await line.delete()]);
       return "done";
     },

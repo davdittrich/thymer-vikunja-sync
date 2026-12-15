@@ -800,6 +800,26 @@ describe("Thymer adapter: update", () => {
     assert.equal(b.calls, 0, `getLineItems calls ${b.calls}`);
   });
 
+  it("thymer-todo-g26a: setMeta on each top-level task of one note does not read the note each time; a deleted main task hands the fields on", async () => {
+    /** @param {number} n */
+    const run = async (n) => {
+      const w = await world();
+      const gs = Array.from({ length: n }, (_, i) => w.t.addLine(w.target, { segments: [tx(`T${i}`)] }));
+      const seen = new Map((await w.store.list(w.pair)).map((l) => [l.guid, l.task]));
+      w.t.reads.lineSnapshots = 0;
+      for (const [i, g] of gs.entries()) await w.store.setMeta(g, { v: 1, vikunjaId: i + 1, base: /** @type {Task} */ (seen.get(g)) });
+      return { w, gs, seen, snaps: w.t.reads.lineSnapshots };
+    };
+    const a = await run(250);
+    const b = await run(500);
+    assert.ok(b.snaps / a.snaps <= 2.5, `snapshots ${a.snaps} -> ${b.snaps} (${(b.snaps / a.snaps).toFixed(2)}x)`);
+    const [main, next] = /** @type {[string, string]} */ ([a.gs[0], a.gs[1]]);
+    assert.equal(a.w.t.values(a.w.target).vs_line, main);
+    a.w.t.vanish(main); // another device deletes the main task: the next line is the note's main task now
+    await a.w.store.setMeta(next, { v: 1, vikunjaId: 2, base: /** @type {Task} */ (a.seen.get(next)) });
+    assert.equal(a.w.t.values(a.w.target).vs_line, next);
+  });
+
   it("stale: a changed line, a missing line and a line that lost its task status", async () => {
     const w = await world();
     const g = w.t.addLine(w.target, { segments: [tx("A")] });
