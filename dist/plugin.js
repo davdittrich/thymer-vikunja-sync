@@ -998,10 +998,11 @@ var plugins = (() => {
       v
     ) }).description : v, "logged");
     const current = /* @__PURE__ */ __name((row, f, Lv, Rv) => same(logged(f, row.entry.local), Lv[f]) && same(logged(f, row.entry.remote), Rv[f]), "current");
-    const richOf = /* @__PURE__ */ __name((guid, f) => conflictRows.some((row) => row.entry.guid === guid && row.entry.field === f && row.entry.rich === true), "richOf");
+    const rowsByField = groupBy(conflictRows, (row) => `${row.entry.guid}\0${row.entry.field}`);
+    const richOf = /* @__PURE__ */ __name((guid, f) => (rowsByField.get(`${guid}\0${f}`) ?? []).some((row) => row.entry.rich === true), "richOf");
     const sideOf = /* @__PURE__ */ __name((guid, f, Lv, Rv) => {
       if (pair.prefer !== "none" && !richOf(guid, f)) return pair.prefer === "thymer" ? "local" : "remote";
-      for (const row of conflictRows) if (row.entry.guid === guid && row.entry.field === f && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
+      for (const row of rowsByField.get(`${guid}\0${f}`) ?? []) if (current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
       return null;
     }, "sideOf");
     const localAfter = new Map(newRemote.map((r) => [r.id, rpar(r)]));

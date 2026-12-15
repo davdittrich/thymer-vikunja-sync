@@ -1238,8 +1238,10 @@ async function run(pair, deps, opts, rep) {
   const logged = (f, v) => (f === "description" ? normalize({ description: /** @type {string} */ (v) }).description : v);
   /** The row still holds both sides' values; a 0.1.0 entry holds the raw description (bj6.125). @param {LogRow} row @param {keyof Task} f @param {Task} Lv @param {Task} Rv */
   const current = (row, f, Lv, Rv) => same(logged(f, row.entry.local), Lv[f]) && same(logged(f, row.entry.remote), Rv[f]);
+  /** Every conflict row of a task's field, in log order: one lookup, not a scan per pair (thymer-todo-x3yt). */
+  const rowsByField = groupBy(conflictRows, (row) => `${row.entry.guid}\0${row.entry.field}`);
   /** A row of the field holds a description Vikunja refused to rewrite (thymer-todo-7gj). @param {string} guid @param {keyof Task} f */
-  const richOf = (guid, f) => conflictRows.some((row) => row.entry.guid === guid && row.entry.field === f && row.entry.rich === true);
+  const richOf = (guid, f) => (rowsByField.get(`${guid}\0${f}`) ?? []).some((row) => row.entry.rich === true);
   /** The side a conflict on `f` resolves to in this run: the preferred side, or the pick ticked on a current row; null
    * while it waits. The cycle check and the merge below both ask it (bj6.202).
    * @param {string} guid @param {keyof Task} f @param {Task} Lv @param {Task} Rv @returns {"local" | "remote" | null} */
@@ -1248,7 +1250,7 @@ async function run(pair, deps, opts, rep) {
     // not about losing a link or a checklist (thymer-todo-7gj, the user's decision).
     if (pair.prefer !== "none" && !richOf(guid, f)) return pair.prefer === "thymer" ? "local" : "remote";
     // any current row's pick: another device's unpicked row of the field may be read later (thymer-todo-ued)
-    for (const row of conflictRows) if (row.entry.guid === guid && row.entry.field === f && current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
+    for (const row of rowsByField.get(`${guid}\0${f}`) ?? []) if (current(row, f, Lv, Rv) && (row.picked === "local" || row.picked === "remote")) return row.picked;
     return null;
   };
   // The merge can join Thymer's parent edit of one task with Vikunja's of another into a cycle that neither side

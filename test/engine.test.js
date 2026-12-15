@@ -2366,6 +2366,29 @@ describe("engine", () => {
     await settle(w);
   });
 
+  it("thymer-todo-x3yt: a run looks conflict rows up by task and field, not by a scan per pair", async () => {
+    /** @param {number} n @returns {Promise<number>} the reads of a row's entry in one run over n open conflicts */
+    const reads = async (n) => {
+      const w = await world();
+      for (let i = 0; i < n; i++) {
+        const a = link(w, { title: `T${i}` });
+        w.store.edit(a.guid, { title: `L${i}` });
+        w.remote.edit(a.id, { title: `R${i}` });
+      }
+      await run(w);
+      let count = 0;
+      const readLog = w.store.readLog.bind(w.store);
+      w.store.readLog = async (/** @type {Pair} */ pair, /** @type {any} */ kind) => (await readLog(pair, kind)).map((row) => {
+        const { entry, ...rest } = row;
+        return /** @type {typeof row} */ (Object.defineProperty(rest, "entry", { get: () => (count++, entry), enumerable: true }));
+      });
+      eq((await run(w)).counts.conflicts, n);
+      return count;
+    };
+    const [a, b] = [await reads(200), await reads(400)];
+    assert.ok(b / a <= 2.5, `entry reads ${a} -> ${b} (${(b / a).toFixed(2)}x)`);
+  });
+
   it("thymer-todo-18s2: an unchanged task with an open conflict is read once per load, not on every incremental run", async () => {
     const w = await world({ remote: { pageSize: 2 } }); // many pages: an incremental run lists only changed tasks
     const a = link(w, { title: "A" });
