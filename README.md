@@ -19,10 +19,18 @@ yet. Plugin ID: `davdittrich.vikunja-sync`. License: [MIT](LICENSE).
 
 ## Status
 
-This is version 0.2.0. Its 931 unit tests pass, but it has not run against a
-live Thymer workspace or a live Vikunja server. Only tag v0.1.0 has. What
-changed since that tag is listed under
+This is version 0.2.1. Its 936 unit tests pass. The sync has not run against a
+live Vikunja server since tag v0.1.0. The migration to one note per task ran on
+the real Thymer SDK on 2026-12-15, on throwaway collections only. What changed
+since tag v0.1.0 is listed under
 [What is new in 0.2.0](#what-is-new-in-020).
+
+Version 0.2.1 fixes the first load after an update from 0.1.0. On a collection
+without the new fields, version 0.2.0 moved the plugin's state records out of
+the collection but left the task lines in the old note, so you still saw one
+note per project. It also never trashed that old note once it was empty.
+Version 0.2.1 moves the lines and trashes the note, and it repairs a note that
+0.2.0 left behind.
 
 Tag v0.1.0 passed its live run against a Vikunja 2.8.0 server. It passed all
 six journeys of the [live-run script](docs/live-run.md): first sync, a Thymer
@@ -64,10 +72,11 @@ rest.
 
 A note written by 0.1.0 is moved to the new form on the first load; see
 [Upgrade from an earlier build](#one-note-per-task). The full list of changes is
-`git log v0.1.0..v0.2.0`.
+`git log v0.1.0..v0.2.1`.
 
-None of this has run live yet. The first live trial of 0.2.0 is the first
-check of these points, so expect rough edges and report them as issues.
+Most of this has not run against a live Vikunja server yet. The first trial of
+this version is the first check of these points, so expect rough edges and
+report them as issues.
 
 ## One note per task
 
