@@ -3248,7 +3248,8 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
   __name(scan2, "scan");
   var textToHtml = /* @__PURE__ */ __name((text) => text === "" ? "" : paragraphs(text.replace(/\r\n?/g, "\n").split("\n")), "textToHtml");
   var paragraphs = /* @__PURE__ */ __name((lines) => lines.map((l) => `<p>${escapeHtml(l)}</p>`).join(""), "paragraphs");
-  var PLAIN = /^(?:<p>[^<]*<\/p>|\s*)$/i;
+  var PLAIN = /^(?:<p>(?:[^<]|<br\s*\/?>)*<\/p>|\s*)$/i;
+  var allPlain = /* @__PURE__ */ __name((html) => scan2(html).blocks.every((k) => PLAIN.test(html.slice(k.start, k.end))), "allPlain");
   function splice(html, text, force) {
     if (!HAS_TAG.test(html)) return textToHtml(text);
     const { lines, owner, blocks } = scan2(html);
@@ -3636,13 +3637,14 @@ loz:25ca spades:2660 clubs:2663 hearts:2665 diams:2666`.split(/\s+/).map((e) => 
         const tail2 = marker ? `<p>[thymer:${marker}]</p>` : "";
         const describe2 = changed.description !== void 0 && changed.description !== cur.task.description;
         if (describe2) {
+          const stored = withMarker(String(raw.description ?? ""), null);
           html = splice(
-            withMarker(String(raw.description ?? ""), null),
+            stored,
             /** @type {string} */
             changed.description,
             force
           );
-          if (html !== null && toRemote({ ...raw, description: html + tail2 }).task.description !== changed.description) html = force ? textToHtml(
+          if (html !== null && toRemote({ ...raw, description: html + tail2 }).task.description !== changed.description) html = force || allPlain(stored) ? textToHtml(
             /** @type {string} */
             changed.description
           ) : null;

@@ -215,8 +215,10 @@ function scan(html) {
 export const textToHtml = (text) => (text === "" ? "" : paragraphs(text.replace(/\r\n?/g, "\n").split("\n")));
 /** @param {string[]} lines */
 const paragraphs = (lines) => lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("");
-/** A block the plain text holds all of: one paragraph of text, or nothing (thymer-todo-7gj). */
-const PLAIN = /^(?:<p>[^<]*<\/p>|\s*)$/i;
+/** A block the plain text holds all of: one paragraph of text and line breaks, or nothing (thymer-todo-7gj, thymer-todo-i6v). */
+const PLAIN = /^(?:<p>(?:[^<]|<br\s*\/?>)*<\/p>|\s*)$/i;
+/** Every top-level block of `html` is plain: written anew, it loses nothing the text does not hold (thymer-todo-i6v). @param {string} html */
+const allPlain = (html) => scan(html).blocks.every((k) => PLAIN.test(html.slice(k.start, k.end)));
 
 /**
  * The stored description HTML (no marker) with `text` in place of the top-level blocks whose lines changed; every other
@@ -640,8 +642,11 @@ export function createRemote({ baseUrl, token, fetch: doFetch, origin = "", slee
       const tail = marker ? `<p>[thymer:${marker}]</p>` : "";
       const describe = changed.description !== undefined && changed.description !== cur.task.description;
       if (describe) {
-        html = splice(withMarker(String(raw.description ?? ""), null), /** @type {string} */ (changed.description), force);
-        if (html !== null && toRemote({ ...raw, description: html + tail }).task.description !== changed.description) html = force ? textToHtml(/** @type {string} */ (changed.description)) : null;
+        const stored = withMarker(String(raw.description ?? ""), null);
+        html = splice(stored, /** @type {string} */ (changed.description), force);
+        // A splice that reads back otherwise (an encoded indent no longer on the first line) is written whole when it
+        // drops nothing rich (thymer-todo-i6v).
+        if (html !== null && toRemote({ ...raw, description: html + tail }).task.description !== changed.description) html = force || allPlain(stored) ? textToHtml(/** @type {string} */ (changed.description)) : null;
       }
       if (html !== null) put("description", html + tail);
       // A dropped marker label may be the only place the marker is: write it to the description first (bj6.276).

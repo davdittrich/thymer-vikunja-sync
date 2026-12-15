@@ -1542,6 +1542,15 @@ describe("Vikunja adapter: round G", () => {
       }
     });
 
+    it("thymer-todo-i6v: a description of plain paragraphs is never refused: a br, an encoded indent", async () => {
+      for (const [html, edit] of /** @type {Array<[string, (t: string) => string]>} */ ([["<p>a<br>b</p><p>c</p>", (t) => t.replace("b", "B")], ["<p>a<br/>b</p>", (t) => `${t}!`], ["<p>&nbsp;&nbsp;x</p><p>y</p>", (t) => `n\n${t}`]])) {
+        const r = await write(html, edit);
+        deep([r.res, r.after.task.description], ["done", r.text], html);
+      }
+      const rich = await write("<p>&nbsp;&nbsp;x</p><h2>H</h2>", (t) => `n\n${t}`);
+      deep([rich.res, rich.html], ["refused", "<p>&nbsp;&nbsp;x</p><h2>H</h2>"], "a rich block still waits for a pick");
+    });
+
     it("property: an unchanged text never writes the description, and a rich block never goes without force", async () => {
       const rich = ['<h3>H</h3>', '<p>x <a href="l">link</a></p>', '<ul data-type="taskList"><li data-checked="false"><p>t</p></li></ul>', '<p><img src="i"></p>', "<pre><code>c  d</code></pre>", "<blockquote><p>q</p></blockquote>", "<hr>"];
       let seed = 7;
