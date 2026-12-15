@@ -1349,6 +1349,7 @@ var plugins = (() => {
         side = "vikunja";
         const l = localByGuid.get(e.guid);
         if (l && e.vikunjaId !== 0) restoredAs.set(e.vikunjaId, l.guid);
+        if (l && !l.meta && !l.reserved.length) continue;
         if (l?.meta) {
           op = "resolve";
           body = /* @__PURE__ */ __name(async () => {
@@ -1363,8 +1364,8 @@ var plugins = (() => {
             continue;
           }
           body = /* @__PURE__ */ __name(async () => {
+            await store.park(l.guid, null, pair);
             await createTask(l.guid, sent());
-            if (l.reserved.length) await store.park(l.guid, null, pair);
             counts.restored++;
             await drop();
           }, "body");

@@ -692,10 +692,16 @@ Restoring first checks whether the survivor has meanwhile gained a new link.
 If so, the tombstone is only marked as resolved. A parked survivor has no
 link, even when a park that ended after its label left the marker of the lost
 line in place (thymer-todo-wur6). Otherwise a flag-mode restore
-recreates the deleted side and un-parks the survivor. A tombstone goes when
-its task is restored or a live line links it again, and at no other time. A Thymer line goes back
+recreates the deleted side and un-parks the survivor. A Thymer line goes back
 to the record it was deleted from, or to a record of its own if that record
 is gone. A delete-mode restore recreates every missing side.
+
+After a deletion in Vikunja, the restore un-parks the line first and creates
+its task after. A create that lands in part leaves the line live, the next run
+adopts the new task by its marker, and no second one appears
+(thymer-todo-fhz4). A live line with no link waits for the task its join
+makes. A tombstone goes when its task is restored or a live line links it
+again, and at no other time.
 
 **Limit (thymer-todo-hsm).** The record a deleted line lived in comes from
 `Cache.knownRecords`, which lives in memory. A line deleted before the first

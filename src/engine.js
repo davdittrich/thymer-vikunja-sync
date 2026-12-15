@@ -1626,6 +1626,8 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
       side = "vikunja";
       const l = localByGuid.get(e.guid);
       if (l && e.vikunjaId !== 0) restoredAs.set(e.vikunjaId, l.guid); // its new task is linked by now when a child's restore runs (bj6.251)
+      // A live line with no link: the join creates or adopts its task, and a later run drops the tombstone (thymer-todo-fhz4).
+      if (l && !l.meta && !l.reserved.length) continue;
       if (l?.meta) {
         op = "resolve";
         body = async () => {
@@ -1640,8 +1642,9 @@ async function restoreSteps(c, { unpark, createTask, createRefused, createLine, 
           continue;
         }
         body = async () => {
+          // Unparked first: a create that lands in part leaves a live line, which the next run adopts by its marker.
+          await store.park(l.guid, null, pair);
           await createTask(l.guid, sent());
-          if (l.reserved.length) await store.park(l.guid, null, pair);
           counts.restored++;
           await drop();
         };

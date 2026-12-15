@@ -3070,7 +3070,7 @@ describe("engine", () => {
       await every((out, exit, k, reedit) => createStep(out, prefer, exit, k, reedit));
     }
     /** @type {Array<{ side: "thymer" | "vikunja", mode: Pair["deleteMode"], half?: boolean }>} */
-    const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }, { side: "thymer", mode: "delete" }, { side: "vikunja", mode: "delete" }];
+    const losses = [{ side: "thymer", mode: "flag" }, { side: "thymer", mode: "flag", half: true }, { side: "thymer", mode: "delete" }, { side: "vikunja", mode: "flag" }, { side: "vikunja", mode: "delete" }];
     for (const loss of losses) await every((out, exit, k, reedit) => restoreStep(out, loss, exit, k, reedit));
     deep(broken, []);
   });
