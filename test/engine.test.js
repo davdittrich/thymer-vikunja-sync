@@ -2300,6 +2300,19 @@ describe("engine", () => {
     }
   });
 
+  it("thymer-todo-sj8: a refused marker write still links the line, and Vikunja edits reach it", async () => {
+    const w = await world();
+    const guid = w.store.seed(w.target, task({ title: "A" }));
+    const id = w.remote.seed(1, task({ title: "A" }));
+    w.remote.fault({ op: "write", error: "forbidden" }); // a project shared read-only
+    eq((await run(w, { allowInitialMatch: true, confirmBreaker: true })).halted, undefined); // Activate
+    eq((await run(w)).halted, undefined);
+    deep(w.store.tasks(w.pair).map((l) => l.guid), [guid], "no second line");
+    w.remote.edit(id, { title: "A2" });
+    eq((await run(w)).halted, undefined);
+    eq(lt(w, guid).title, "A2");
+  });
+
   it("m8c: the run after a create writes nothing", async () => {
     const w = await world();
     w.store.seed(w.target, task({ title: "A" }));

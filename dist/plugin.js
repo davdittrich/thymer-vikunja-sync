@@ -31,6 +31,12 @@ var plugins = (() => {
   var TOMBSTONE_KEEP = 500;
   var HISTORY_KEEP = 500;
   var forbiddenText = /* @__PURE__ */ __name((pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`, "forbiddenText");
+  var skipForbidden = /* @__PURE__ */ __name((pair, deps, rep) => {
+    rep.counts.skipped++;
+    if (deps.cache.told.has("forbidden")) return;
+    deps.cache.told.add("forbidden");
+    (rep.warnings ??= []).push(forbiddenText(pair));
+  }, "skipForbidden");
   var TRIM_CHUNK = 50;
   var LEASE_MS = 12e4;
   var LEASE_RENEW_MS = 3e4;
@@ -1067,6 +1073,7 @@ var plugins = (() => {
           }, "unlog");
           if (has(toRemote2) || p.needMarker) {
             let res;
+            let readOnly = false;
             try {
               res = await remote.update(r.id, toRemote2, r.task, p.needMarker ? l.guid : void 0, pair.projectId, force);
             } catch (e) {
@@ -1076,8 +1083,17 @@ var plugins = (() => {
                 await unlog();
                 return;
               }
-              if (isTyped(e) && e.class === "forbidden") await unlog();
-              throw e;
+              if (!(isTyped(e) && e.class === "forbidden")) throw e;
+              readOnly = true;
+            }
+            if (readOnly) {
+              const lost = hist.filter((_, i) => Object.hasOwn(toRemote2, history[i]?.field ?? ""));
+              if (lost.length) await store.dropLog(pair, "history", lost);
+              for (const f of Object.keys(toRemote2)) put(nb, f, p.base?.[
+                /** @type {keyof Task} */
+                f
+              ]);
+              skipForbidden(pair, deps, rep);
             }
             if (res === "stale") {
               counts.stale++;
@@ -1097,7 +1113,7 @@ var plugins = (() => {
               counts.conflicts++;
               put(nb, "description", void 0);
             }
-            if (has(toRemote2)) counts.updated++;
+            if (has(toRemote2) && !readOnly) counts.updated++;
           }
           if (has(toLocal)) {
             const parentArg = toLocalParent ? toLocal.parent == null ? null : idToGuid.get(toLocal.parent) ?? null : void 0;
@@ -1566,11 +1582,7 @@ var plugins = (() => {
             await s.run(renew);
           } catch (e) {
             if (!(isTyped(e) && e.class === "forbidden")) throw e;
-            rep.counts.skipped++;
-            if (!deps.cache.told.has("forbidden")) {
-              deps.cache.told.add("forbidden");
-              (rep.warnings ??= []).push(forbiddenText(pair));
-            }
+            skipForbidden(pair, deps, rep);
           }
         }
         if (opts.kind === "full" && held) {

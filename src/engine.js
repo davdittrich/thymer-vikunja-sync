@@ -177,6 +177,14 @@ const TOMBSTONE_KEEP = 500;
 const HISTORY_KEEP = 500;
 /** The one warning for writes a read-only project refuses (thymer-todo-dr1). @param {Pair} pair */
 const forbiddenText = (pair) => `Vikunja refused a write: the token's user may only read project ${pair.projectId}. Those tasks are not synced to Vikunja.`;
+/** A write a project shared read-only refused: the task is skipped, with one warning per load (thymer-todo-dr1).
+ * @param {Pair} pair @param {Deps} deps @param {Report} rep */
+const skipForbidden = (pair, deps, rep) => {
+  rep.counts.skipped++;
+  if (deps.cache.told.has("forbidden")) return;
+  deps.cache.told.add("forbidden");
+  (rep.warnings ??= []).push(forbiddenText(pair));
+};
 const TRIM_CHUNK = 50; // one log read per chunk; a chunk must end within LEASE_MS - LEASE_RENEW_MS (90 s)
 const LEASE_MS = 120_000;
 // Renewed at most this long ago before each request: the longest gap between two checks, one request with a 60 s
@@ -1308,6 +1316,7 @@ async function run(pair, deps, opts, rep) {
         const unlog = async () => { if (hist.length) await store.dropLog(pair, "history", hist); };
         if (has(toRemote) || p.needMarker) {
           let res;
+          let readOnly = false;
           try {
             res = await remote.update(r.id, toRemote, r.task, p.needMarker ? l.guid : undefined, pair.projectId, force);
           } catch (e) {
@@ -1317,8 +1326,17 @@ async function run(pair, deps, opts, rep) {
               await unlog();
               return;
             }
-            if (isTyped(e) && e.class === "forbidden") await unlog(); // the loser stays unwritten; execute skips the step
-            throw e;
+            if (!(isTyped(e) && e.class === "forbidden")) throw e;
+            readOnly = true;
+          }
+          if (readOnly) {
+            // A project shared read-only refused the write (thymer-todo-sj8): Thymer's side, the unparks and the meta are
+            // still written, so the line stays linked. The refused fields keep their base: they are not synced, and
+            // their losers stay unwritten.
+            const lost = hist.filter((_, i) => Object.hasOwn(toRemote, history[i]?.field ?? ""));
+            if (lost.length) await store.dropLog(pair, "history", lost);
+            for (const f of Object.keys(toRemote)) put(nb, f, p.base?.[/** @type {keyof Task} */ (f)]);
+            skipForbidden(pair, deps, rep);
           }
           if (res === "stale") {
             counts.stale++;
@@ -1337,7 +1355,7 @@ async function run(pair, deps, opts, rep) {
             counts.conflicts++;
             put(nb, "description", undefined);
           }
-          if (has(toRemote)) counts.updated++;
+          if (has(toRemote) && !readOnly) counts.updated++;
         }
         if (has(toLocal)) {
           const parentArg = toLocalParent ? (toLocal.parent == null ? null : (idToGuid.get(toLocal.parent) ?? null)) : undefined;
@@ -1869,12 +1887,7 @@ async function execute(pair, deps, opts, rep, steps, setup, finish) {
           await s.run(renew);
         } catch (e) {
           if (!(isTyped(e) && e.class === "forbidden")) throw e;
-          // a project shared read-only refuses this write only: the task is skipped, the run and the other pairs go on (thymer-todo-dr1)
-          rep.counts.skipped++;
-          if (!deps.cache.told.has("forbidden")) {
-            deps.cache.told.add("forbidden");
-            (rep.warnings ??= []).push(forbiddenText(pair));
-          }
+          skipForbidden(pair, deps, rep); // this write only: the run and the other pairs go on
         }
       }
       // End of a full run: trim the logs, oldest first. The trim deletes synced lines, so an idle run, which holds no
