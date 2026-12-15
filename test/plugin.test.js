@@ -13,6 +13,28 @@ const g = /** @type {any} */ (globalThis);
 /** @type {Map<string, string>} */ let store = new Map();
 const own = (/** @type {string} */ k, /** @type {unknown} */ value) => Object.defineProperty(g, k, { value, configurable: true, writable: true });
 own("AppPlugin", class {});
+// Web Locks in memory: Node 20.19, the floor in package.json, has no navigator (thymer-todo-b1m).
+/** @type {Map<string, Promise<void>>} */ const heldLocks = new Map();
+own("navigator", {
+  locks: {
+    /** @param {string} name @param {any} a options or the callback @param {any} [b] */
+    async request(name, a, b) {
+      const [o, cb] = b ? [a, b] : [{}, a];
+      while (heldLocks.has(name)) {
+        if (o.ifAvailable) return cb(null);
+        await heldLocks.get(name);
+      }
+      let free = () => {};
+      heldLocks.set(name, new Promise((r) => (free = () => r())));
+      try {
+        return await cb({ name });
+      } finally {
+        heldLocks.delete(name);
+        free();
+      }
+    },
+  },
+});
 /** DOM stub for h(): an element is { tag, children, append, replaceChildren }; Object.assign adds the props. @returns {any} */
 const createElement = (/** @type {string} */ tag) => ({
   tag,
